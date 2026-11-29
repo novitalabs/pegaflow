@@ -346,6 +346,27 @@ class EngineRpcClient:
         """
         ...
 
+    def refresh_prefix(
+        self,
+        instance_id: str,
+        full_groups: list[tuple[bytes, list[bytes], int, int]],
+        checkpoint_groups: list[tuple[bytes, list[bytes], int, int]],
+        window_groups: list[tuple[bytes, list[bytes], int, int]],
+        keep_step_tokens: int,
+        wait: bool = False,
+    ) -> None:
+        """RPC V2: refresh a finished request's prefix in-class from rightmost
+        to leftmost and soft-demote superseded intermediate checkpoints or
+        sliding-window blocks into ``reclaimable``.
+
+        Each group entry is ``(namespace, keys, block_tokens, window_tokens)``
+        with ``keys`` ordered leftmost (block 0) to rightmost. ``keep_step_tokens=0``
+        disables demotion and performs right-to-left in-class refresh only.
+        Fire-and-forget by default (``wait=False``); pass ``wait=True`` to await
+        the server response synchronously.
+        """
+        ...
+
     def release(
         self,
         lease: bytes,

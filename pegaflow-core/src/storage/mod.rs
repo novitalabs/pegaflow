@@ -27,12 +27,18 @@ use prefetch::PrefetchScheduler;
 #[cfg(feature = "rdma")]
 use prefetch::RdmaFetch;
 pub(crate) use prefetch::{MembersFetched, MembersPoll};
-pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
+pub(crate) use read_cache::{
+    DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, PrefixBlockGroup, ReadCache,
+};
 use write_path::{InsertDeps, WritePipeline};
 
 // Each reclaim iteration emits one MetaServer removal command; a small batch
 // turns an eviction burst into a command flood that overflows the removal queue.
 const RECLAIM_BATCH_SIZE: usize = 512;
+/// Default byte cap per pressure-reclaim pass (512 MiB). Prevents large
+/// hybrid-model objects (20-163 MiB each) from wiping 10-80 GiB in a single
+/// 512-object batch and spilling from `reclaimable` into `retained`.
+pub const DEFAULT_RECLAIM_BATCH_MAX_BYTES: u64 = 512 << 20;
 pub const DEFAULT_RDMA_QPS_PER_PEER: usize = 2;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +87,8 @@ pub struct StorageConfig {
     /// Decode backup copy bandwidth limit in bytes per second, `0` for
     /// unlimited (backup targets only).
     pub backup_max_bandwidth: u64,
+    /// Soft byte cap for a single pressure-reclaim pass (paired with `RECLAIM_BATCH_SIZE`).
+    pub reclaim_batch_max_bytes: u64,
 }
 
 /// Default decode backup plan size, 256 MiB: one pull holds the target's NICs
@@ -109,6 +117,7 @@ impl Default for StorageConfig {
             backup_max_candidates: crate::internode::DEFAULT_BACKUP_MAX_CANDIDATES,
             backup_pull_max_bytes: DEFAULT_BACKUP_PULL_MAX_BYTES,
             backup_max_bandwidth: DEFAULT_BACKUP_MAX_BANDWIDTH,
+            reclaim_batch_max_bytes: DEFAULT_RECLAIM_BATCH_MAX_BYTES,
         }
     }
 }
@@ -122,6 +131,7 @@ pub(crate) struct StorageEngine {
     #[cfg(feature = "rdma")]
     rdma_transport: Option<Arc<RdmaTransport>>,
     blockwise_alloc: bool,
+    reclaim_batch_max_bytes: u64,
     metaserver_client: Option<Arc<MetaServerClient>>,
     transfer_lock: Arc<transfer_lock::TransferLockManager>,
 }
@@ -141,6 +151,10 @@ impl StorageEngine {
         #[cfg(feature = "rdma")]
         let rdma_qps_per_peer = config.rdma_qps_per_peer;
         let blockwise_alloc = config.blockwise_alloc;
+        let reclaim_batch_max_bytes = config.reclaim_batch_max_bytes;
+        if reclaim_batch_max_bytes == 0 {
+            return Err("reclaim_batch_max_bytes must be greater than zero".to_string());
+        }
         let transfer_lock_timeout = config.transfer_lock_timeout;
 
         if blockwise_alloc {
@@ -296,6 +310,7 @@ impl StorageEngine {
                 #[cfg(feature = "rdma")]
                 rdma_transport,
                 blockwise_alloc,
+                reclaim_batch_max_bytes,
                 metaserver_client,
                 transfer_lock,
             }
@@ -578,10 +593,15 @@ impl StorageEngine {
         let mut freed_bytes = 0u64;
         let mut largest_free = self.allocator.largest_free_allocation_for_node(target_node);
 
+        let max_batch_bytes = required_bytes
+            .saturating_mul(2)
+            .max(self.reclaim_batch_max_bytes);
         while largest_free < required_bytes {
             let used_before = self.allocator.usage().0;
 
-            let evicted = self.read_cache.remove_lru_batch(RECLAIM_BATCH_SIZE);
+            let evicted = self
+                .read_cache
+                .remove_lru_batch_bounded(RECLAIM_BATCH_SIZE, max_batch_bytes);
 
             if evicted.is_empty() {
                 break;
@@ -757,6 +777,21 @@ impl StorageEngine {
     #[cfg(feature = "rdma")]
     pub(crate) fn rdma_transport(&self) -> Option<&Arc<RdmaTransport>> {
         self.rdma_transport.as_ref()
+    }
+
+    pub(crate) fn refresh_prefix(
+        &self,
+        full_groups: &[PrefixBlockGroup],
+        checkpoint_groups: &[PrefixBlockGroup],
+        window_groups: &[PrefixBlockGroup],
+        keep_step_tokens: usize,
+    ) -> usize {
+        self.read_cache.refresh_prefix(
+            full_groups,
+            checkpoint_groups,
+            window_groups,
+            keep_step_tokens,
+        )
     }
 
     pub(crate) async fn shutdown_metaserver_client(&self) {

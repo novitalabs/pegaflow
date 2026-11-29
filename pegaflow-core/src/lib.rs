@@ -45,14 +45,16 @@ pub use internode::{
 };
 use layout::KVCacheLayout;
 pub use lease::QueryLeaseId;
-pub use objects::{NamespaceMeta, NamespaceRole, ObjectKey, ObjectQueryStatus, ObjectSpans, Span};
+pub use objects::{
+    NamespaceMeta, NamespaceRole, ObjectKey, ObjectQueryStatus, ObjectSpans, PrefixGroup, Span,
+};
 pub use pegaflow_common::NumaNode;
 use pegaflow_common::{NumaTopology, group_hash};
 pub use pinned_pool::PinnedAllocation;
 pub use seal_offload::SlotMeta;
 pub use storage::{
     DEFAULT_BACKUP_MAX_BANDWIDTH, DEFAULT_BACKUP_PULL_MAX_BYTES, DEFAULT_RDMA_QPS_PER_PEER,
-    MemoryCacheCleanupStats, StorageConfig,
+    DEFAULT_RECLAIM_BATCH_MAX_BYTES, MemoryCacheCleanupStats, StorageConfig,
 };
 pub use sync_state::{LoadState, LoadStateError};
 pub use trace::{set_trace_sample_rate, should_sample};

@@ -110,8 +110,14 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         kv_heads = mc.get_total_num_kv_heads()
         self._layout = build_layout(kv_cache_config, par, identity, kv_heads)
         is_mla = getattr(mc.hf_text_config, "kv_lora_rank", None) is not None  # v1 detect_mla
+        raw_alpha: object | None = os.environ.get("PEGAFLOW_EVICT_ALPHA")
+        if raw_alpha is None or raw_alpha == "":
+            raw_alpha = extra.get("pegaflow.eviction_alpha")
         self._policy = Policy.of(
-            self._layout.groups, is_mla, extra.get("pegaflow.transfer_backend")
+            self._layout.groups,
+            is_mla,
+            extra.get("pegaflow.transfer_backend"),
+            raw_alpha,
         )
         if self._policy.copy_per_socket:
             par = replace(par, sockets=_rank_sockets(par.world_size))
@@ -134,7 +140,12 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         self._worker: Worker | None = None
         self._pins_bound = False
         if role == KVConnectorRole.SCHEDULER:
-            self._scheduler = Scheduler(self._layout, self._rpc, self._instance_id)
+            self._scheduler = Scheduler(
+                self._layout,
+                self._rpc,
+                self._instance_id,
+                eviction_alpha=self._policy.eviction_alpha,
+            )
             # The server logs namespaces by their first 8 bytes in hex.
             namespaces = ",".join(ns.namespace[:8].hex() for ns in self._layout.namespaces)
             self._rpc.start_session_watcher(self._instance_id, namespaces)
