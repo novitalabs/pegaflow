@@ -12,7 +12,12 @@ import pytest
 
 from pegaflow.connector_v2 import semantics as sem
 from pegaflow.connector_v2.layout import Layout, NsSpec, Parallel, Unsupported, build_layout
-from pegaflow.connector_v2.policy import Policy
+from pegaflow.connector_v2.policy import (
+    DEFAULT_EVICTION_ALPHA,
+    Policy,
+    compute_keep_step_tokens,
+    parse_eviction_alpha,
+)
 from pegaflow.connector_v2.scheduler import LoadPlan, Scheduler, StepPlan
 from pegaflow.connector_v2.worker import Region, Worker
 
@@ -255,6 +260,7 @@ class FakeRpc:
         self.leases: set[bytes] = set()
         self.queries: list[tuple[bool, int]] = []
         self.query_ids: list[str] = []
+        self.refreshes: list[tuple[str, list, list, list, int]] = []
 
     def query_object(self, instance_id, keys, prefix, query_id):
         self.queries.append((prefix, len(keys)))
@@ -279,6 +285,13 @@ class FakeRpc:
 
     def release(self, lease):
         self.leases.discard(lease)
+
+    def refresh_prefix(
+        self, instance_id, full_groups, checkpoint_groups, window_groups, keep_step_tokens
+    ):
+        self.refreshes.append(
+            (instance_id, full_groups, checkpoint_groups, window_groups, keep_step_tokens)
+        )
 
 
 @dataclass
@@ -591,3 +604,120 @@ def test_worker_reports_failed_loads_by_block_with_one_group():
     assert w.poll() == ({"r1", "r2"}, {"r2"})
     assert w.block_errors() == {1, 2} and w.block_errors() == set()
     w.shutdown()
+
+
+# --------------------------------------------------------- prefix eviction
+def test_eviction_alpha_parsing_and_keep_step_derivation():
+    assert parse_eviction_alpha(None) == DEFAULT_EVICTION_ALPHA
+    assert parse_eviction_alpha("0") == 0.0
+    assert parse_eviction_alpha(0.2) == 0.2
+    for bad in (-0.1, "nan", "inf", True, "bad"):
+        with pytest.raises(ValueError):
+            parse_eviction_alpha(bad)
+
+    # Pure full model -> keep_step_tokens == 0 (refresh still runs, no demotion)
+    pure_full = Layout(
+        (NsSpec(0, sem.Group(sem.FULL, 128), 1, ("f0",), b"F" * 32, 1024, 1, ((0, True),)),)
+    )
+    assert compute_keep_step_tokens(pure_full, 0.15) == 0
+
+    # Qwen3.5-like hybrid: full 20 MiB/640 tok, 3 ckpt groups x 20 MiB = 60 MiB -> E = 1920 tok -> 12800 tok
+    qwen_layout = Layout(
+        (
+            NsSpec(3, sem.Group(sem.FULL, 640), 5, ("f0",), b"F" * 32, 20 << 20, 1, ((0, True),)),
+            NsSpec(
+                0, sem.Group(sem.CHECKPOINT, 640), 5, ("c0",), b"A" * 32, 20 << 20, 1, ((0, True),)
+            ),
+            NsSpec(
+                1, sem.Group(sem.CHECKPOINT, 640), 5, ("c1",), b"B" * 32, 20 << 20, 1, ((0, True),)
+            ),
+            NsSpec(
+                2, sem.Group(sem.CHECKPOINT, 640), 5, ("c2",), b"C" * 32, 20 << 20, 1, ((0, True),)
+            ),
+        )
+    )
+    assert compute_keep_step_tokens(qwen_layout, 0.15) == 12800
+    assert compute_keep_step_tokens(qwen_layout, 0.0) == 0
+    # Tiny positive alpha must clamp cleanly to u32 max instead of raising OverflowError.
+    assert 0 < compute_keep_step_tokens(qwen_layout, 1e-308) <= (1 << 32) - 1
+
+    # Gemma-4-E4B-it layout: 7 full layers (bt=128, 2x head_dim -> 2*page) + 35 SWA layers
+    # (bt=256, W=511 -> 2 blocks/window, 2x page per 256-tok block).
+    # full/tok = 14*page/128; anchor_bytes = 35 * (2*page) * 2 = 140*page.
+    # E = 140 / (14/128) = 1280 tok; 1280 / 0.15 = 8533.3 -> aligned to lcm(128, 256)=256 -> 8448 tok.
+    gemma_layout = Layout(
+        (
+            NsSpec(
+                0,
+                sem.Group(sem.FULL, 128),
+                1,
+                tuple(f"f{i}" for i in range(7)),
+                b"F" * 32,
+                2048,
+                1,
+                ((0, True),),
+            ),
+            NsSpec(
+                1,
+                sem.Group(sem.WINDOW, 256, 511),
+                2,
+                tuple(f"w{i}" for i in range(35)),
+                b"W" * 32,
+                2048,
+                1,
+                ((0, True),),
+            ),
+        )
+    )
+    assert compute_keep_step_tokens(gemma_layout, 0.15) == 8448
+
+
+def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
+    # Pure full model also sends refresh_prefix with keep_step_tokens=0.
+    full_layout = _layout(FULL4)
+    rpc_full = FakeRpc(set())
+    sched_full = Scheduler(full_layout, rpc_full, "inst-full")
+    req = Req("r1", 12, _hashes(3))
+    sched_full.get_num_new_matched_tokens(req, 0)
+    sched_full.request_finished("r1")
+    assert len(rpc_full.refreshes) == 1
+    inst, fgs, cgs, wgs, step = rpc_full.refreshes[0]
+    assert (inst, len(fgs), len(cgs), len(wgs), step) == ("inst-full", 1, 0, 0, 0)
+    assert len(fgs[0][1]) == 3
+
+    # Short prompt (< 1 block) sends no refresh.
+    req_short = Req("r-short", 2, _hashes(1))
+    sched_full.get_num_new_matched_tokens(req_short, 0)
+    sched_full.request_finished("r-short")
+    assert len(rpc_full.refreshes) == 1
+
+    # Hybrid Full + SWA with pending save defers refresh_prefix until THAT request's save step,
+    # while an unrelated finished request with no saves fires immediately.
+    swa_layout = _layout(FULL4, WIN)
+    rpc_swa = FakeRpc(set())
+    sched_swa = Scheduler(swa_layout, rpc_swa, "inst-swa", eviction_alpha=0.15)
+    unpinned: list[object] = []
+    sched_swa.bind_pins(lambda ids: tuple(ids), unpinned.append)
+    req2 = Req("r2", 16, _hashes(4))
+    req_nosave = Req("r-nosave", 16, _hashes(4))
+    sched_swa.get_num_new_matched_tokens(req2, 0)
+    sched_swa.get_num_new_matched_tokens(req_nosave, 0)
+    sched_swa.plan_saves([("r2", 0, 16)], lambda _: [[1, 2, 3, 4], [5, 6, 7, 8]])
+    sched_swa.request_finished("r2")
+    assert rpc_swa.refreshes == []  # deferred while r2's own save step 0 is still pinned
+    sched_swa.request_finished("r-nosave")
+    assert len(rpc_swa.refreshes) == 1  # unrelated request with no saves fires immediately
+    sched_swa.on_saved_through(0)
+    assert len(rpc_swa.refreshes) == 2
+    inst, fgs, cgs, wgs, step = rpc_swa.refreshes[1]
+    assert (inst, len(fgs), len(cgs), len(wgs)) == ("inst-swa", 1, 0, 1)
+    assert step > 0 and wgs[0][3] == WIN.window_tokens
+
+    # shutdown() drops any unsent pending refreshes cleanly.
+    req3 = Req("r3", 16, _hashes(4))
+    sched_swa.get_num_new_matched_tokens(req3, 0)
+    sched_swa.plan_saves([("r3", 0, 16)], lambda _: [[1, 2, 3, 4], [5, 6, 7, 8]])
+    sched_swa.request_finished("r3")
+    sched_swa.shutdown()
+    sched_swa.on_saved_through(1)
+    assert len(rpc_swa.refreshes) == 2

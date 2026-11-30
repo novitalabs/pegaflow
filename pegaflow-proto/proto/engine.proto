@@ -387,6 +387,35 @@ message LoadObjectsResponse {
   ResponseStatus status = 1;
 }
 
+// Ordered object keys of one RPC V2 namespace along a request's prefix,
+// from leftmost (block 0) to rightmost.
+message PrefixGroupKeys {
+  // 32-byte namespace digest.
+  bytes namespace = 1;
+  // 32-byte object prefixes, leftmost to rightmost.
+  repeated bytes keys = 2;
+  // Tokens covered by one block of this group.
+  uint32 block_tokens = 3;
+  // Retained sliding window in tokens (window groups only; 0 otherwise).
+  uint32 window_tokens = 4;
+}
+
+message RefreshPrefixRequest {
+  string instance_id = 1;
+  repeated PrefixGroupKeys full_groups = 2;
+  repeated PrefixGroupKeys checkpoint_groups = 3;
+  repeated PrefixGroupKeys window_groups = 4;
+  // Fixed token interval (from token 0) for retaining intermediate anchors
+  // (checkpoints and/or sliding windows). 0 disables demotion and performs
+  // right-to-left in-class refresh across full and window groups (and any
+  // resident checkpoints) without moving blocks to reclaimable.
+  uint32 keep_step_tokens = 5;
+}
+
+message RefreshPrefixResponse {
+  ResponseStatus status = 1;
+}
+
 service Engine {
   rpc RegisterContextBatch(RegisterContextRequest) returns (RegisterContextResponse);
   rpc Save(SaveRequest) returns (SaveResponse);
@@ -413,6 +442,7 @@ service Engine {
   rpc SaveObjects(SaveObjectsRequest) returns (SaveObjectsResponse);
   rpc QueryObject(QueryObjectRequest) returns (QueryObjectResponse);
   rpc LoadObjects(LoadObjectsRequest) returns (LoadObjectsResponse);
+  rpc RefreshPrefix(RefreshPrefixRequest) returns (RefreshPrefixResponse);
 }
 
 // MetaServer service for managing block hash keys across multi-node instances

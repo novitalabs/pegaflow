@@ -27,7 +27,9 @@ use prefetch::PrefetchScheduler;
 #[cfg(feature = "rdma")]
 use prefetch::RdmaFetch;
 pub(crate) use prefetch::{MembersFetched, MembersPoll};
-pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
+pub(crate) use read_cache::{
+    DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, PrefixBlockGroup, ReadCache,
+};
 use write_path::{InsertDeps, WritePipeline};
 
 // Each reclaim iteration emits one MetaServer removal command; a small batch
@@ -757,6 +759,21 @@ impl StorageEngine {
     #[cfg(feature = "rdma")]
     pub(crate) fn rdma_transport(&self) -> Option<&Arc<RdmaTransport>> {
         self.rdma_transport.as_ref()
+    }
+
+    pub(crate) fn refresh_prefix(
+        &self,
+        full_groups: &[PrefixBlockGroup],
+        checkpoint_groups: &[PrefixBlockGroup],
+        window_groups: &[PrefixBlockGroup],
+        keep_step_tokens: usize,
+    ) -> usize {
+        self.read_cache.refresh_prefix(
+            full_groups,
+            checkpoint_groups,
+            window_groups,
+            keep_step_tokens,
+        )
     }
 
     pub(crate) async fn shutdown_metaserver_client(&self) {
