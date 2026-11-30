@@ -325,215 +325,58 @@ impl ReadCache {
         window_groups: &[PrefixBlockGroup],
         keep_step_tokens: usize,
     ) -> usize {
-        let max_full_tokens = full_groups
+        let step = full_groups
             .iter()
-            .map(|g| g.keys.len().saturating_mul(g.block_tokens))
-            .min()
-            .unwrap_or(0);
+            .chain(checkpoint_groups)
+            .chain(window_groups)
+            .map(|g| g.block_tokens)
+            .fold(1usize, lcm);
+        let full_bound = min_token_span(full_groups);
+        let bound_with_full = |groups: &[PrefixBlockGroup]| {
+            min_token_span(groups).map_or(0, |m| full_bound.map_or(m, |f| m.min(f)))
+        };
 
-        let mut keep_anchors_asc: Vec<usize> = Vec::new();
-        let mut drop_ckpt_asc: Vec<usize> = Vec::new();
-        let mut drop_win_blocks: Vec<Vec<usize>> = vec![Vec::new(); window_groups.len()];
-
+        let mut keep_anchors_asc = Vec::new();
+        let mut drop_ckpt_asc = Vec::new();
         if !checkpoint_groups.is_empty() {
-            // Resumable checkpoint points align to the LCM of all group block sizes.
-            let ck_step = full_groups
-                .iter()
-                .chain(checkpoint_groups)
-                .chain(window_groups)
-                .map(|g| g.block_tokens)
-                .fold(1usize, lcm);
-            let max_ck_tokens = checkpoint_groups
-                .iter()
-                .map(|g| g.keys.len().saturating_mul(g.block_tokens))
-                .min()
-                .unwrap_or(0);
-            let bound = if !full_groups.is_empty() {
-                max_ck_tokens.min(max_full_tokens)
-            } else {
-                max_ck_tokens
-            };
-
-            let mut res_asc: Vec<usize> = Vec::new();
-            if ck_step > 0 && bound >= ck_step {
-                let candidates: Vec<usize> = (ck_step..=bound).step_by(ck_step).collect();
-                for chunk in candidates.chunks(REFRESH_LOCK_CHUNK_SIZE) {
-                    let inner = self.inner.lock();
-                    for &t in chunk {
-                        let all_resident = checkpoint_groups.iter().all(|g| {
-                            let idx = t / g.block_tokens - 1;
-                            inner.cache.contains_key(&g.keys[idx])
-                        });
-                        if all_resident {
-                            res_asc.push(t);
-                        }
-                    }
-                }
-            }
-
-            if let Some((&tip_t, earlier)) = res_asc.split_last() {
-                if let Some(step) = std::num::NonZeroUsize::new(keep_step_tokens) {
-                    let mut seen_bins = HashSet::new();
-                    for &t in earlier {
-                        let bin = (t - 1) / step;
-                        if seen_bins.insert(bin) {
-                            keep_anchors_asc.push(t);
-                        } else {
-                            drop_ckpt_asc.push(t);
-                        }
-                    }
-                } else {
-                    keep_anchors_asc.extend_from_slice(earlier);
-                }
-                keep_anchors_asc.push(tip_t);
-            }
-
-            if keep_step_tokens > 0
-                && let Some(&tip_t) = keep_anchors_asc.last()
-            {
-                collect_uncovered_window_blocks(
-                    window_groups,
-                    &keep_anchors_asc,
-                    tip_t,
-                    &mut drop_win_blocks,
-                );
-            }
+            let bound = bound_with_full(checkpoint_groups);
+            self.select_checkpoint_anchors(
+                checkpoint_groups,
+                step,
+                bound,
+                keep_step_tokens,
+                &mut keep_anchors_asc,
+                &mut drop_ckpt_asc,
+            );
         } else if !window_groups.is_empty() && keep_step_tokens > 0 {
-            let max_win_tokens = window_groups
-                .iter()
-                .map(|g| g.keys.len().saturating_mul(g.block_tokens))
-                .min()
-                .unwrap_or(0);
-            let bound = if !full_groups.is_empty() {
-                max_win_tokens.min(max_full_tokens)
-            } else {
-                max_win_tokens
-            };
-            let win_step = full_groups
-                .iter()
-                .chain(window_groups)
-                .map(|g| g.block_tokens)
-                .fold(1usize, lcm);
-            if win_step > 0 && bound >= win_step {
-                // Determine the actual rightmost resident SWA tip so aborted or
-                // partially saved requests never demote the real resident tip window.
-                let bitmaps: Vec<Vec<bool>> = window_groups
-                    .iter()
-                    .map(|wg| {
-                        let limit = bound.div_ceil(wg.block_tokens).min(wg.keys.len());
-                        self.resident_bitmap_chunked(&wg.keys[..limit])
-                    })
-                    .collect();
-                let mut tip_t = 0usize;
-                let mut t = (bound / win_step) * win_step;
-                while t >= win_step {
-                    let all_resident = window_groups.iter().zip(&bitmaps).all(|(wg, bm)| {
-                        let (lo, hi) = window_block_range(wg, t);
-                        lo < hi && hi <= bm.len() && bm[lo..hi].iter().all(|&ok| ok)
-                    });
-                    if all_resident {
-                        tip_t = t;
-                        break;
-                    }
-                    t -= win_step;
-                }
-                if tip_t > 0 {
-                    let first_win_t = window_groups
-                        .iter()
-                        .map(|g| {
-                            g.window_tokens
-                                .div_ceil(g.block_tokens)
-                                .saturating_mul(g.block_tokens)
-                        })
-                        .max()
-                        .unwrap_or(0);
-                    if first_win_t > 0 && first_win_t < tip_t {
-                        keep_anchors_asc.push(first_win_t);
-                    }
-                    let mut anchor = keep_step_tokens;
-                    while anchor < tip_t {
-                        if anchor > first_win_t {
-                            keep_anchors_asc.push(anchor);
-                        }
-                        anchor = anchor.saturating_add(keep_step_tokens);
-                    }
-                    keep_anchors_asc.push(tip_t);
-                    collect_uncovered_window_blocks(
-                        window_groups,
-                        &keep_anchors_asc,
-                        tip_t,
-                        &mut drop_win_blocks,
-                    );
-                }
-            }
+            let bound = bound_with_full(window_groups);
+            self.select_window_anchors(
+                window_groups,
+                step,
+                bound,
+                keep_step_tokens,
+                &mut keep_anchors_asc,
+            );
         }
 
-        // Build interleaved right-to-left refresh order (coldest/evicted first -> hottest/evicted last).
-        let est_refresh: usize = full_groups.iter().map(|g| g.keys.len()).sum::<usize>()
-            + keep_anchors_asc.len() * checkpoint_groups.len()
-            + window_groups.iter().map(|g| g.keys.len()).sum::<usize>();
-        let mut refresh_order: Vec<&BlockKey> = Vec::with_capacity(est_refresh);
-
-        if keep_anchors_asc.is_empty() {
-            // Pure full, full+SWA with keep_step_tokens==0, or hybrid with no resident anchor:
-            // interleave all window & full blocks by descending token end (window before full on tie).
-            let mut tagged: Vec<(usize, u8, &BlockKey)> = Vec::with_capacity(est_refresh);
-            for wg in window_groups {
-                for (b, key) in wg.keys.iter().enumerate() {
-                    tagged.push(((b + 1).saturating_mul(wg.block_tokens), 0, key));
-                }
-            }
-            for fg in full_groups {
-                for (b, key) in fg.keys.iter().enumerate() {
-                    tagged.push(((b + 1).saturating_mul(fg.block_tokens), 1, key));
-                }
-            }
-            tagged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            refresh_order.extend(tagged.into_iter().map(|(_, _, k)| k));
-        } else {
-            let tip_t = *keep_anchors_asc.last().expect("non-empty keep_anchors_asc");
-            // Trailing full blocks past the rightmost anchor evict first.
-            for fg in full_groups {
-                let lo = tip_t.div_ceil(fg.block_tokens).min(fg.keys.len());
-                for key in fg.keys[lo..].iter().rev() {
-                    refresh_order.push(key);
-                }
-            }
-
-            // Interleave from rightmost anchor down to leftmost anchor:
-            // anchor ckpt (+ anchor SWA window) immediately before the full segment it depends on.
-            for idx in (0..keep_anchors_asc.len()).rev() {
-                let cur_t = keep_anchors_asc[idx];
-                let prev_t = if idx > 0 {
-                    keep_anchors_asc[idx - 1]
-                } else {
-                    0
-                };
-                for cg in checkpoint_groups {
-                    let b = cur_t / cg.block_tokens - 1;
-                    refresh_order.push(&cg.keys[b]);
-                }
-                for wg in window_groups {
-                    let (lo, hi) = window_block_range(wg, cur_t);
-                    for key in wg.keys[lo..hi].iter().rev() {
-                        refresh_order.push(key);
-                    }
-                }
-                for fg in full_groups {
-                    let hi = cur_t.div_ceil(fg.block_tokens).min(fg.keys.len());
-                    let lo = if prev_t == 0 {
-                        0
-                    } else {
-                        prev_t.div_ceil(fg.block_tokens).min(hi)
-                    };
-                    for key in fg.keys[lo..hi].iter().rev() {
-                        refresh_order.push(key);
-                    }
-                }
-            }
+        let mut drop_win_blocks = vec![Vec::new(); window_groups.len()];
+        if keep_step_tokens > 0
+            && let Some(&tip_t) = keep_anchors_asc.last()
+        {
+            collect_uncovered_window_blocks(
+                window_groups,
+                &keep_anchors_asc,
+                tip_t,
+                &mut drop_win_blocks,
+            );
         }
 
-        // Chunked lock acquisition so concurrent RPCs are never stalled by long prefixes.
+        let refresh_order = build_refresh_order(
+            full_groups,
+            checkpoint_groups,
+            window_groups,
+            &keep_anchors_asc,
+        );
         for chunk in refresh_order.chunks(REFRESH_LOCK_CHUNK_SIZE) {
             let mut inner = self.inner.lock();
             for key in chunk {
@@ -541,23 +384,12 @@ impl ReadCache {
             }
         }
 
-        // Left-to-right soft demotion: older/leftmost superseded blocks enter reclaimable first.
-        let mut demote_items: Vec<(usize, &BlockKey)> = Vec::new();
-        for &t in &drop_ckpt_asc {
-            for cg in checkpoint_groups {
-                let b = t / cg.block_tokens - 1;
-                demote_items.push((t, &cg.keys[b]));
-            }
-        }
-        for (wg, blocks) in window_groups.iter().zip(&drop_win_blocks) {
-            for &b in blocks {
-                demote_items.push(((b + 1).saturating_mul(wg.block_tokens), &wg.keys[b]));
-            }
-        }
-        if demote_items.len() > 1 {
-            demote_items.sort_by_key(|&(t, _)| t);
-        }
-
+        let demote_items = build_demote_items(
+            checkpoint_groups,
+            &drop_ckpt_asc,
+            window_groups,
+            &drop_win_blocks,
+        );
         let mut total_demoted = 0usize;
         for chunk in demote_items.chunks(REFRESH_LOCK_CHUNK_SIZE) {
             let mut inner = self.inner.lock();
@@ -568,6 +400,108 @@ impl ReadCache {
             total_demoted += moved.record(DemotionReason::PrefixEviction);
         }
         total_demoted
+    }
+
+    fn select_checkpoint_anchors(
+        &self,
+        checkpoint_groups: &[PrefixBlockGroup],
+        step: usize,
+        bound: usize,
+        keep_step_tokens: usize,
+        keep_anchors_asc: &mut Vec<usize>,
+        drop_ckpt_asc: &mut Vec<usize>,
+    ) {
+        if step == 0 || bound < step {
+            return;
+        }
+        let candidates: Vec<usize> = (step..=bound).step_by(step).collect();
+        let mut res_asc = Vec::new();
+        for chunk in candidates.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+            let inner = self.inner.lock();
+            for &t in chunk {
+                let all_resident = checkpoint_groups.iter().all(|g| {
+                    let idx = t / g.block_tokens - 1;
+                    inner.cache.contains_key(&g.keys[idx])
+                });
+                if all_resident {
+                    res_asc.push(t);
+                }
+            }
+        }
+        let Some((&tip_t, earlier)) = res_asc.split_last() else {
+            return;
+        };
+        if let Some(bin_step) = std::num::NonZeroUsize::new(keep_step_tokens) {
+            let mut seen_bins = HashSet::new();
+            for &t in earlier {
+                if seen_bins.insert((t - 1) / bin_step) {
+                    keep_anchors_asc.push(t);
+                } else {
+                    drop_ckpt_asc.push(t);
+                }
+            }
+        } else {
+            keep_anchors_asc.extend_from_slice(earlier);
+        }
+        keep_anchors_asc.push(tip_t);
+    }
+
+    fn select_window_anchors(
+        &self,
+        window_groups: &[PrefixBlockGroup],
+        step: usize,
+        bound: usize,
+        keep_step_tokens: usize,
+        keep_anchors_asc: &mut Vec<usize>,
+    ) {
+        if step == 0 || bound < step {
+            return;
+        }
+        // Determine the actual rightmost resident SWA tip so aborted or
+        // partially saved requests never demote the real resident tip window.
+        let bitmaps: Vec<Vec<bool>> = window_groups
+            .iter()
+            .map(|wg| {
+                let limit = bound.div_ceil(wg.block_tokens).min(wg.keys.len());
+                self.resident_bitmap_chunked(&wg.keys[..limit])
+            })
+            .collect();
+        let mut tip_t = 0usize;
+        let mut t = (bound / step) * step;
+        while t >= step {
+            let all_resident = window_groups.iter().zip(&bitmaps).all(|(wg, bm)| {
+                let (lo, hi) = window_block_range(wg, t);
+                lo < hi && hi <= bm.len() && bm[lo..hi].iter().all(|&ok| ok)
+            });
+            if all_resident {
+                tip_t = t;
+                break;
+            }
+            t -= step;
+        }
+        if tip_t == 0 {
+            return;
+        }
+        let first_win_t = window_groups
+            .iter()
+            .map(|g| {
+                g.window_tokens
+                    .div_ceil(g.block_tokens)
+                    .saturating_mul(g.block_tokens)
+            })
+            .max()
+            .unwrap_or(0);
+        if first_win_t > 0 && first_win_t < tip_t {
+            keep_anchors_asc.push(first_win_t);
+        }
+        let mut anchor = keep_step_tokens;
+        while anchor < tip_t {
+            if anchor > first_win_t {
+                keep_anchors_asc.push(anchor);
+            }
+            anchor = anchor.saturating_add(keep_step_tokens);
+        }
+        keep_anchors_asc.push(tip_t);
     }
 
     pub(super) fn remove_all(&self) -> Vec<(BlockKey, Arc<SealedBlock>)> {
@@ -941,6 +875,100 @@ fn touch_in_class(inner: &mut ReadCacheInner, key: &BlockKey) {
     if inner.retained.get(key).is_none() {
         inner.reclaimable.get(key);
     }
+}
+
+fn min_token_span(groups: &[PrefixBlockGroup]) -> Option<usize> {
+    groups
+        .iter()
+        .map(|g| g.keys.len().saturating_mul(g.block_tokens))
+        .min()
+}
+
+fn build_refresh_order<'a>(
+    full_groups: &'a [PrefixBlockGroup],
+    checkpoint_groups: &'a [PrefixBlockGroup],
+    window_groups: &'a [PrefixBlockGroup],
+    keep_anchors_asc: &[usize],
+) -> Vec<&'a BlockKey> {
+    let est: usize = full_groups.iter().map(|g| g.keys.len()).sum::<usize>()
+        + keep_anchors_asc.len() * checkpoint_groups.len()
+        + window_groups.iter().map(|g| g.keys.len()).sum::<usize>();
+    let mut order = Vec::with_capacity(est);
+
+    let Some(&tip_t) = keep_anchors_asc.last() else {
+        // Pure full, full+SWA with keep_step_tokens==0, or hybrid with no resident anchor:
+        // interleave window & full blocks by descending token end (window before full on tie).
+        let mut tagged: Vec<(usize, u8, &'a BlockKey)> = Vec::with_capacity(est);
+        for wg in window_groups {
+            for (b, key) in wg.keys.iter().enumerate() {
+                tagged.push(((b + 1).saturating_mul(wg.block_tokens), 0, key));
+            }
+        }
+        for fg in full_groups {
+            for (b, key) in fg.keys.iter().enumerate() {
+                tagged.push(((b + 1).saturating_mul(fg.block_tokens), 1, key));
+            }
+        }
+        tagged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        order.extend(tagged.into_iter().map(|(_, _, k)| k));
+        return order;
+    };
+
+    // Trailing full blocks past the rightmost anchor evict first.
+    for fg in full_groups {
+        let lo = tip_t.div_ceil(fg.block_tokens).min(fg.keys.len());
+        order.extend(fg.keys[lo..].iter().rev());
+    }
+
+    // Interleave right-to-left: each anchor (ckpt + SWA window) before its full segment.
+    for idx in (0..keep_anchors_asc.len()).rev() {
+        let cur_t = keep_anchors_asc[idx];
+        let prev_t = if idx > 0 {
+            keep_anchors_asc[idx - 1]
+        } else {
+            0
+        };
+        for cg in checkpoint_groups {
+            order.push(&cg.keys[cur_t / cg.block_tokens - 1]);
+        }
+        for wg in window_groups {
+            let (lo, hi) = window_block_range(wg, cur_t);
+            order.extend(wg.keys[lo..hi].iter().rev());
+        }
+        for fg in full_groups {
+            let hi = cur_t.div_ceil(fg.block_tokens).min(fg.keys.len());
+            let lo = if prev_t == 0 {
+                0
+            } else {
+                prev_t.div_ceil(fg.block_tokens).min(hi)
+            };
+            order.extend(fg.keys[lo..hi].iter().rev());
+        }
+    }
+    order
+}
+
+fn build_demote_items<'a>(
+    checkpoint_groups: &'a [PrefixBlockGroup],
+    drop_ckpt_asc: &[usize],
+    window_groups: &'a [PrefixBlockGroup],
+    drop_win_blocks: &[Vec<usize>],
+) -> Vec<(usize, &'a BlockKey)> {
+    let mut items = Vec::new();
+    for &t in drop_ckpt_asc {
+        for cg in checkpoint_groups {
+            items.push((t, &cg.keys[t / cg.block_tokens - 1]));
+        }
+    }
+    for (wg, blocks) in window_groups.iter().zip(drop_win_blocks) {
+        for &b in blocks {
+            items.push(((b + 1).saturating_mul(wg.block_tokens), &wg.keys[b]));
+        }
+    }
+    if items.len() > 1 {
+        items.sort_by_key(|&(t, _)| t);
+    }
+    items
 }
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
