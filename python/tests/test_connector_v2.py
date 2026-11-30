@@ -641,9 +641,10 @@ def test_eviction_alpha_parsing_and_keep_step_derivation():
     # Tiny positive alpha must clamp cleanly to u32 max instead of raising OverflowError.
     assert 0 < compute_keep_step_tokens(qwen_layout, 1e-308) <= (1 << 32) - 1
 
-    # Gemma-4-like Full + SWA: 7 full layers (2x head_dim -> 2*page) + 35 SWA layers (1*page, W=511, bt=128)
-    # full/tok = 14*page/128; win_blocks = 4, anchor_bytes = 35*page*4 = 140*page
-    # E = 140 / (14/128) = 1280 tok; 1280 / 0.15 = 8533.3 -> aligned to 128 -> 8576 tok.
+    # Gemma-4-E4B-it layout: 7 full layers (bt=128, 2x head_dim -> 2*page) + 35 SWA layers
+    # (bt=256, W=511 -> 2 blocks/window, 2x page per 256-tok block).
+    # full/tok = 14*page/128; anchor_bytes = 35 * (2*page) * 2 = 140*page.
+    # E = 140 / (14/128) = 1280 tok; 1280 / 0.15 = 8533.3 -> aligned to lcm(128, 256)=256 -> 8448 tok.
     gemma_layout = Layout(
         (
             NsSpec(
@@ -658,17 +659,17 @@ def test_eviction_alpha_parsing_and_keep_step_derivation():
             ),
             NsSpec(
                 1,
-                sem.Group(sem.WINDOW, 128, 511),
-                1,
+                sem.Group(sem.WINDOW, 256, 511),
+                2,
                 tuple(f"w{i}" for i in range(35)),
                 b"W" * 32,
-                1024,
+                2048,
                 1,
                 ((0, True),),
             ),
         )
     )
-    assert compute_keep_step_tokens(gemma_layout, 0.15) == 8576
+    assert compute_keep_step_tokens(gemma_layout, 0.15) == 8448
 
 
 def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
@@ -690,20 +691,25 @@ def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
     sched_full.request_finished("r-short")
     assert len(rpc_full.refreshes) == 1
 
-    # Hybrid Full + SWA with pending save defers refresh_prefix until on_saved_through.
+    # Hybrid Full + SWA with pending save defers refresh_prefix until THAT request's save step,
+    # while an unrelated finished request with no saves fires immediately.
     swa_layout = _layout(FULL4, WIN)
     rpc_swa = FakeRpc(set())
     sched_swa = Scheduler(swa_layout, rpc_swa, "inst-swa", eviction_alpha=0.15)
     unpinned: list[object] = []
     sched_swa.bind_pins(lambda ids: tuple(ids), unpinned.append)
     req2 = Req("r2", 16, _hashes(4))
+    req_nosave = Req("r-nosave", 16, _hashes(4))
     sched_swa.get_num_new_matched_tokens(req2, 0)
+    sched_swa.get_num_new_matched_tokens(req_nosave, 0)
     sched_swa.plan_saves([("r2", 0, 16)], lambda _: [[1, 2, 3, 4], [5, 6, 7, 8]])
     sched_swa.request_finished("r2")
-    assert rpc_swa.refreshes == []  # deferred while save step 0 is still pinned
+    assert rpc_swa.refreshes == []  # deferred while r2's own save step 0 is still pinned
+    sched_swa.request_finished("r-nosave")
+    assert len(rpc_swa.refreshes) == 1  # unrelated request with no saves fires immediately
     sched_swa.on_saved_through(0)
-    assert len(rpc_swa.refreshes) == 1
-    inst, fgs, cgs, wgs, step = rpc_swa.refreshes[0]
+    assert len(rpc_swa.refreshes) == 2
+    inst, fgs, cgs, wgs, step = rpc_swa.refreshes[1]
     assert (inst, len(fgs), len(cgs), len(wgs)) == ("inst-swa", 1, 0, 1)
     assert step > 0 and wgs[0][3] == WIN.window_tokens
 
@@ -714,4 +720,4 @@ def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
     sched_swa.request_finished("r3")
     sched_swa.shutdown()
     sched_swa.on_saved_through(1)
-    assert len(rpc_swa.refreshes) == 1
+    assert len(rpc_swa.refreshes) == 2

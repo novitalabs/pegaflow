@@ -91,6 +91,8 @@ struct ResidentMetadata {
     generation: u64,
     /// Footprint at insertion, used for per-class byte accounting.
     bytes: u64,
+    /// Reason this block entered `reclaimable`; `None` while `retained`.
+    demotion_reason: Option<DemotionReason>,
 }
 
 struct RemovedResident {
@@ -255,44 +257,21 @@ impl ReadCache {
             .collect()
     }
 
-    #[cfg(test)]
     pub(super) fn remove_lru_batch(&self, batch_size: usize) -> Vec<(BlockKey, Arc<SealedBlock>)> {
-        self.remove_lru_batch_bounded(batch_size, u64::MAX)
-    }
-
-    /// Evict up to `batch_size` cache-owned blocks, stopping early once the
-    /// cumulative resident footprint would exceed `max_bytes`.
-    ///
-    /// Always evicts from `Reclaimable` before `Retained`. A single oversized
-    /// candidate (`bytes > max_bytes`) is still evicted when the batch is empty
-    /// so the allocator can make forward progress.
-    pub(super) fn remove_lru_batch_bounded(
-        &self,
-        batch_size: usize,
-        max_bytes: u64,
-    ) -> Vec<(BlockKey, Arc<SealedBlock>)> {
-        if batch_size == 0 || max_bytes == 0 {
-            return Vec::new();
-        }
         let removed = {
             let mut inner = self.inner.lock();
-            let mut removed = Vec::with_capacity(batch_size.min(64));
-            let mut removed_bytes = 0u64;
-            let hit_byte_cap = remove_lru_batch_from_class(
+            let mut removed = Vec::with_capacity(batch_size);
+            remove_lru_batch_from_class(
                 &mut inner,
                 ResidentClass::Reclaimable,
                 batch_size,
-                max_bytes,
-                &mut removed_bytes,
                 &mut removed,
             );
-            if !hit_byte_cap && removed.len() < batch_size && removed_bytes < max_bytes {
+            if removed.len() < batch_size {
                 remove_lru_batch_from_class(
                     &mut inner,
                     ResidentClass::Retained,
                     batch_size,
-                    max_bytes,
-                    &mut removed_bytes,
                     &mut removed,
                 );
             }
@@ -379,9 +358,15 @@ impl ReadCache {
         );
         for chunk in refresh_order.chunks(REFRESH_LOCK_CHUNK_SIZE) {
             let mut inner = self.inner.lock();
-            for key in chunk {
-                touch_in_class(&mut inner, key);
+            let mut promoted = Promoted::default();
+            for &(key, promote_tip) in chunk {
+                if promote_tip {
+                    promoted.add(touch_or_promote_prefix_evicted(&mut inner, key));
+                } else {
+                    touch_in_class(&mut inner, key);
+                }
             }
+            promoted.record();
         }
 
         let demote_items = build_demote_items(
@@ -395,7 +380,12 @@ impl ReadCache {
             let mut inner = self.inner.lock();
             let mut moved = Demoted::default();
             for &(_, key) in chunk {
-                moved.add(mark_reclaimable_with_generation(&mut inner, key, None));
+                moved.add(mark_reclaimable_with_generation(
+                    &mut inner,
+                    key,
+                    None,
+                    DemotionReason::PrefixEviction,
+                ));
             }
             total_demoted += moved.record(DemotionReason::PrefixEviction);
         }
@@ -597,6 +587,7 @@ impl ReadCache {
                     &mut inner,
                     &key,
                     Some(generation),
+                    DemotionReason::ReclaimHint,
                 ));
             }
         }
@@ -617,7 +608,9 @@ impl ReadCache {
         let mut inner = self.inner.lock();
         let mut moved = Demoted::default();
         for key in keys {
-            moved.add(mark_reclaimable_with_generation(&mut inner, key, None));
+            moved.add(mark_reclaimable_with_generation(
+                &mut inner, key, None, reason,
+            ));
         }
         moved.record(reason)
     }
@@ -722,6 +715,7 @@ fn insert_block(
                     inserted_at: Instant::now(),
                     generation,
                     bytes: footprint_bytes,
+                    demotion_reason: None,
                 },
             );
             *class_bytes(inner, class) += footprint_bytes;
@@ -814,11 +808,42 @@ impl Demoted {
     }
 }
 
+/// Blocks and bytes promoted back from reclaimable to retained in one batch.
+#[derive(Default)]
+struct Promoted {
+    blocks: i64,
+    bytes: i64,
+}
+
+impl Promoted {
+    fn add(&mut self, bytes: Option<u64>) {
+        if let Some(bytes) = bytes {
+            self.blocks += 1;
+            self.bytes += bytes as i64;
+        }
+    }
+
+    fn record(self) {
+        if self.blocks > 0 {
+            let m = core_metrics();
+            m.cache_resident_blocks
+                .add(self.blocks, &*CACHE_CLASS_RETAINED);
+            m.cache_resident_blocks
+                .add(-self.blocks, &*CACHE_CLASS_RECLAIMABLE);
+            m.cache_resident_bytes_by_class
+                .add(self.bytes, &*CACHE_CLASS_RETAINED);
+            m.cache_resident_bytes_by_class
+                .add(-self.bytes, &*CACHE_CLASS_RECLAIMABLE);
+        }
+    }
+}
+
 /// Returns the footprint moved, or `None` if the block stayed where it was.
 fn mark_reclaimable_with_generation(
     inner: &mut ReadCacheInner,
     key: &BlockKey,
     expected_generation: Option<u64>,
+    reason: DemotionReason,
 ) -> Option<u64> {
     if !inner.cache.contains_key(key) {
         return None;
@@ -829,7 +854,8 @@ fn mark_reclaimable_with_generation(
             _ => return None,
         }
     }
-    if let Some(metadata) = inner.retained.remove(key) {
+    if let Some(mut metadata) = inner.retained.remove(key) {
+        metadata.demotion_reason = Some(reason);
         inner.class_bytes.retained -= metadata.bytes;
         inner.class_bytes.reclaimable += metadata.bytes;
         inner.reclaimable.insert(key.clone(), metadata);
@@ -877,6 +903,33 @@ fn touch_in_class(inner: &mut ReadCacheInner, key: &BlockKey) {
     }
 }
 
+/// Touch a tip anchor key, promoting it back to `retained` ONLY if it was
+/// previously demoted locally by `DemotionReason::PrefixEviction` (e.g. a
+/// concurrent sibling fork treated this request's tip as an intermediate
+/// checkpoint/window). Peer-replicated blocks (`TransferRelease`,
+/// `ReclaimHint`, `BackupHint`) stay in `reclaimable` to preserve cluster dedup.
+fn touch_or_promote_prefix_evicted(inner: &mut ReadCacheInner, key: &BlockKey) -> Option<u64> {
+    if inner.retained.get(key).is_some() {
+        return None;
+    }
+    let can_promote = inner
+        .reclaimable
+        .peek(key)
+        .is_some_and(|m| m.demotion_reason == Some(DemotionReason::PrefixEviction));
+    if can_promote {
+        if let Some(mut metadata) = inner.reclaimable.remove(key) {
+            metadata.demotion_reason = None;
+            inner.class_bytes.reclaimable -= metadata.bytes;
+            inner.class_bytes.retained += metadata.bytes;
+            inner.retained.insert(key.clone(), metadata);
+            return Some(metadata.bytes);
+        }
+    } else {
+        inner.reclaimable.get(key);
+    }
+    None
+}
+
 fn min_token_span(groups: &[PrefixBlockGroup]) -> Option<usize> {
     groups
         .iter()
@@ -884,12 +937,15 @@ fn min_token_span(groups: &[PrefixBlockGroup]) -> Option<usize> {
         .min()
 }
 
+/// Build the interleaved right-to-left refresh sequence.
+/// Each entry is `(key, promote_if_prefix_evicted)`, where promotion is enabled
+/// only for this request's rightmost tip anchor (checkpoint and/or SWA window).
 fn build_refresh_order<'a>(
     full_groups: &'a [PrefixBlockGroup],
     checkpoint_groups: &'a [PrefixBlockGroup],
     window_groups: &'a [PrefixBlockGroup],
     keep_anchors_asc: &[usize],
-) -> Vec<&'a BlockKey> {
+) -> Vec<(&'a BlockKey, bool)> {
     let est: usize = full_groups.iter().map(|g| g.keys.len()).sum::<usize>()
         + keep_anchors_asc.len() * checkpoint_groups.len()
         + window_groups.iter().map(|g| g.keys.len()).sum::<usize>();
@@ -910,18 +966,23 @@ fn build_refresh_order<'a>(
             }
         }
         tagged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        order.extend(tagged.into_iter().map(|(_, _, k)| k));
+        order.extend(tagged.into_iter().map(|(_, _, k)| (k, false)));
         return order;
     };
 
     // Trailing full blocks past the rightmost anchor evict first.
+    // Note: in triple-hybrid (Full + SWA + Checkpoint) layouts, any trailing SWA
+    // blocks past `tip_t` cannot be resumed without a checkpoint past `tip_t`
+    // and are intentionally left untouched to age out naturally.
     for fg in full_groups {
         let lo = tip_t.div_ceil(fg.block_tokens).min(fg.keys.len());
-        order.extend(fg.keys[lo..].iter().rev());
+        order.extend(fg.keys[lo..].iter().rev().map(|k| (k, false)));
     }
 
     // Interleave right-to-left: each anchor (ckpt + SWA window) before its full segment.
+    let tip_idx = keep_anchors_asc.len() - 1;
     for idx in (0..keep_anchors_asc.len()).rev() {
+        let is_tip = idx == tip_idx;
         let cur_t = keep_anchors_asc[idx];
         let prev_t = if idx > 0 {
             keep_anchors_asc[idx - 1]
@@ -929,11 +990,11 @@ fn build_refresh_order<'a>(
             0
         };
         for cg in checkpoint_groups {
-            order.push(&cg.keys[cur_t / cg.block_tokens - 1]);
+            order.push((&cg.keys[cur_t / cg.block_tokens - 1], is_tip));
         }
         for wg in window_groups {
             let (lo, hi) = window_block_range(wg, cur_t);
-            order.extend(wg.keys[lo..hi].iter().rev());
+            order.extend(wg.keys[lo..hi].iter().rev().map(|k| (k, is_tip)));
         }
         for fg in full_groups {
             let hi = cur_t.div_ceil(fg.block_tokens).min(fg.keys.len());
@@ -942,7 +1003,7 @@ fn build_refresh_order<'a>(
             } else {
                 prev_t.div_ceil(fg.block_tokens).min(hi)
             };
-            order.extend(fg.keys[lo..hi].iter().rev());
+            order.extend(fg.keys[lo..hi].iter().rev().map(|k| (k, false)));
         }
     }
     order
@@ -1020,46 +1081,33 @@ fn collect_uncovered_window_blocks(
     }
 }
 
-/// Evict cache-owned entries from `class` up to `batch_size` and `max_bytes`.
-/// Returns `true` when eviction stopped at or past `max_bytes` (so the caller
-/// should not spill into a lower-priority class).
 fn remove_lru_batch_from_class(
     inner: &mut ReadCacheInner,
     class: ResidentClass,
     batch_size: usize,
-    max_bytes: u64,
-    removed_bytes: &mut u64,
     removed: &mut Vec<RemovedResident>,
-) -> bool {
+) {
     let candidates = class_lru(inner, class).len();
     for _ in 0..candidates {
         if removed.len() == batch_size {
             break;
         }
 
-        let Some((key, candidate_bytes)) = class_lru(inner, class)
+        let Some(key) = class_lru(inner, class)
             .iter()
             .next()
-            .map(|(key, meta)| (key.clone(), meta.bytes))
+            .map(|(key, _)| key.clone())
         else {
             break;
         };
         if inner.cache.is_cache_owned_only(&key) {
-            if !removed.is_empty() && removed_bytes.saturating_add(candidate_bytes) > max_bytes {
-                return true;
-            }
             let block = remove_lru(inner, class)
                 .expect("cache-owned LRU candidate must remain resident while locked");
-            *removed_bytes = removed_bytes.saturating_add(candidate_bytes);
             removed.push(block);
-            if *removed_bytes >= max_bytes {
-                return true;
-            }
         } else {
             class_lru(inner, class).get(&key);
         }
     }
-    false
 }
 
 fn record_residence_durations(
@@ -1646,61 +1694,6 @@ mod tests {
         );
     }
 
-    fn set_resident_bytes(cache: &ReadCache, key: &BlockKey, bytes: u64) {
-        let mut inner = cache.inner.lock();
-        let inner = &mut *inner;
-        if let Some(m) = inner.reclaimable.get_mut(key) {
-            inner.class_bytes.reclaimable = inner.class_bytes.reclaimable - m.bytes + bytes;
-            m.bytes = bytes;
-        } else if let Some(m) = inner.retained.get_mut(key) {
-            inner.class_bytes.retained = inner.class_bytes.retained - m.bytes + bytes;
-            m.bytes = bytes;
-        }
-    }
-
-    #[test]
-    fn remove_lru_batch_bounded_respects_byte_cap_and_allows_first_oversized() {
-        let cache = make_cache();
-        let keys: Vec<BlockKey> = (0..5u8)
-            .map(|i| BlockKey::new("ns".into(), vec![i]))
-            .collect();
-        for key in &keys {
-            cache.batch_insert(vec![(key.clone(), make_block())]);
-            set_resident_bytes(&cache, key, 100);
-        }
-        // Move keys[0..2] to reclaimable; keys[2..5] remain retained.
-        cache.mark_reclaimable_keys(&keys[..2], DemotionReason::TransferRelease);
-
-        // Cap 150 bytes: evicts keys[0] (100B), stops before keys[1] (200B > 150B),
-        // and does NOT spill into retained.
-        let evicted: Vec<BlockKey> = cache
-            .remove_lru_batch_bounded(512, 150)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(evicted, vec![keys[0].clone()]);
-        assert_class(&cache, &keys[1], ResidentClass::Reclaimable);
-        assert_class(&cache, &keys[2], ResidentClass::Retained);
-
-        // Cap 200 bytes: evicts keys[1] (100B from reclaimable) + keys[2] (100B from retained) = 200B,
-        // stops before keys[3].
-        let evicted: Vec<BlockKey> = cache
-            .remove_lru_batch_bounded(512, 200)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(evicted, vec![keys[1].clone(), keys[2].clone()]);
-
-        // First candidate oversized (100B > cap 50B) must still be evicted for forward progress.
-        let evicted: Vec<BlockKey> = cache
-            .remove_lru_batch_bounded(512, 50)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(evicted, vec![keys[3].clone()]);
-        assert_class(&cache, &keys[4], ResidentClass::Retained);
-    }
-
     #[test]
     fn refresh_prefix_pure_full_reverses_order_in_class() {
         let cache = make_cache();
@@ -2005,36 +1998,67 @@ mod tests {
     }
 
     #[test]
-    fn remove_lru_batch_bounded_exact_reclaimable_cap_does_not_rotate_retained() {
+    fn refresh_prefix_promotes_only_prefix_evicted_tip_not_transfer_demoted() {
         let cache = make_cache();
-        let r0 = BlockKey::new("ns".into(), vec![0]);
-        let h0 = BlockKey::new("ns".into(), vec![1]);
-        let h1 = BlockKey::new("ns".into(), vec![2]);
-        for k in [&r0, &h0, &h1] {
+        // Shared prefix of 6 blocks (bt=128): R2 spans 0..6 and demotes c1 (256),
+        // which is the tip of concurrent sibling request R1 (0..2).
+        let full: Vec<BlockKey> = (0..6u8)
+            .map(|b| BlockKey::new("f".into(), vec![b]))
+            .collect();
+        let ckpt: Vec<BlockKey> = (0..6u8)
+            .map(|b| BlockKey::new("c".into(), vec![b]))
+            .collect();
+        for k in full.iter().chain(&ckpt) {
             cache.batch_insert(vec![(k.clone(), make_block())]);
-            set_resident_bytes(&cache, k, 100);
         }
-        cache.mark_reclaimable_keys(std::slice::from_ref(&r0), DemotionReason::TransferRelease);
-        // Hold an external reference to h0 so scanning Retained would rotate h0 behind h1.
-        let held = cache.get_blocks(std::slice::from_ref(&h0));
-        assert_eq!(held.len(), 1);
-        // Refresh h1 so Retained LRU order is [h0 (oldest), h1 (newest)].
-        let _ = cache.get_blocks(std::slice::from_ref(&h1));
 
-        // Reclaimable r0 hits exact cap 100B: must stop without scanning Retained.
-        let evicted: Vec<BlockKey> = cache
-            .remove_lru_batch_bounded(512, 100)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(evicted, vec![r0]);
-        drop(held);
-        // h0 must still be the oldest retained block (was not rotated).
-        let next: Vec<BlockKey> = cache
-            .remove_lru_batch(1)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(next, vec![h0]);
+        let fg_r2 = PrefixBlockGroup {
+            keys: full.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+        };
+        let cg_r2 = PrefixBlockGroup {
+            keys: ckpt.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+        };
+        // R2 keeps c0 (bin 0) and tip c5; demotes c1..c4 via PrefixEviction.
+        assert_eq!(cache.refresh_prefix(&[fg_r2], &[cg_r2], &[], 768), 4);
+        assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
+
+        // Now sibling R1 finishes with prefix 0..2: c1 is R1's own tip and was
+        // demoted locally by PrefixEviction, so it promotes back to Retained.
+        let fg_r1 = PrefixBlockGroup {
+            keys: full[..2].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+        };
+        let cg_r1 = PrefixBlockGroup {
+            keys: ckpt[..2].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+        };
+        assert_eq!(cache.refresh_prefix(&[fg_r1], &[cg_r1], &[], 768), 0);
+        assert_class(&cache, &ckpt[1], ResidentClass::Retained);
+
+        // Contrast: if c1 is demoted by TransferRelease (copied by a peer),
+        // R1 refreshing c1 as tip MUST NOT promote it back to Retained.
+        cache.mark_reclaimable_keys(
+            std::slice::from_ref(&ckpt[1]),
+            DemotionReason::TransferRelease,
+        );
+        assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
+        let fg_r1b = PrefixBlockGroup {
+            keys: full[..2].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+        };
+        let cg_r1b = PrefixBlockGroup {
+            keys: ckpt[..2].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+        };
+        assert_eq!(cache.refresh_prefix(&[fg_r1b], &[cg_r1b], &[], 768), 0);
+        assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
     }
 }

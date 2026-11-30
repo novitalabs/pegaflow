@@ -120,6 +120,7 @@ class _Req:
     asks: dict[tuple[int, int], _Ask] = field(default_factory=dict)
     hit: _Hit | None = None
     saved_upto: int | None = None
+    last_save_step: int | None = None  # plan step of this request's latest save
     junction: int = 0  # where the stored full-attention prefix ends
     no_load: bool = False  # a load failed: if vLLM recomputes, never load again
     loading: frozenset[int] = frozenset()  # GPU blocks of the load in flight
@@ -169,6 +170,7 @@ class Scheduler:
         self._pins: dict[int, tuple[Any, int]] = {}  # plan step -> (pin token, blocks)
         self._pending_refreshes: dict[int, list[_RefreshPayload]] = {}
         self._pending_refresh_count = 0
+        self._dropped_refreshes = 0
         self._reported_pinned: int | None = None
         self._has_checkpoint = any(ns.group.kind == sem.CHECKPOINT for ns in layout.namespaces)
         self._keep_step_tokens = compute_keep_step_tokens(layout, eviction_alpha)
@@ -535,11 +537,14 @@ class Scheduler:
                 for i, blocks in ranges:
                     keys = nss[i].keys(request.block_hashes)
                     gpu = block_ids[nss[i].gid]
+                    before_len = len(saves)
                     saves.extend(
                         (i, keys[b], gpu[b])
                         for b in blocks
                         if b < len(keys) and b < len(gpu) and gpu[b] != 0
                     )
+                    if len(saves) > before_len:
+                        rec.last_save_step = step
             rec.saved_upto = after
         by_gid = {ns.gid: i for i, ns in enumerate(nss) if ns.group.kind == sem.CHECKPOINT}
         for req_id, states in (offers or {}).items():
@@ -555,6 +560,7 @@ class Scheduler:
                 b = boundary // bt - 1
                 if boundary % bt == 0 and 0 <= b < len(keys):
                     saves.append((i, keys[b], block_id))
+                    rec.last_save_step = step
         if saves:
             self._pins[step] = (self._pin([block_id for _, _, block_id in saves]), len(saves))
             self._plan.saves = saves
@@ -621,10 +627,16 @@ class Scheduler:
         payload = self._build_refresh_payload(rec)
         if payload is None:
             return
-        if self._pins:
+        wait_step = rec.last_save_step
+        if wait_step is not None and wait_step in self._pins:
             if self._pending_refresh_count >= _MAX_PENDING_REFRESHES:
+                self._dropped_refreshes += 1
+                logger.warning(
+                    "[PegaKVConnectorV2] pending refresh queue full (%d); dropping refresh (total_dropped=%d)",
+                    _MAX_PENDING_REFRESHES,
+                    self._dropped_refreshes,
+                )
                 return
-            wait_step = max(self._pins)
             self._pending_refreshes.setdefault(wait_step, []).append(payload)
             self._pending_refresh_count += 1
         else:
@@ -648,6 +660,9 @@ class Scheduler:
         stats, self._stats = self._stats, {}
         if self._prefetching:
             stats["pending_prefetches"] = len(self._prefetching)
+        if self._dropped_refreshes:
+            stats["dropped_prefix_refreshes"] = self._dropped_refreshes
+            self._dropped_refreshes = 0
         # GPU blocks held for unfinished saves. Reported on change only, so
         # the drop to 0 reaches the gauge too.
         pinned = sum(n for _, n in self._pins.values())

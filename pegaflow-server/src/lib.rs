@@ -599,7 +599,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         backup_max_candidates: cli.backup_max_candidates,
         backup_pull_max_bytes: cli.backup_pull_max_bytes as u64,
         backup_max_bandwidth: cli.backup_max_bandwidth as u64,
-        reclaim_batch_max_bytes: pegaflow_core::DEFAULT_RECLAIM_BATCH_MAX_BYTES,
     };
 
     if cli.pool_shards > 1 {

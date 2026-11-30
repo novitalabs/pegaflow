@@ -17,7 +17,11 @@ use pyo3::{
 };
 use std::{
     future::Future,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::runtime::{Handle, Runtime};
 use tonic::{
@@ -44,6 +48,39 @@ type PyObjectKey = (Vec<u8>, Vec<u8>);
 type PyPrefixGroup = (Vec<u8>, Vec<Vec<u8>>, u32, u32);
 /// Bounded fire-and-forget queue depth for async `refresh_prefix` hints.
 const REFRESH_PREFIX_QUEUE_DEPTH: usize = 128;
+/// Minimum interval between `warn!` logs emitted by the async `refresh_prefix`
+/// path (drops or server rejections), preventing log floods under restart or saturation.
+const REFRESH_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+struct RateLimitedWarn {
+    last_warn: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RateLimitedWarn {
+    const fn new() -> Self {
+        Self {
+            last_warn: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record_and_check(&mut self, now: Instant) -> Option<u64> {
+        let should_log = match self.last_warn {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= REFRESH_WARN_INTERVAL,
+        };
+        if should_log {
+            let suppressed = self.suppressed;
+            self.suppressed = 0;
+            self.last_warn = Some(now);
+            Some(suppressed)
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+}
 
 /// Get or create the global Tokio runtime (shared across all RPC calls)
 fn get_runtime() -> PyResult<&'static Runtime> {
@@ -258,6 +295,8 @@ struct EngineRpcClient {
     /// Bounded fire-and-forget queue for async `refresh_prefix` hints.
     /// Dropped when the client is dropped so the background task exits cleanly.
     refresh_tx: tokio::sync::mpsc::Sender<RefreshPrefixRequest>,
+    refresh_dropped: AtomicU64,
+    refresh_drop_warn: Mutex<RateLimitedWarn>,
     /// Holds the server-streaming Session response if `start_session_watcher`
     /// was called. We never poll it — the hyper connection driver keeps the
     /// underlying HTTP/2 connection alive on its own. Keeping the Streaming
@@ -317,19 +356,23 @@ impl EngineRpcClient {
             tokio::sync::mpsc::channel::<RefreshPrefixRequest>(REFRESH_PREFIX_QUEUE_DEPTH);
         let mut bg_client = client.clone();
         rt_handle.spawn(async move {
+            let mut err_warn = RateLimitedWarn::new();
             while let Some(req) = refresh_rx.recv().await {
-                match bg_client.refresh_prefix(req).await {
+                let failure = match bg_client.refresh_prefix(req).await {
                     Ok(resp) => match resp.into_inner().status {
-                        Some(st) if st.ok => {}
-                        Some(st) => {
-                            log::warn!("async refresh_prefix rejected by server: {}", st.message);
-                        }
-                        None => {
-                            log::warn!("async refresh_prefix response missing status");
-                        }
+                        Some(st) if st.ok => None,
+                        Some(st) => Some(format!("rejected by server: {}", st.message)),
+                        None => Some("response missing status".to_string()),
                     },
-                    Err(err) => {
-                        log::debug!("async refresh_prefix RPC failed: {err}");
+                    Err(err) => Some(format!("RPC failed: {err}")),
+                };
+                if let Some(msg) = failure {
+                    if let Some(suppressed) = err_warn.record_and_check(Instant::now()) {
+                        log::warn!(
+                            "async refresh_prefix {msg} (suppressed {suppressed} earlier warnings)"
+                        );
+                    } else {
+                        log::debug!("async refresh_prefix {msg}");
                     }
                 }
             }
@@ -340,6 +383,8 @@ impl EngineRpcClient {
             client,
             rt_handle,
             refresh_tx,
+            refresh_dropped: AtomicU64::new(0),
+            refresh_drop_warn: Mutex::new(RateLimitedWarn::new()),
             session_stream: Mutex::new(None),
         })
     }
@@ -858,7 +903,21 @@ impl EngineRpcClient {
                 .and_then(|r| check_v2_status("refresh_prefix", r.status));
         }
         if let Err(err) = self.refresh_tx.try_send(request) {
-            log::debug!("dropping async refresh_prefix hint: {err}");
+            let total_dropped = self.refresh_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            let suppressed = self
+                .refresh_drop_warn
+                .lock()
+                .ok()
+                .and_then(|mut w| w.record_and_check(Instant::now()));
+            if let Some(suppressed) = suppressed {
+                log::warn!(
+                    "dropping async refresh_prefix hint: {err} (total_dropped={total_dropped}, suppressed={suppressed})"
+                );
+            } else {
+                log::debug!(
+                    "dropping async refresh_prefix hint: {err} (total_dropped={total_dropped})"
+                );
+            }
         }
         Ok(())
     }

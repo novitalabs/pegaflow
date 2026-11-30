@@ -406,8 +406,9 @@ message RefreshPrefixRequest {
   repeated PrefixGroupKeys checkpoint_groups = 3;
   repeated PrefixGroupKeys window_groups = 4;
   // Fixed token interval (from token 0) for retaining intermediate anchors
-  // (checkpoints and/or sliding windows). 0 disables demotion and only
-  // refreshes full/retained groups in right-to-left order.
+  // (checkpoints and/or sliding windows). 0 disables demotion and performs
+  // right-to-left in-class refresh across full and window groups (and any
+  // resident checkpoints) without moving blocks to reclaimable.
   uint32 keep_step_tokens = 5;
 }
 
