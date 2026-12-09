@@ -350,12 +350,19 @@ message SaveObjectsResponse {
 }
 
 message QueryObjectRequest {
+  message PrefixList {
+    repeated bytes prefixes = 1;
+  }
+  message NamespaceKeys {
+    bytes namespace = 1;
+    repeated PrefixList columns = 2;
+  }
   string instance_id = 1;
-  // One namespace, in order: prefix queries count from keys[0], membership
-  // queries answer indexes into this list.
-  repeated ObjectKey keys = 2;
-  // True: the leading keys held. False: every key held in memory, on SSD or
-  // at a peer; the misses found elsewhere are fetched first.
+  // Prefix: one row and one ordered list. Members: one row per namespace,
+  // one column per recovery point, deepest first. Empty cells need no pages.
+  repeated NamespaceKeys keys = 2;
+  // A member hit holds one complete column. Positions count individual keys
+  // in row/column/page order across the input.
   bool prefix_search = 3;
   // Optional; the server generates one when empty. Poll a Loading answer
   // with the same query_id and keys.

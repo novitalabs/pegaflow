@@ -6,7 +6,7 @@ use pegaflow_proto::proto::engine::{
     QueryObjectRequest, QueryRequest, RegisterContextRequest, RegisterContextV2, ReleaseRequest,
     ResponseStatus, SaveLayer, SaveObjectsRequest, SaveRequest, SessionEvent, SessionRequest,
     ShutdownRequest, TransferMode, UnregisterRequest, engine_client::EngineClient,
-    load_block_target, query_object_response, query_response,
+    load_block_target, query_object_request, query_object_response, query_response,
 };
 use pyo3::{
     create_exception,
@@ -38,6 +38,7 @@ type PyLeaseLoad = (Vec<u8>, Vec<Vec<Option<u32>>>);
 /// `((namespace, prefix), region_idx, packed spans)`; spans are `<QQ`
 /// `(offset, len)` pairs back to back.
 type PyObjectSpans = (PyObjectKey, u32, Vec<u8>);
+type PyQueryRow = (Vec<u8>, Vec<Vec<Vec<u8>>>);
 type PyObjectKey = (Vec<u8>, Vec<u8>);
 
 /// Get or create the global Tokio runtime (shared across all RPC calls)
@@ -684,37 +685,28 @@ impl EngineRpcClient {
         .and_then(|r| check_v2_status("save_objects", r.status))
     }
 
-    /// RPC V2: look up objects of one namespace.
-    ///
-    /// `prefix_search=True` counts consecutive hits from `keys[0]`;
-    /// `False` reports every hit position and fetches misses from SSD and
-    /// peers first. While fetching the answer is `QueryLoading`; poll with
-    /// the returned query id and the same keys.
-    ///
-    /// Args:
-    ///     instance_id: Model instance ID
-    ///     keys: `(namespace, prefix)` pairs, all of one namespace
-    ///     prefix_search: Leading hits (True) or every key held anywhere,
-    ///         fetching the misses first (False)
-    ///     query_id: Id of the query being polled; empty for a new one
-    ///
-    /// Returns:
-    ///     `(query_id, QueryLoading | QueryReady)`
-    ///
-    /// Raises:
-    ///     ValueError: If the server rejects the query.
+    /// Query a FULL prefix or the deepest complete member column.
     #[pyo3(signature = (instance_id, keys, prefix_search, query_id = String::new()))]
     fn query_object(
         &self,
         py: Python<'_>,
         instance_id: String,
-        keys: Vec<PyObjectKey>,
+        keys: Vec<PyQueryRow>,
         prefix_search: bool,
         query_id: String,
     ) -> PyResult<(String, Py<PyAny>)> {
         let request = QueryObjectRequest {
             instance_id,
-            keys: keys.into_iter().map(object_key).collect(),
+            keys: keys
+                .into_iter()
+                .map(|(namespace, columns)| query_object_request::NamespaceKeys {
+                    namespace,
+                    columns: columns
+                        .into_iter()
+                        .map(|prefixes| query_object_request::PrefixList { prefixes })
+                        .collect(),
+                })
+                .collect(),
             prefix_search,
             query_id,
         };

@@ -1250,7 +1250,21 @@ impl Engine for GrpcEngineService {
         let fut = async {
             let keys = keys
                 .into_iter()
-                .map(|k| Self::object_key(Some(k)))
+                .map(|row| {
+                    Ok(pegaflow_core::NamespaceQuery {
+                        namespace: Self::digest(row.namespace, "namespace")?,
+                        columns: row
+                            .columns
+                            .into_iter()
+                            .map(|col| {
+                                col.prefixes
+                                    .into_iter()
+                                    .map(|p| Self::digest(p, "prefix"))
+                                    .collect()
+                            })
+                            .collect::<Result<_, Status>>()?,
+                    })
+                })
                 .collect::<Result<Vec<_>, Status>>()?;
             let query_id = (!query_id.is_empty()).then_some(query_id.as_str());
             let (query_id, answer) = self
@@ -1265,11 +1279,12 @@ impl Engine for GrpcEngineService {
                 && let Some(first) = keys.first()
                 && let Ok(mut t) = self.hll_tracker.lock()
             {
-                let misses: Vec<&[u8]> = keys[(*hits).min(keys.len())..]
+                let prefixes = &first.columns[0];
+                let misses: Vec<&[u8]> = prefixes[(*hits).min(prefixes.len())..]
                     .iter()
-                    .map(|k| k.prefix.as_slice())
+                    .map(|k| k.as_slice())
                     .collect();
-                t.record_namespaced_misses(&first.namespace, keys.len() as u64, &misses);
+                t.record_namespaced_misses(&first.namespace, prefixes.len() as u64, &misses);
             }
             Ok((query_id, answer))
         };

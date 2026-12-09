@@ -12,6 +12,7 @@ from .layout import Layout
 
 logger = logging.getLogger(__name__)
 
+QueryRows = list[tuple[int, list[list[bytes]]]]
 Lease = tuple[int, bytes]  # server index and its opaque lease
 
 
@@ -19,7 +20,7 @@ Lease = tuple[int, bytes]  # server index and its opaque lease
 class _Ask:
     """One namespace query of a lookup; ``hits`` is None while Loading."""
 
-    keys: list[bytes]
+    rows: QueryRows
     prefix: bool
     query_id: str = ""
     hits: list[int] | None = None
@@ -28,8 +29,9 @@ class _Ask:
 
 @dataclass
 class QueryState:
-    # Per (node, namespace index, phase), the answer of the lookup in progress.
-    asks: dict[tuple[int, int, int], _Ask] = field(default_factory=dict)
+    # Per (node, FULL namespace index or -1 for members), the answer of the lookup in progress.
+    asks: dict[tuple[int, int], _Ask] = field(default_factory=dict)
+    member_outcome: str | None = None
 
 
 class QueryLoading(Exception):
@@ -67,16 +69,15 @@ class TpShardQueries:
             self._pool.shutdown()
 
     def query(
-        self, rec: QueryState, i: int, keys: list[bytes], prefix: bool, phase: int = 0
+        self, rec: QueryState, rows: QueryRows, prefix: bool
     ) -> tuple[list[int], tuple[Lease, ...]]:
         if self._pool is None:
-            hits, lease = self._query_node(rec, 0, i, keys, prefix, phase)
+            hits, lease = self._query_node(rec, 0, rows, prefix)
             return hits, (lease,) if lease else ()
         futures = [
-            self._pool.submit(self._query_node, rec, node, i, keys, prefix, phase)
+            self._pool.submit(self._query_node, rec, node, rows, prefix)
             for node in range(len(self._servers))
         ]
-        # Finish every call before the scheduler retries or frees per-node leases.
         wait(futures)
         answers = []
         pending = QueryPass()
@@ -84,79 +85,43 @@ class TpShardQueries:
             with pending:
                 answers.append(future.result())
         pending.wait()
+        hits = [positions for positions, _ in answers]
         if prefix:
-            common_hits = min((positions for positions, _ in answers), key=len)
+            common = min(hits, key=len)
         else:
-            common = set(answers[0][0])
-            for positions, _ in answers[1:]:
-                common.intersection_update(positions)
-            common_hits = sorted(common)
-
-        leases = []
-        for node, (positions, lease) in enumerate(answers):
-            if prefix and len(positions) > len(common_hits):
-                lease = self._narrow_prefix(node, i, rec.asks[node, i, phase], common_hits)
-            if lease and common_hits:
-                leases.append(lease)
-        return common_hits, tuple(leases)
-
-    def _narrow_prefix(self, node: int, i: int, ask: _Ask, common_hits: list[int]) -> Lease | None:
-        # Keep the original pin until the exact replacement has been acquired.
-        replacement = None
-        common = len(common_hits)
-        if common:
-            layout, rpc = self._servers[node]
-            ns = layout.namespaces[i].namespace
-            _, answer = rpc.query_object(
-                self._instance_id, [(ns, key) for key in ask.keys[:common]], True, ""
-            )
-            if getattr(answer, "num_hit_blocks", None) != common or not answer.lease:
-                if lease := getattr(answer, "lease", None):
-                    self.release([(node, lease)])
-                raise RuntimeError(
-                    f"TP shard {node} could not lease the common {common}-object prefix"
-                )
-            replacement = (node, answer.lease)
-        if ask.lease:
-            self.release([ask.lease])
-        ask.hits, ask.lease = common_hits, replacement
-        return replacement
+            same = all(h == hits[0] for h in hits)
+            if same:
+                rec.member_outcome = "same_hit" if hits[0] else "both_miss"
+            else:
+                rec.member_outcome = "different_positive" if all(hits) else "one_miss"
+            common = hits[0] if same else []
+        leases = tuple(lease for _, lease in answers if lease and common)
+        return common, leases
 
     def _query_node(
-        self, rec: QueryState, node: int, i: int, keys: list[bytes], prefix: bool, phase: int
+        self, rec: QueryState, node: int, rows: QueryRows, prefix: bool
     ) -> tuple[list[int], Lease | None]:
-        """Hit positions into ``keys`` and the lease; raises ``QueryLoading``.
-
-        A kept answer for the same keys is reused. A query still loading for
-        other keys is polled with its own keys first (the server answers
-        positions of the keys it was asked), then discarded, as v1 drops a
-        drifted probe.
-        """
-        ask = rec.asks.get((node, i, phase))
-        if ask is not None and ask.hits is not None and (ask.keys, ask.prefix) != (keys, prefix):
+        slot = node, rows[0][0] if prefix else -1
+        ask = rec.asks.get(slot)
+        if ask and ask.hits is not None and ask.rows != rows:
             self.release([ask.lease] if ask.lease else [])
             ask = None
         if ask is None:
-            ask = rec.asks[(node, i, phase)] = _Ask(list(keys), prefix)
+            ask = rec.asks[slot] = _Ask(rows, prefix)
         if ask.hits is None:
             layout, rpc = self._servers[node]
-            ns = layout.namespaces[i].namespace
+            keys = [(layout.namespaces[i].namespace, columns) for i, columns in ask.rows]
             ask.query_id, answer = rpc.query_object(
-                self._instance_id,
-                [(ns, k) for k in ask.keys],
-                ask.prefix,
-                ask.query_id,
+                self._instance_id, keys, ask.prefix, ask.query_id
             )
-            if not hasattr(answer, "num_hit_blocks"):  # QueryLoading
+            if not hasattr(answer, "num_hit_blocks"):
                 raise QueryLoading
-            hits = (
-                list(answer.hit_positions) if not ask.prefix else list(range(answer.num_hit_blocks))
-            )
+            hits = list(range(answer.num_hit_blocks)) if prefix else list(answer.hit_positions)
             if hits and not answer.lease:
-                raise RuntimeError(f"namespace {i}: {len(hits)} hits without a lease")
+                raise RuntimeError(f"TP shard {node} returned hits without a lease")
             ask.hits, ask.lease = hits, ((node, answer.lease) if answer.lease else None)
-        if (ask.keys, ask.prefix) != (keys, prefix):
-            return self._query_node(rec, node, i, keys, prefix, phase)
+        if ask.rows != rows:
+            return self._query_node(rec, node, rows, prefix)
         return ask.hits, ask.lease
 
     def drop_asks(self, rec: QueryState, kept: Container[Lease] = ()) -> None:

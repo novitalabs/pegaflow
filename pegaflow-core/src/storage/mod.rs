@@ -10,6 +10,7 @@ use bytesize::ByteSize;
 use log::{debug, info, warn};
 use std::collections::HashSet;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -122,6 +123,7 @@ pub(crate) struct StorageEngine {
     #[cfg(feature = "rdma")]
     rdma_transport: Option<Arc<RdmaTransport>>,
     blockwise_alloc: bool,
+    object_reclaim: AtomicBool,
     metaserver_client: Option<Arc<MetaServerClient>>,
     transfer_lock: Arc<transfer_lock::TransferLockManager>,
 }
@@ -296,6 +298,7 @@ impl StorageEngine {
                 #[cfg(feature = "rdma")]
                 rdma_transport,
                 blockwise_alloc,
+                object_reclaim: AtomicBool::new(false),
                 metaserver_client,
                 transfer_lock,
             }
@@ -466,8 +469,8 @@ impl StorageEngine {
 
     /// Start fetching `keys` of one namespace for `id`, each on its own;
     /// see [`PrefetchScheduler::start_members`].
-    pub(crate) fn start_members(&self, id: &str, keys: Vec<BlockKey>) -> bool {
-        self.prefetch.start_members(id, keys)
+    pub(crate) fn start_members(&self, id: &str, candidates: Vec<Vec<BlockKey>>) -> bool {
+        self.prefetch.start_members(id, candidates)
     }
 
     /// Poll the fetch [`Self::start_members`] started for `id`.
@@ -581,7 +584,14 @@ impl StorageEngine {
         while largest_free < required_bytes {
             let used_before = self.allocator.usage().0;
 
-            let evicted = self.read_cache.remove_lru_batch(RECLAIM_BATCH_SIZE);
+            let budget = if self.object_reclaim.load(Ordering::Relaxed) {
+                (required_bytes - largest_free).min(4 << 30)
+            } else {
+                u64::MAX
+            };
+            let evicted = self
+                .read_cache
+                .remove_lru_batch_bounded(RECLAIM_BATCH_SIZE, budget);
 
             if evicted.is_empty() {
                 break;
@@ -733,7 +743,15 @@ impl StorageEngine {
 
     /// Tell the MetaServer whether this node serves an inference instance;
     /// it decides the decode backup role from this.
+    pub(crate) fn register_object_instance(&self) {
+        self.object_reclaim.store(true, Ordering::Relaxed);
+        self.set_has_instance(true);
+    }
+
     pub(crate) fn set_has_instance(&self, has_instance: bool) {
+        if !has_instance {
+            self.object_reclaim.store(false, Ordering::Relaxed);
+        }
         if let Some(client) = &self.metaserver_client {
             client.set_has_instance(has_instance);
         }
