@@ -69,7 +69,7 @@ For a TP replica spanning nodes, run one server per node in the workers' CUDA IP
 }
 ```
 
-List one endpoint per node in vLLM node-rank order, with equal numbers of consecutive ranks per node. Each worker registers its local device on its node's server. On vLLM 0.35 the connector declares `KVCacheAccess.LEGACY_IPC` so each registered allocation supports CUDA IPC export. Within each node, one rank saves each distinct part and all local ranks holding the same part can restore it. With TP8/DCP1 and four ranks per node, the replicated MLA and indexer pages have one saver per node. TP-sharded KDA has four savers per node. The segment namespace includes its global rank range and layout, so compatible engine instances can reuse cached state. The scheduler queries all servers and intersects the available positions before choosing a restore boundary. Each worker loads from its local server using that server's leases. On BLHNC layouts a group containing MLA and indexer pages of different sizes uses one compound slot per saving rank, with one byte span for each physical layer.
+List one endpoint per node in vLLM node-rank order, with equal numbers of consecutive ranks per node. Each worker registers its local device on its node's server. On vLLM 0.35 the connector declares `KVCacheAccess.LEGACY_IPC` so each registered allocation supports CUDA IPC export. Within each node, one rank saves each distinct part and all local ranks holding the same part can restore it. With TP8/DCP1 and four ranks per node, the replicated MLA and indexer pages have one saver per node. TP-sharded KDA has four savers per node. The segment namespace includes its global rank range and layout, so compatible engine instances can reuse cached state. The scheduler queries all servers and intersects the available positions before choosing a restore boundary. On a prefix query, a shard with a longer hit acquires a lease for exactly the common prefix before releasing its original lease. Each worker loads from its local server using that server's leases. On BLHNC layouts a group containing MLA and indexer pages of different sizes uses one compound slot per saving rank, with one byte span for each physical layer.
 
 ### Kimi K3.1 Pro on two four-GPU nodes
 
@@ -93,6 +93,8 @@ VLLM_KV_CACHE_LAYOUT=BLHNC OMP_NUM_THREADS=4 vllm serve "$MODEL" \
     --speculative-config "{\"method\":\"dspark\",\"model\":\"$DRAFT\",\"num_speculative_tokens\":4}" \
     --kv-transfer-config "$KV_CONFIG" "${api[@]}"
 ```
+
+The two-node GPU replay used TP8/DCP1. For TP8/DCP8, DCP reuses the eight TP ranks. Each four-rank node then holds four distinct MLA token partitions. In this Kimi layout the joint restore boundary grows from 1,408 to 11,264 tokens. The DCP8 layout has source-level coverage; the two-node GPU replay results apply to DCP1.
 
 The external-cache replay keeps global prefix caching enabled so vLLM hashes blocks and offers boundary states. Its vLLM 0.35 benchmark subclass overrides the bound cache manager's `prefix_cache_lookup_enabled(request)` to return false for measured requests and calls the original method for controls. This lets the scheduler ask PegaFlow with zero locally computed tokens. Setting `skip_reading_prefix_cache` also prevents the external hit. Verify the replay with `vllm:prompt_tokens_by_source_total` and the change in `pegaflow_load_bytes_total` on each server.
 

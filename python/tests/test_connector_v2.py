@@ -253,13 +253,13 @@ class Loading:
 
 
 class FakeRpc:
-    """Holds a set of (namespace, prefix) keys; leases are counters."""
+    """Track stored keys and the keys pinned by each outstanding lease."""
 
     def __init__(self, stored: set[tuple[bytes, bytes]]):
         self.stored = stored
         self.loading = 0  # answer Loading this many times first
         self.members_loading = 0  # same, for membership queries only
-        self.leases: set[bytes] = set()
+        self.leases: dict[bytes, list[tuple[bytes, bytes]]] = {}
         self.queries: list[tuple[bool, int]] = []
         self.query_ids: list[str] = []
 
@@ -279,13 +279,13 @@ class FakeRpc:
             while n < len(keys) and keys[n] in self.stored:
                 n += 1
             hits = list(range(n))
-        lease = f"lease{len(self.leases)}".encode() if hits else b""
+        lease = f"lease{len(self.queries)}".encode() if hits else b""
         if lease:
-            self.leases.add(lease)
+            self.leases[lease] = [keys[i] for i in hits]
         return query_id, Ready(len(hits), lease, [] if prefix else hits)
 
     def release(self, lease):
-        self.leases.discard(lease)
+        self.leases.pop(lease, None)
 
 
 @dataclass
@@ -496,19 +496,69 @@ def test_cross_node_lookup_intersects_checkpoints_and_routes_leases():
         )
 
     left, right = server(a, (0, 2)), server(b, (0, 1, 3))
+    right.stored.remove((b.namespaces[0].namespace, hashes[-1]))
     right.members_loading = 1
     scheduler = Scheduler(a, left, "instance", [(b, right)])
     request = Req("r", 17, hashes)
     try:
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (4, True)
-        assert len(left.queries) == 2
+        # The exact prefix pin survives the checkpoint Loading/retry.
+        assert left.queries == [(True, 4), (True, 3), (False, 3)]
         scheduler.update_state_after_alloc(request, ([1, 2, 3, 4], [5, 6, 7, 8]), 4)
         (load,) = scheduler.take_plan().loads
         assert not load.fail and load.blocks == [(0, hashes[0], 1), (1, hashes[0], 5)]
         assert set(load.leases) == {
             (n, lease) for n, rpc in enumerate((left, right)) for lease in rpc.leases
         }
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("peer_hits", [0, 2, 4], ids=["miss", "shorter-peer", "equal"])
+def test_cross_node_prefix_leases_pin_only_the_common_blocks(peer_hits):
+    layout = _layout(FULL4)
+    (full,) = layout.namespaces
+    hashes = _hashes(4)
+    keys = [(full.namespace, h) for h in hashes]
+    left, right = FakeRpc(set(keys)), FakeRpc(set(keys[:peer_hits]))
+    scheduler = Scheduler(layout, left, "instance", [(layout, right)])
+    request = Req("r", 17, hashes)
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (peer_hits * 4, bool(peer_hits))
+        expected_pins = [keys[:peer_hits]] if peer_hits else []
+        assert list(left.leases.values()) == list(right.leases.values()) == expected_pins
+        assert right.queries == [(True, 4)]
+        assert left.queries == ([(True, 4), (True, 2)] if peer_hits == 2 else [(True, 4)])
+        if peer_hits:
+            scheduler.update_state_after_alloc(request, ([1, 2, 3, 4],), peer_hits * 4)
+            (load,) = scheduler.take_plan().loads
+            assert load.leases == [(0, next(iter(left.leases))), (1, next(iter(right.leases)))]
+    finally:
+        scheduler.shutdown()
+
+
+def test_failed_exact_prefix_query_releases_original_and_partial_leases(monkeypatch):
+    layout = _layout(FULL4)
+    (full,) = layout.namespaces
+    hashes = _hashes(4)
+    keys = [(full.namespace, h) for h in hashes]
+    first, second, shortest = (FakeRpc(set(keys[:n])) for n in (4, 3, 2))
+    query = second.query_object
+
+    def short_replacement(instance, requested, prefix, query_id):
+        if requested == keys[:2]:
+            assert list(first.leases.values()) == [keys[:2]]
+            assert list(second.leases.values()) == [keys[:3]] and query_id == ""
+            requested = requested[:1]
+        return query(instance, requested, prefix, query_id)
+
+    monkeypatch.setattr(second, "query_object", short_replacement)
+    scheduler = Scheduler(layout, first, "instance", [(layout, second), (layout, shortest)])
+    try:
+        assert scheduler.get_num_new_matched_tokens(Req("r", 17, hashes), 0) == (0, False)
+        assert second.queries == [(True, 4), (True, 1)]
+        assert not any(server.leases for server in (first, second, shortest))
     finally:
         scheduler.shutdown()
 
@@ -600,6 +650,15 @@ def test_release_manager_policy_sets_group_resume_geometry():
         sem.Group(sem.CHECKPOINT, 1408),
         sem.Group(sem.WINDOW, 1408, 2047),
     ]
+    # With TP8/DCP8 every DCP lane holds distinct MLA bytes, including
+    # the four lanes on the second node after its slot IDs are made local.
+    mla = layout.namespaces[0]
+    assert mla.roles == tuple((lane, True) for lane in range(8))
+    halves = [layout.for_node(node, 4).namespaces[0] for node in (0, 1)]
+    assert halves[0].namespace != halves[1].namespace
+    for part in halves:
+        assert part.roles == tuple((slot, True) for slot in range(4))
+        assert part.hash_scale == 8 and part.group == mla.group
 
 
 def test_mixed_pages_survive_scheduler_spec_collapse_and_round_trip():
