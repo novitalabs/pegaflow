@@ -150,6 +150,7 @@ class Scheduler:
         self._unpin: Callable[[Any], None] | None = None
         self._pins: dict[int, tuple[Any, int]] = {}  # plan step -> (pin token, blocks)
         self._reported_pinned: int | None = None
+        self._resume_step = sem.step_of(layout.groups)
         self._has_checkpoint = any(ns.group.kind == sem.CHECKPOINT for ns in layout.namespaces)
         self._prefetching: dict[str, float] = {}  # req id -> first Loading answer
         self._stats: dict[str, Any] = {}
@@ -522,12 +523,12 @@ class Scheduler:
                 continue
             for gid, block_id, boundary in states:
                 i = by_gid.get(gid)
-                if i is None or block_id == 0:
+                if i is None or block_id == 0 or boundary <= 0 or boundary % self._resume_step:
                     continue
                 bt = nss[i].group.block_tokens
                 keys = nss[i].keys(rec.request.block_hashes)
                 b = boundary // bt - 1
-                if boundary % bt == 0 and 0 <= b < len(keys):
+                if b < len(keys):
                     saves.append((i, keys[b], block_id))
         if saves:
             self._pins[step] = (self._pin([block_id for _, _, block_id in saves]), len(saves))

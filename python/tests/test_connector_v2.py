@@ -470,6 +470,23 @@ def test_load_failure_by_block_or_receive_stops_loading(failed, bad_blocks, load
     assert s.get_num_new_matched_tokens(req, 0) == expected
 
 
+def test_checkpoint_saves_only_at_joint_resume_boundaries():
+    # A KDA checkpoint is offered on every fine page, while DCP shards MLA
+    # across eight ranks. Only every eighth checkpoint can resume a request.
+    page = 1408
+    layout = _layout(sem.Group(sem.FULL, page * 8), sem.Group(sem.CHECKPOINT, page))
+    scheduler = Scheduler(layout, FakeRpc(set()), "inst")
+    pins = []
+    scheduler.bind_pins(lambda ids: pins.extend(ids), lambda _: None)
+    hashes = _hashes(17)
+    request = Req("r", 17 * page + 1, hashes)
+    scheduler.get_num_new_matched_tokens(request, 0)
+    offers = [(1, b, b * page) for b in range(1, 18)]
+    scheduler.plan_saves([], lambda _: None, {"r": offers})
+    assert scheduler.take_plan().saves == [(1, hashes[7], 8), (1, hashes[15], 16)]
+    assert pins == [8, 16]
+
+
 def test_saves_pin_blocks_until_every_worker_saved():
     layout = _layout(FULL4, CKPT4)
     rpc = FakeRpc(set())
