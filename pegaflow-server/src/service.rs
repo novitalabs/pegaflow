@@ -4,22 +4,22 @@ use crate::metric::record_rpc_result;
 use crate::proto::engine::engine_server::Engine;
 use crate::proto::engine::{
     HealthRequest, HealthResponse, LoadObjectsRequest, LoadObjectsResponse, LoadRequest,
-    LoadResponse, QueryBlocksForTransferRequest, QueryBlocksForTransferResponse, QueryLoading,
-    QueryObjectRequest, QueryObjectResponse, QueryReady, QueryRequest, QueryResponse,
-    RdmaHandshakeRequest, RdmaHandshakeResponse, RegisterContextRequest, RegisterContextResponse,
-    RegisterContextV2, RegisterContextV2Response, ReleaseRequest, ReleaseResponse,
-    ReleaseTransferLockRequest, ReleaseTransferLockResponse, ResponseStatus, SaveObjectsRequest,
-    SaveObjectsResponse, SaveRequest, SaveResponse, SessionEvent, SessionRequest, ShutdownRequest,
-    ShutdownResponse, TransferBlockInfo, TransferMode as ProtoTransferMode, TransferSlotInfo,
-    UnregisterRequest, UnregisterResponse, load_block_target, query_object_response,
-    query_response,
+    LoadResponse, PrefixGroupKeys, QueryBlocksForTransferRequest, QueryBlocksForTransferResponse,
+    QueryLoading, QueryObjectRequest, QueryObjectResponse, QueryReady, QueryRequest, QueryResponse,
+    RdmaHandshakeRequest, RdmaHandshakeResponse, RefreshPrefixRequest, RefreshPrefixResponse,
+    RegisterContextRequest, RegisterContextResponse, RegisterContextV2, RegisterContextV2Response,
+    ReleaseRequest, ReleaseResponse, ReleaseTransferLockRequest, ReleaseTransferLockResponse,
+    ResponseStatus, SaveObjectsRequest, SaveObjectsResponse, SaveRequest, SaveResponse,
+    SessionEvent, SessionRequest, ShutdownRequest, ShutdownResponse, TransferBlockInfo,
+    TransferMode as ProtoTransferMode, TransferSlotInfo, UnregisterRequest, UnregisterResponse,
+    load_block_target, query_object_response, query_response,
 };
 use crate::registry::RegistryHandle;
 use crate::session::SessionRegistry;
 use log::{debug, info, warn};
 use pegaflow_core::{
     EngineError, LayerSave, NamespaceMeta, NamespaceRole, ObjectKey, ObjectQueryStatus,
-    ObjectSpans, PegaEngine, PrefetchStatus, QueryLeaseId, Span,
+    ObjectSpans, PegaEngine, PrefetchStatus, PrefixGroup, QueryLeaseId, Span,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -1398,6 +1398,72 @@ impl Engine for GrpcEngineService {
         let result = trace_in_span!(root, fut).await;
         Self::log_v2("load_objects", &result, start, &detail);
         Ok(Response::new(LoadObjectsResponse {
+            status: Some(Self::v2_status(&result)),
+        }))
+    }
+
+    async fn refresh_prefix(
+        &self,
+        request: Request<RefreshPrefixRequest>,
+    ) -> Result<Response<RefreshPrefixResponse>, Status> {
+        let start = Instant::now();
+        let RefreshPrefixRequest {
+            instance_id,
+            full_groups,
+            checkpoint_groups,
+            window_groups,
+            keep_step_tokens,
+        } = request.into_inner();
+        let total_keys: usize = full_groups
+            .iter()
+            .chain(&checkpoint_groups)
+            .chain(&window_groups)
+            .map(|g| g.keys.len())
+            .sum();
+        let detail = format!(
+            "instance_id={instance_id} full={} ckpt={} win={} keys={total_keys} step={keep_step_tokens}",
+            full_groups.len(),
+            checkpoint_groups.len(),
+            window_groups.len(),
+        );
+        let parse_groups = |groups: Vec<PrefixGroupKeys>| -> Result<Vec<PrefixGroup>, Status> {
+            groups
+                .into_iter()
+                .map(|g| {
+                    let namespace = Self::digest(g.namespace, "namespace")?;
+                    let keys = g
+                        .keys
+                        .into_iter()
+                        .map(|k| Self::digest(k, "key"))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(PrefixGroup {
+                        namespace,
+                        keys,
+                        block_tokens: g.block_tokens,
+                        window_tokens: g.window_tokens,
+                    })
+                })
+                .collect()
+        };
+        let result = async {
+            if instance_id.is_empty() {
+                return Err(Status::invalid_argument("instance_id must not be empty"));
+            }
+            let full = parse_groups(full_groups)?;
+            let ckpts = parse_groups(checkpoint_groups)?;
+            let wins = parse_groups(window_groups)?;
+            self.engine
+                .refresh_prefix(&instance_id, &full, &ckpts, &wins, keep_step_tokens)
+                .await
+                .map_err(Self::map_engine_error)
+        }
+        .await;
+        let detail = match &result {
+            Ok(demoted) => format!("{detail} demoted={demoted}"),
+            Err(_) => detail,
+        };
+        Self::log_v2("refresh_prefix", &result, start, &detail);
+        Ok(Response::new(RefreshPrefixResponse {
             status: Some(Self::v2_status(&result)),
         }))
     }

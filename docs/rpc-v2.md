@@ -12,6 +12,7 @@ V2 sits next to the v1 KV block RPCs in the same `Engine` service. A deployment 
 | `SaveObjects` | Devices that save | Copies each object's spans of every layer into its group's slots in pinned memory; returns after the copy |
 | `QueryObject` | Scheduler | Continuous FULL prefix or deepest complete column of members; returns `Loading` while fetching, then `Ready` with a lease |
 | `LoadObjects` | Every device | Copies its group's slots of leased objects into the device's HBM; completion lands in a `LoadState` |
+| `RefreshPrefix` | Scheduler | Refreshes a finished request's prefix in-class from rightmost to leftmost and soft-demotes superseded intermediate checkpoints / sliding-window blocks into `reclaimable` |
 | `Release`, `Session` | Scheduler | Same as v1. The server only logs `SessionRequest.namespace` |
 
 Business errors come back in `ResponseStatus status` (`ok = false`). The gRPC status is only for transport errors.
@@ -102,6 +103,8 @@ The two-node GPU replay used TP8/DCP1. For TP8/DCP8, DCP reuses the eight TP ran
 The external-cache replay keeps global prefix caching enabled so vLLM hashes blocks and offers boundary states. Its vLLM 0.35 benchmark subclass overrides the bound cache manager's `prefix_cache_lookup_enabled(request)` to return false for measured requests and calls the original method for controls. This lets the scheduler ask PegaFlow with zero locally computed tokens. Setting `skip_reading_prefix_cache` also prevents the external hit. Verify the replay with `vllm:prompt_tokens_by_source_total` and the change in `pegaflow_load_bytes_total` on each server.
 
 Run the E2E suite with `PEGAFLOW_E2E_CONNECTOR=v2` to exercise the connector.
+
+RefreshPrefix updates cache replacement order after a request finishes its saves. Hybrid layouts retain the shallowest resident intermediate checkpoint per fixed interval, the complete tip and the SWA windows required by retained points. The byte target used to set the interval defaults to 15% (pegaflow.eviction_alpha).
 
 ## Known Issues and Non-goals
 
