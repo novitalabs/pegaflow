@@ -235,23 +235,30 @@ impl ReadCache {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn remove_lru_batch(&self, batch_size: usize) -> Vec<(BlockKey, Arc<SealedBlock>)> {
+        self.remove_lru_batch_bounded(batch_size, u64::MAX)
+    }
+
+    pub(super) fn remove_lru_batch_bounded(
+        &self,
+        batch_size: usize,
+        max_bytes: u64,
+    ) -> Vec<(BlockKey, Arc<SealedBlock>)> {
         let removed = {
             let mut inner = self.inner.lock();
             let mut removed = Vec::with_capacity(batch_size);
-            remove_lru_batch_from_class(
-                &mut inner,
-                ResidentClass::Reclaimable,
-                batch_size,
-                &mut removed,
-            );
-            if removed.len() < batch_size {
-                remove_lru_batch_from_class(
+            let mut remaining = max_bytes;
+            for class in [ResidentClass::Reclaimable, ResidentClass::Retained] {
+                if remove_lru_batch_from_class(
                     &mut inner,
-                    ResidentClass::Retained,
+                    class,
                     batch_size,
+                    &mut remaining,
                     &mut removed,
-                );
+                ) {
+                    break;
+                }
             }
             inner.pressured |= !removed.is_empty();
             removed
@@ -630,12 +637,13 @@ fn remove_lru_batch_from_class(
     inner: &mut ReadCacheInner,
     class: ResidentClass,
     batch_size: usize,
+    remaining: &mut u64,
     removed: &mut Vec<RemovedResident>,
-) {
+) -> bool {
     let candidates = class_lru(inner, class).len();
     for _ in 0..candidates {
-        if removed.len() == batch_size {
-            break;
+        if removed.len() == batch_size || *remaining == 0 {
+            return true;
         }
 
         let Some(key) = class_lru(inner, class)
@@ -646,6 +654,14 @@ fn remove_lru_batch_from_class(
             break;
         };
         if inner.cache.is_cache_owned_only(&key) {
+            let bytes = class_lru(inner, class)
+                .peek(&key)
+                .expect("resident LRU candidate")
+                .bytes;
+            if !removed.is_empty() && bytes > *remaining {
+                return true;
+            }
+            *remaining = remaining.saturating_sub(bytes);
             let block = remove_lru(inner, class)
                 .expect("cache-owned LRU candidate must remain resident while locked");
             removed.push(block);
@@ -653,6 +669,7 @@ fn remove_lru_batch_from_class(
             class_lru(inner, class).get(&key);
         }
     }
+    false
 }
 
 fn record_residence_durations(

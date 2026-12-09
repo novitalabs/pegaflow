@@ -304,16 +304,14 @@ class EngineRpcClient:
     def query_object(
         self,
         instance_id: str,
-        keys: list[tuple[bytes, bytes]],
+        keys: list[tuple[bytes, list[list[bytes]]]],
         prefix_search: bool,
         query_id: str = "",
     ) -> tuple[str, QueryLoading | QueryReady]:
-        """RPC V2: look up objects of one namespace.
+        """Query a FULL prefix or the deepest complete column of member pages.
 
-        ``prefix_search=True`` counts consecutive hits from ``keys[0]``.
-        ``False`` reports every hit position and fetches misses from SSD
-        and peers first. While fetching, the answer is ``QueryLoading``:
-        poll again with the returned query id and the same keys.
+        Rows carry a namespace and one list of page prefixes per candidate.
+        Prefix queries send one row and one list. Poll Loading with the original request.
 
         Returns:
             ``(query_id, outcome)``.

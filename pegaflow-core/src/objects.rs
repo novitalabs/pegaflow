@@ -19,7 +19,7 @@
 //! the SSD cache, RDMA fetch and MetaServer registration with KV blocks. The
 //! engine never interprets a namespace beyond comparing its bytes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -52,6 +52,13 @@ impl ObjectKey {
     fn block_key(&self) -> BlockKey {
         BlockKey::new(hex(&self.namespace), self.prefix.to_vec())
     }
+}
+
+/// One namespace row of a QueryObject request. Each column lists the pages
+/// needed from this namespace at that recovery point.
+pub struct NamespaceQuery {
+    pub namespace: [u8; 32],
+    pub columns: Vec<Vec<[u8; 32]>>,
 }
 
 /// Keys log as the first 8 bytes of each digest.
@@ -567,12 +574,32 @@ impl ObjectStore {
             .ok_or_else(|| EngineError::InstanceMissing(format!("{instance} (device {device_id})")))
     }
 
-    fn shape(&self, instance: &str, namespace: &[u8; 32]) -> Result<Arc<Shape>, EngineError> {
-        self.instances
-            .lock()
+    fn query_consumers(
+        &self,
+        instance: &str,
+        rows: &[NamespaceQuery],
+    ) -> Result<usize, EngineError> {
+        let instances = self.instances.lock();
+        let inst = instances
             .get(instance)
-            .ok_or_else(|| EngineError::InstanceMissing(instance.to_string()))?
-            .shape(namespace)
+            .ok_or_else(|| EngineError::InstanceMissing(instance.to_string()))?;
+        let Some(first) = rows.first() else {
+            return Ok(0);
+        };
+        let consumers = inst.shape(&first.namespace)?.world_size;
+        for row in &rows[1..] {
+            if inst.shape(&row.namespace)?.world_size != consumers
+                || inst.devices.values().any(|dev| {
+                    dev.roles.contains_key(&first.namespace)
+                        != dev.roles.contains_key(&row.namespace)
+                })
+            {
+                return Err(EngineError::InvalidArgument(
+                    "member namespaces have different consumers".into(),
+                ));
+            }
+        }
+        Ok(consumers as usize)
     }
 }
 
@@ -687,7 +714,7 @@ impl PegaEngine {
                 }
                 inst.namespaces.entry(ns).or_insert(n);
             }
-            self.storage.set_has_instance(true);
+            self.storage.register_object_instance();
         }
         info!(
             "Registered context v2: instance={instance_id} device={device_id} \
@@ -696,47 +723,47 @@ impl PegaEngine {
         Ok(())
     }
 
-    /// Answer a query over `keys` of one namespace of `instance_id`.
-    ///
-    /// With `prefix_search` it is v1 `QueryPrefetch` without
-    /// `wait_for_full_prefix`: the leading keys in memory, or `Loading` while
-    /// SSD and peers bring more in. Otherwise every key stands on its own:
-    /// keys not in memory are fetched from peers and SSD, and the answer is
-    /// `Loading` until that ends. Poll with the same `query_id` and keys; a
-    /// `None` id gets a fresh one. Returns the id and the answer.
+    /// Return the continuous FULL prefix or the deepest complete member column.
     pub async fn query_object(
         &self,
         instance_id: &str,
         query_id: Option<&str>,
-        keys: &[ObjectKey],
+        rows: &[NamespaceQuery],
         prefix_search: bool,
     ) -> Result<(String, ObjectQueryStatus), EngineError> {
         let query_id = query_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
-        let Some(first) = keys.first() else {
-            if !self.objects.instances.lock().contains_key(instance_id) {
-                return Err(EngineError::InstanceMissing(instance_id.to_string()));
-            }
-            let empty = ObjectQueryStatus::Ready {
-                hits: 0,
-                lease: None,
-                hit_positions: Vec::new(),
-            };
-            return Ok((query_id, empty));
-        };
-        if keys.iter().any(|k| k.namespace != first.namespace) {
+        let consumers = self.objects.query_consumers(instance_id, rows)?;
+        let width = rows.first().map_or(0, |row| row.columns.len());
+        if rows.iter().any(|row| row.columns.len() != width)
+            || (prefix_search && !rows.is_empty() && (rows.len() != 1 || width != 1))
+        {
             return Err(EngineError::InvalidArgument(
-                "query keys span more than one namespace".into(),
+                "invalid QueryObject row or column count".into(),
             ));
         }
-        let shape = self.objects.shape(instance_id, &first.namespace)?;
-        let consumers = shape.world_size as usize;
+        let mut columns = vec![Vec::new(); width];
+        let mut keys = Vec::new();
+        for row in rows {
+            let ns = hex(&row.namespace);
+            for (col, prefixes) in columns.iter_mut().zip(&row.columns) {
+                for prefix in prefixes {
+                    col.push(keys.len());
+                    keys.push(BlockKey::new(ns.clone(), prefix.to_vec()));
+                }
+            }
+        }
         let tag = format!("objects:{instance_id}:{query_id}");
-        let block_keys: Vec<BlockKey> = keys.iter().map(ObjectKey::block_key).collect();
-        let status = if prefix_search {
-            self.query_object_prefix(instance_id, &tag, &block_keys, consumers)
+        let status = if keys.is_empty() {
+            ObjectQueryStatus::Ready {
+                hits: 0,
+                lease: None,
+                hit_positions: vec![],
+            }
+        } else if prefix_search {
+            self.query_object_prefix(instance_id, &tag, &keys, consumers)
                 .await
         } else {
-            self.query_object_members(instance_id, &tag, &block_keys, consumers)
+            self.query_object_members(instance_id, &tag, &keys, &columns, consumers)
                 .await
         };
         Ok((query_id, status))
@@ -777,6 +804,7 @@ impl PegaEngine {
         instance_id: &str,
         tag: &str,
         keys: &[BlockKey],
+        columns: &[Vec<usize>],
         consumers: usize,
     ) -> ObjectQueryStatus {
         // A finished fetch answers the query even when it found nothing:
@@ -793,34 +821,44 @@ impl PegaEngine {
                 }
                 MembersPoll::Idle => (false, HashMap::new()),
             };
-        // Touch what is resident; fetched blocks evicted since are still held here.
-        let found: Vec<Option<Arc<SealedBlock>>> = self
+        // Probe without changing LRU order. Only the winning column is touched.
+        let found = self
             .storage
-            .get_blocks_aligned(keys)
+            .peek_blocks(keys)
             .into_iter()
             .zip(keys)
-            .map(|(b, k)| b.or_else(|| fetched.get(k).cloned()))
-            .collect();
+            .map(|(resident, key)| resident.or_else(|| fetched.get(key).cloned()))
+            .collect::<Vec<_>>();
+        let best = columns
+            .iter()
+            .position(|col| col.iter().all(|&i| found[i].is_some()));
         if !polled {
-            let mut seen = HashSet::new();
-            let missing: Vec<BlockKey> = keys
+            let missing: Vec<Vec<BlockKey>> = columns[..best.unwrap_or(columns.len())]
                 .iter()
-                .zip(&found)
-                .filter(|(k, b)| b.is_none() && seen.insert(*k))
-                .map(|(k, _)| k.clone())
+                .map(|col| {
+                    col.iter()
+                        .filter(|&&i| found[i].is_none())
+                        .map(|&i| keys[i].clone())
+                        .collect()
+                })
                 .collect();
             if self.storage.start_members(tag, missing) {
                 return ObjectQueryStatus::Loading;
             }
         }
+        let positions = best.map_or(&[][..], |i| columns[i].as_slice());
+        let selected: Vec<_> = positions.iter().map(|&i| keys[i].clone()).collect();
         let mut held = HashMap::new();
-        let mut hit_positions = Vec::new();
-        for (i, (k, b)) in keys.iter().zip(found).enumerate() {
-            if let Some(b) = b {
-                hit_positions.push(i as u32);
-                held.insert(k.clone(), b);
+        for ((&i, key), resident) in positions
+            .iter()
+            .zip(selected.iter())
+            .zip(self.storage.get_blocks_aligned(&selected))
+        {
+            if let Some(block) = resident.or_else(|| found[i].clone()) {
+                held.insert(key.clone(), block);
             }
         }
+        let hit_positions: Vec<_> = positions.iter().map(|&i| i as u32).collect();
         let metrics = core_metrics();
         metrics
             .cache_block_hits
