@@ -3,10 +3,11 @@ use pegaflow_core::LoadState;
 use pegaflow_proto::proto::engine::{
     DeviceRegion, HealthRequest, LeaseLoad, LoadBlockIds, LoadBlockTarget, LoadGroup,
     LoadObjectsRequest, LoadRequest, NamespaceMeta, NamespaceRole, ObjectKey, ObjectSpans,
-    QueryObjectRequest, QueryRequest, RegisterContextRequest, RegisterContextV2, ReleaseRequest,
-    ResponseStatus, SaveLayer, SaveObjectsRequest, SaveRequest, SessionEvent, SessionRequest,
-    ShutdownRequest, TransferMode, UnregisterRequest, engine_client::EngineClient,
-    load_block_target, query_object_request, query_object_response, query_response,
+    PrefixGroupKeys, QueryObjectRequest, QueryRequest, RefreshPrefixRequest,
+    RegisterContextRequest, RegisterContextV2, ReleaseRequest, ResponseStatus, SaveLayer,
+    SaveObjectsRequest, SaveRequest, SessionEvent, SessionRequest, ShutdownRequest, TransferMode,
+    UnregisterRequest, engine_client::EngineClient, load_block_target, query_object_request,
+    query_object_response, query_response,
 };
 use pyo3::{
     create_exception,
@@ -16,7 +17,11 @@ use pyo3::{
 };
 use std::{
     future::Future,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::runtime::{Handle, Runtime};
 use tonic::{
@@ -39,6 +44,43 @@ type PyLeaseLoad = (Vec<u8>, Vec<Vec<Option<u32>>>);
 /// `(offset, len)` pairs back to back.
 type PyObjectSpans = (PyObjectKey, u32, Vec<u8>);
 type PyObjectKey = (Vec<u8>, Vec<u8>);
+/// `(namespace, keys, block_tokens, window_tokens)` for `refresh_prefix`.
+type PyPrefixGroup = (Vec<u8>, Vec<Vec<u8>>, u32, u32);
+/// Bounded fire-and-forget queue depth for async `refresh_prefix` hints.
+const REFRESH_PREFIX_QUEUE_DEPTH: usize = 128;
+/// Minimum interval between `warn!` logs emitted by the async `refresh_prefix`
+/// path (drops or server rejections), preventing log floods under restart or saturation.
+const REFRESH_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+struct RateLimitedWarn {
+    last_warn: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RateLimitedWarn {
+    const fn new() -> Self {
+        Self {
+            last_warn: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record_and_check(&mut self, now: Instant) -> Option<u64> {
+        let should_log = match self.last_warn {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= REFRESH_WARN_INTERVAL,
+        };
+        if should_log {
+            let suppressed = self.suppressed;
+            self.suppressed = 0;
+            self.last_warn = Some(now);
+            Some(suppressed)
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+}
 
 /// Get or create the global Tokio runtime (shared across all RPC calls)
 fn get_runtime() -> PyResult<&'static Runtime> {
@@ -260,6 +302,11 @@ struct EngineRpcClient {
     endpoint: String,
     client: EngineClient<Channel>,
     rt_handle: Handle,
+    /// Bounded fire-and-forget queue for async `refresh_prefix` hints.
+    /// Dropped when the client is dropped so the background task exits cleanly.
+    refresh_tx: tokio::sync::mpsc::Sender<RefreshPrefixRequest>,
+    refresh_dropped: AtomicU64,
+    refresh_drop_warn: Mutex<RateLimitedWarn>,
     /// Holds the server-streaming Session response if `start_session_watcher`
     /// was called. We never poll it — the hyper connection driver keeps the
     /// underlying HTTP/2 connection alive on its own. Keeping the Streaming
@@ -315,11 +362,39 @@ impl EngineRpcClient {
             .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_SIZE);
         let rt_handle = rt.handle().clone();
+        let (refresh_tx, mut refresh_rx) =
+            tokio::sync::mpsc::channel::<RefreshPrefixRequest>(REFRESH_PREFIX_QUEUE_DEPTH);
+        let mut bg_client = client.clone();
+        rt_handle.spawn(async move {
+            let mut err_warn = RateLimitedWarn::new();
+            while let Some(req) = refresh_rx.recv().await {
+                let failure = match bg_client.refresh_prefix(req).await {
+                    Ok(resp) => match resp.into_inner().status {
+                        Some(st) if st.ok => None,
+                        Some(st) => Some(format!("rejected by server: {}", st.message)),
+                        None => Some("response missing status".to_string()),
+                    },
+                    Err(err) => Some(format!("RPC failed: {err}")),
+                };
+                if let Some(msg) = failure {
+                    if let Some(suppressed) = err_warn.record_and_check(Instant::now()) {
+                        log::warn!(
+                            "async refresh_prefix {msg} (suppressed {suppressed} earlier warnings)"
+                        );
+                    } else {
+                        log::debug!("async refresh_prefix {msg}");
+                    }
+                }
+            }
+        });
 
         Ok(Self {
             endpoint,
             client,
             rt_handle,
+            refresh_tx,
+            refresh_dropped: AtomicU64::new(0),
+            refresh_drop_warn: Mutex::new(RateLimitedWarn::new()),
             session_stream: Mutex::new(None),
         })
     }
@@ -787,6 +862,74 @@ impl EngineRpcClient {
             Ok(c.load_objects(request).await?.into_inner())
         })
         .and_then(|r| check_v2_status("load_objects", r.status))
+    }
+
+    /// RPC V2: refresh a finished request's prefix in-class from rightmost to
+    /// leftmost and soft-demote superseded intermediate checkpoints / SWA blocks.
+    ///
+    /// By default (`wait=False`), enqueues onto a bounded background channel and
+    /// returns immediately (fire-and-forget; drops the hint if the queue is full).
+    /// Pass `wait=True` to wait synchronously for server completion (tests/benchmarks).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 binding mirrors the RefreshPrefix request shape"
+    )]
+    #[pyo3(signature = (instance_id, full_groups, checkpoint_groups, window_groups, keep_step_tokens, wait = false))]
+    fn refresh_prefix(
+        &self,
+        py: Python<'_>,
+        instance_id: String,
+        full_groups: Vec<PyPrefixGroup>,
+        checkpoint_groups: Vec<PyPrefixGroup>,
+        window_groups: Vec<PyPrefixGroup>,
+        keep_step_tokens: u32,
+        wait: bool,
+    ) -> PyResult<()> {
+        let to_proto = |groups: Vec<PyPrefixGroup>| -> Vec<PrefixGroupKeys> {
+            groups
+                .into_iter()
+                .map(
+                    |(namespace, keys, block_tokens, window_tokens)| PrefixGroupKeys {
+                        namespace,
+                        keys,
+                        block_tokens,
+                        window_tokens,
+                    },
+                )
+                .collect()
+        };
+        let request = RefreshPrefixRequest {
+            instance_id,
+            full_groups: to_proto(full_groups),
+            checkpoint_groups: to_proto(checkpoint_groups),
+            window_groups: to_proto(window_groups),
+            keep_step_tokens,
+        };
+        if wait {
+            return self
+                .call(py, "refresh_prefix", |mut c| async move {
+                    Ok(c.refresh_prefix(request).await?.into_inner())
+                })
+                .and_then(|r| check_v2_status("refresh_prefix", r.status));
+        }
+        if let Err(err) = self.refresh_tx.try_send(request) {
+            let total_dropped = self.refresh_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            let suppressed = self
+                .refresh_drop_warn
+                .lock()
+                .ok()
+                .and_then(|mut w| w.record_and_check(Instant::now()));
+            if let Some(suppressed) = suppressed {
+                log::warn!(
+                    "dropping async refresh_prefix hint: {err} (total_dropped={total_dropped}, suppressed={suppressed})"
+                );
+            } else {
+                log::debug!(
+                    "dropping async refresh_prefix hint: {err} (total_dropped={total_dropped})"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Release a query lease.

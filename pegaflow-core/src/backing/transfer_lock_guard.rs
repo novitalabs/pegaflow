@@ -207,6 +207,14 @@ mod tests {
         ) -> Result<Response<pegaflow_proto::proto::engine::LoadObjectsResponse>, Status> {
             Err(Status::unimplemented("stub"))
         }
+
+        async fn refresh_prefix(
+            &self,
+            _request: Request<pegaflow_proto::proto::engine::RefreshPrefixRequest>,
+        ) -> Result<Response<pegaflow_proto::proto::engine::RefreshPrefixResponse>, Status>
+        {
+            Err(Status::unimplemented("stub"))
+        }
     }
 
     /// Serve a ReleaseCounter on an ephemeral loopback port; return a

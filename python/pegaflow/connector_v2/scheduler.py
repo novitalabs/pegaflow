@@ -32,9 +32,20 @@ from typing import Any
 
 from . import semantics as sem
 from .layout import Layout
+from .policy import DEFAULT_EVICTION_ALPHA, compute_keep_step_tokens
 from .tp_shards import Lease, QueryLoading, QueryState, TpShardQueries
 
 logger = logging.getLogger(__name__)
+
+# Bounded pending refresh queue waiting for in-flight saves to seal.
+_MAX_PENDING_REFRESHES = 256
+_PrefixGroupPayload = tuple[int, list[bytes], int, int]
+_RefreshPayload = tuple[
+    list[_PrefixGroupPayload],
+    list[_PrefixGroupPayload],
+    list[_PrefixGroupPayload],
+    int,
+]
 
 
 @dataclass
@@ -75,6 +86,7 @@ class _Req:
     queries: QueryState = field(default_factory=QueryState)
     hit: _Hit | None = None
     saved_upto: int | None = None
+    last_save_step: int | None = None  # plan step of this request's latest save
     junction: int = 0  # where the stored full-attention prefix ends
     member_reported: bool = False
     no_load: bool = False  # a load failed: if vLLM recomputes, never load again
@@ -83,21 +95,38 @@ class _Req:
 
 class Scheduler:
     def __init__(
-        self, layout: Layout, rpc: Any, instance_id: str, peers: Sequence[tuple[Layout, Any]] = ()
+        self,
+        layout: Layout,
+        rpc: Any,
+        instance_id: str,
+        peers: Sequence[tuple[Layout, Any]] = (),
+        *,
+        eviction_alpha: float = DEFAULT_EVICTION_ALPHA,
     ):
         self._layout = layout
-        self._shards = TpShardQueries(((layout, rpc), *peers), instance_id)
+        self._servers = ((layout, rpc), *peers)
+        self._instance_id = instance_id
+        self._shards = TpShardQueries(self._servers, instance_id)
         self._reqs: dict[str, _Req] = {}
         self._plan = StepPlan()
         self._steps = 0
         self._pin: Callable[[list[int]], Any] | None = None
         self._unpin: Callable[[Any], None] | None = None
         self._pins: dict[int, tuple[Any, int]] = {}  # plan step -> (pin token, blocks)
+        self._pending_refreshes: dict[int, list[_RefreshPayload]] = {}
+        self._pending_refresh_count = 0
+        self._dropped_refreshes = 0
         self._reported_pinned: int | None = None
         self._resume_step = sem.step_of(layout.groups)
         self._has_checkpoint = any(ns.group.kind == sem.CHECKPOINT for ns in layout.namespaces)
+        self._keep_step_tokens = compute_keep_step_tokens(layout, eviction_alpha)
         self._prefetching: dict[str, float] = {}  # req id -> first Loading answer
         self._stats: dict[str, Any] = {}
+        logger.info(
+            "[PegaKVConnectorV2] prefix refresh: eviction_alpha=%s keep_step_tokens=%d",
+            eviction_alpha,
+            self._keep_step_tokens,
+        )
 
     # ------------------------------------------------------------------ hits
     def _rec(self, request: Any) -> _Req:
@@ -423,11 +452,14 @@ class Scheduler:
                 for i, blocks in ranges:
                     keys = nss[i].keys(request.block_hashes)
                     gpu = block_ids[nss[i].gid]
+                    before_len = len(saves)
                     saves.extend(
                         (i, keys[b], gpu[b])
                         for b in blocks
                         if b < len(keys) and b < len(gpu) and gpu[b] != 0
                     )
+                    if len(saves) > before_len:
+                        rec.last_save_step = step
             rec.saved_upto = after
         by_gid = {ns.gid: i for i, ns in enumerate(nss) if ns.group.kind == sem.CHECKPOINT}
         for req_id, states in (offers or {}).items():
@@ -443,6 +475,7 @@ class Scheduler:
                 b = boundary // bt - 1
                 if b < len(keys):
                     saves.append((i, keys[b], block_id))
+                    rec.last_save_step = step
         if saves:
             self._pins[step] = (self._pin([block_id for _, _, block_id in saves]), len(saves))
             self._plan.saves = saves
@@ -452,6 +485,12 @@ class Scheduler:
         for s in [s for s in self._pins if s <= step]:
             assert self._unpin is not None
             self._unpin(self._pins.pop(s)[0])
+        if self._pending_refreshes:
+            for s in sorted(k for k in self._pending_refreshes if k <= step):
+                payloads = self._pending_refreshes.pop(s)
+                self._pending_refresh_count -= len(payloads)
+                for payload in payloads:
+                    self._send_refresh(payload)
 
     def has_pending_saves(self) -> bool:
         return bool(self._pins)
@@ -467,12 +506,77 @@ class Scheduler:
         if rec is not None:
             self._drop_hit(rec)
             self._shards.drop_asks(rec.queries)
+            self._schedule_refresh(rec)
+
+    def _build_refresh_payload(self, rec: _Req) -> _RefreshPayload | None:
+        request = rec.request
+        hashes = getattr(request, "block_hashes", None)
+        if not hashes:
+            return None
+        num_tokens = int(getattr(request, "num_tokens", 0) or 0)
+        if num_tokens <= 0:
+            return None
+        full_groups: list[_PrefixGroupPayload] = []
+        ckpt_groups: list[_PrefixGroupPayload] = []
+        win_groups: list[_PrefixGroupPayload] = []
+        for i, ns in enumerate(self._layout.namespaces):
+            bt = ns.group.block_tokens
+            n_blocks = num_tokens // bt
+            if n_blocks <= 0:
+                continue
+            keys = ns.keys(hashes)[:n_blocks]
+            if not keys:
+                continue
+            entry = (i, keys, bt, ns.group.window_tokens)
+            if ns.group.kind == sem.FULL:
+                full_groups.append(entry)
+            elif ns.group.kind == sem.CHECKPOINT:
+                ckpt_groups.append(entry)
+            elif ns.group.kind == sem.WINDOW:
+                win_groups.append(entry)
+        if not full_groups and not ckpt_groups and not win_groups:
+            return None
+        return (full_groups, ckpt_groups, win_groups, self._keep_step_tokens)
+
+    def _schedule_refresh(self, rec: _Req) -> None:
+        payload = self._build_refresh_payload(rec)
+        if payload is None:
+            return
+        wait_step = rec.last_save_step
+        if wait_step is not None and wait_step in self._pins:
+            if self._pending_refresh_count >= _MAX_PENDING_REFRESHES:
+                self._dropped_refreshes += 1
+                logger.warning(
+                    "[PegaKVConnectorV2] pending refresh queue full (%d); dropping refresh (total_dropped=%d)",
+                    _MAX_PENDING_REFRESHES,
+                    self._dropped_refreshes,
+                )
+                return
+            self._pending_refreshes.setdefault(wait_step, []).append(payload)
+            self._pending_refresh_count += 1
+        else:
+            self._send_refresh(payload)
+
+    def _send_refresh(self, payload: _RefreshPayload) -> None:
+        full_groups, ckpt_groups, win_groups, keep_step_tokens = payload
+        for layout, rpc in self._servers:
+            groups = [
+                [(layout.namespaces[i].namespace, keys, bt, win) for i, keys, bt, win in group]
+                for group in (full_groups, ckpt_groups, win_groups)
+            ]
+            try:
+                rpc.refresh_prefix(self._instance_id, *groups, keep_step_tokens)
+            except Exception:
+                logger.warning("[PegaKVConnectorV2] refresh_prefix failed", exc_info=True)
 
     def take_stats(self) -> dict[str, Any]:
         """Stats since the last call, as ``PegaKVConnectorStats`` data."""
         stats, self._stats = self._stats, {}
         if self._prefetching:
             stats["pending_prefetches"] = len(self._prefetching)
+        if self._dropped_refreshes:
+            stats["dropped_prefix_refreshes"] = self._dropped_refreshes
+            self._dropped_refreshes = 0
         # GPU blocks held for unfinished saves. Reported on change only, so
         # the drop to 0 reaches the gauge too.
         pinned = sum(n for _, n in self._pins.values())
@@ -484,6 +588,8 @@ class Scheduler:
         for rec in self._reqs.values():
             self._drop_hit(rec)
             self._shards.drop_asks(rec.queries)
+        self._pending_refreshes.clear()
+        self._pending_refresh_count = 0
         self._shards.release(lease for lp in self._plan.loads for lease in lp.leases)
         self._plan.loads.clear()
         self._shards.shutdown()
