@@ -115,6 +115,21 @@ class Layout:
         return Layout(tuple(namespaces))
 
 
+def full_attention_kv_heads(vllm_config: Any) -> int | None:
+    """A model-wide head count is usable only when it also describes the draft and all layers."""
+    counts = set()
+    draft = getattr(vllm_config.speculative_config, "draft_model_config", None)
+    for model in (vllm_config.model_config, draft):
+        if model is None:
+            continue
+        counts.add(model.get_total_num_kv_heads())
+        arch = getattr(model, "model_arch_config", None)
+        for override in getattr(arch, "per_layer_overrides", None) or ():
+            if "total_num_kv_heads" in override:
+                counts.add(override["total_num_kv_heads"])
+    return counts.pop() if len(counts) == 1 else None
+
+
 def _content(spec: Any, par: Parallel, gid: int, kv_heads: int | None) -> tuple[int, ...]:
     """Per world rank, which part of a layer it holds: its head shard over TP
     and, for a DCP-sharded spec, its DCP rank. Ranks with equal values hold
@@ -130,7 +145,7 @@ def _content(spec: Any, par: Parallel, gid: int, kv_heads: int | None) -> tuple[
     elif name == "MambaSpec":
         heads = 1 if getattr(spec, "tp_replicated", False) else tp
     else:
-        replicas = kv_heads if name == "FullAttentionSpec" else None
+        replicas = kv_heads if name in ("FullAttentionSpec", "AttentionSpec") else None
         heads = min(tp, getattr(spec, "max_tp_shards", None) or replicas or tp)
     if tp % heads:
         raise Unsupported(f"group {gid}: tp_size {tp} is not a multiple of {heads} shards")
@@ -283,7 +298,8 @@ def build_layout(
         ):
             raise Unsupported(f"group {gid}: BLHNC placement differs from per-layer page sizes")
         pages = set(sizes)
-        contents = {_content(s, par, gid, kv_heads) for s in specs}
+        model_heads = kv_heads if all(g.kind == sem.FULL for g in groups) else None
+        contents = {_content(s, par, gid, model_heads) for s in specs}
         if len(groups) != 1 or len(contents) != 1:
             raise Unsupported(f"group {gid}: layers differ in kind or rank split")
         (group,), (content,) = groups, contents
@@ -315,6 +331,9 @@ def build_layout(
             "kind": [group.kind, group.block_tokens, group.window_tokens],
             "kv_cache_layout": getattr(kv_cache_config, "kv_cache_layout", None),
         }
+        if doc["kv_cache_layout"] == "BHLNC":
+            # Old writers treated interleaved layer pages as contiguous.
+            doc["page_format"] = "per-head-spans"
         if packed_spans:
             doc["packed_spans"] = packed_spans
         blob = json.dumps(doc, sort_keys=True, default=str).encode()

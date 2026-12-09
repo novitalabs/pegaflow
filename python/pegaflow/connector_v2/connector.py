@@ -27,7 +27,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from pegaflow.connector.common import resolve_instance_id
 from pegaflow.connector.connector_metrics import PegaKVConnectorStats, PegaPromMetrics
 
-from .layout import Parallel, Unsupported, build_layout
+from .layout import Parallel, Unsupported, build_layout, full_attention_kv_heads
 from .policy import Policy
 from .scheduler import Scheduler, StepPlan
 from .worker import Region, Worker
@@ -108,7 +108,7 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
             "hash_algo": getattr(cc, "prefix_caching_hash_algo", None),
         }
         extra = self._kv_transfer_config.kv_connector_extra_config or {}
-        kv_heads = mc.get_total_num_kv_heads()
+        kv_heads = full_attention_kv_heads(vllm_config)
         nodes = getattr(pc, "nnodes_within_dp", getattr(pc, "nnodes", 1))
         if nodes > 1:
             identity["parallel"] = (
@@ -355,7 +355,11 @@ def _share(tensor: torch.Tensor) -> Region:
     if len(handle) != 66:
         raise Unsupported(f"unexpected CUDA IPC handle of {len(handle)} bytes")
     offset = storage_offset + tensor.data_ptr() - storage.data_ptr()
-    return Region(bytes(handle[2:]), storage_offset + storage_size, offset)
+    # vLLM exposes attention pages as [block, head, state, content] views.
+    heads, head_stride = (
+        (tensor.shape[1], tensor.stride(1) * tensor.element_size()) if tensor.ndim == 4 else (1, 0)
+    )
+    return Region(bytes(handle[2:]), storage_offset + storage_size, offset, heads, head_stride)
 
 
 def _server_device_id() -> int:

@@ -9,6 +9,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from pegaflow.connector_v2 import semantics as sem
@@ -18,6 +19,7 @@ from pegaflow.connector_v2.layout import (
     Parallel,
     Unsupported,
     build_layout,
+    full_attention_kv_heads,
 )
 from pegaflow.connector_v2.policy import Policy
 from pegaflow.connector_v2.scheduler import LoadPlan, Scheduler, StepPlan
@@ -62,6 +64,10 @@ class _Spec:
     page_size_bytes: int
     max_tp_shards: int | None = None
     num_kv_heads: int | None = None  # per TP rank, as vLLM's
+
+
+class AttentionSpec(_Spec):
+    pass
 
 
 class FullAttentionSpec(_Spec):
@@ -664,24 +670,68 @@ class _Ready:
         pass
 
 
-def test_release_manager_policy_sets_group_resume_geometry():
-    def group(policy, specs, *, sharded=False, **params):
-        return SimpleNamespace(
-            manager_config=SimpleNamespace(
-                manager_cls=type(policy, (), {}), params=SimpleNamespace(**params)
-            ),
-            kv_cache_specs=specs,
-            layer_names=list(specs),
-            block_size=1408,
-            dcp_sharded=sharded,
-            sliding_window_reach=2047,
-        )
+def _release_group(policy, specs, *, sharded=False, **params):
+    return SimpleNamespace(
+        manager_config=SimpleNamespace(
+            manager_cls=type(policy, (), {}), params=SimpleNamespace(**params)
+        ),
+        kv_cache_specs=specs,
+        layer_names=list(specs),
+        block_size=1408,
+        dcp_sharded=sharded,
+        sliding_window_reach=2047,
+    )
 
+
+@pytest.mark.parametrize(
+    "draft_heads,overrides,expected",
+    [(None, None, 2), (2, None, 2), (4, None, None), (None, [{"total_num_kv_heads": 1}], None)],
+)
+def test_full_attention_head_count_must_apply_to_every_layer(draft_heads, overrides, expected):
+    main = SimpleNamespace(
+        get_total_num_kv_heads=lambda: 2,
+        model_arch_config=SimpleNamespace(per_layer_overrides=overrides),
+    )
+    draft = (
+        None if draft_heads is None else SimpleNamespace(get_total_num_kv_heads=lambda: draft_heads)
+    )
+    config = SimpleNamespace(
+        model_config=main, speculative_config=SimpleNamespace(draft_model_config=draft)
+    )
+    assert full_attention_kv_heads(config) == expected
+
+
+@pytest.mark.parametrize(
+    "policy,max_shards,local_roles",
+    [
+        ("FullAttentionManager", None, _r(0, 0, 0, 0)),
+        ("FullAttentionManager", 4, _r(0, 0, 1, 1)),
+        ("SlidingWindowManager", None, _r(0, 1, 2, 3)),
+    ],
+)
+def test_release_gqa_saves_each_distinct_part_per_node(policy, max_shards, local_roles):
+    spec = AttentionSpec(1408, 16, num_kv_heads=1, max_tp_shards=max_shards)
+    full = _release_group("FullAttentionManager", {"anchor": spec}, sharded=True)
+    target = _release_group(policy, {"target": spec}, sharded=True)
+    layout = build_layout(_Config([full, target]), Parallel(8), {}, kv_heads=2)
+    assert layout.namespaces[1].num_groups == 2 * sum(save for _, save in local_roles)
+    for node in range(2):
+        ns = layout.for_node(node, 4).namespaces[1]
+        assert ns.roles == local_roles
+
+
+def test_release_manager_policy_sets_group_resume_geometry():
     cfg = _Config(
         [
-            group("FullAttentionManager", {"mla": MLAAttentionSpec(1408, 811008)}, sharded=True),
-            group("MambaManager", {"kda": MambaSpec(1408, 915456)}, enable_prefix_caching=True),
-            group("DFlashSlidingWindowManager", {"draft": FullAttentionSpec(1408, 720896)}),
+            _release_group(
+                "FullAttentionManager", {"mla": MLAAttentionSpec(1408, 811008)}, sharded=True
+            ),
+            _release_group(
+                "MambaManager", {"kda": MambaSpec(1408, 915456)}, enable_prefix_caching=True
+            ),
+            _release_group(
+                "DFlashSlidingWindowManager", {"draft": FullAttentionSpec(1408, 720896)}
+            ),
         ],
         hash_block_size=1408,
     )
@@ -736,6 +786,48 @@ def test_mixed_pages_survive_scheduler_spec_collapse_and_round_trip():
         w.shutdown()
     assert rpc.loaded_objects == rpc.saved[0]
     assert struct.unpack("<4Q", rpc.loaded_objects[0][2]) == (264, 16, 832, 64)
+
+
+@pytest.mark.parametrize("order", ["BHLNC", "LHBNC", "BLHNC", "BLNHC", "LBHNC", "LBNHC"])
+def test_worker_round_trips_layer_views(order):
+    dims = {"B": 4, "L": 2, "H": 2, "N": 2, "C": 4}
+    raw = np.arange(128, dtype=np.uint8)
+    cache = raw.reshape([dims[d] for d in order]).transpose([order.index(d) for d in "BLHNC"])
+    views = {"a": cache[:, 0], "b": cache[:, 1]}
+
+    def share(view):
+        return Region(
+            b"h" * 64,
+            raw.nbytes,
+            view.ctypes.data - raw.ctypes.data,
+            view.shape[1],
+            view.strides[1],
+        )
+
+    layout = build_layout(_Config([_Group(["a", "b"], FullAttentionSpec(4, 16))]), Parallel(), {})
+    rpc = _Rpc()
+    w = Worker(layout, rpc, "inst", 0, 0, lambda: _State(1), _Ready)
+    key = b"k" * 32
+    try:
+        w.register(views, {name: v.strides[0] for name, v in views.items()}, share)
+        w.save(StepPlan(step=1, saves=[(0, key, 1)]))
+        w.start(StepPlan(loads=[LoadPlan("r", [(0, b"lease")], [(0, key, 2)])]))
+    finally:
+        w.shutdown()
+
+    ((_, _, saved),) = rpc.saved[0]
+    ((_, _, loaded),) = rpc.loaded_objects
+    payload = b"".join(raw[at : at + n].tobytes() for at, n in struct.iter_unpack("<QQ", saved))
+    original = cache[1].copy()
+    raw.fill(0)
+    cursor = 0
+    for at, n in struct.iter_unpack("<QQ", loaded):
+        raw[at : at + n] = np.frombuffer(payload, dtype=np.uint8, count=n, offset=cursor)
+        cursor += n
+    np.testing.assert_array_equal(cache[2], original)
+    assert not cache[[0, 1, 3]].any()
+    if order in ("BHLNC", "LHBNC"):
+        assert payload == original.tobytes()
 
 
 def test_worker_registers_one_region_and_packs_spans():

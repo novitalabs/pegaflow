@@ -7,7 +7,7 @@ drive it with fakes.
 
 Spans: vLLM 0.32 puts the whole KV cache of a rank in one allocation, layer
 ``l`` of block ``b`` at ``offset_l + b * block_stride_l``. One object (one
-block of one namespace) gathers the physical page span of every layer.
+block of one namespace) gathers the physical byte runs of every layer.
 
 Roles: per namespace, this rank loads slot group ``NsSpec.roles[rank]`` and
 saves it when flagged (one group per part, or per part on each CPU socket,
@@ -41,7 +41,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,13 +68,29 @@ class Region:
     handle: bytes  # 64-byte cudaIpcMemHandle of the allocation
     size: int  # bytes from the allocation base to the end of the storage
     offset: int  # tensor data_ptr - allocation base
+    heads: int = 1
+    head_stride: int = 0  # bytes between heads in the layer view
+
+    def page_runs(self, size: int, block_stride: int) -> Iterator[tuple[int, int]]:
+        """Offsets and lengths of this layer's page in block zero."""
+        runs = 1
+        if self.head_stride * self.heads > size or block_stride < size:
+            runs = self.heads
+        width, remainder = divmod(size, runs)
+        if remainder or width > block_stride or (runs > 1 and width > self.head_stride):
+            raise Unsupported(
+                f"cannot address {size}-byte page with block stride {block_stride}, "
+                f"{self.heads} heads and head stride {self.head_stride}"
+            )
+        for head in range(runs):
+            yield self.offset + head * self.head_stride, width
 
 
 @dataclass
 class _NsGeometry:
     region: int
-    offsets: np.ndarray  # per layer, bytes into the region
-    strides: np.ndarray  # per layer, bytes between blocks
+    offsets: np.ndarray  # per span, bytes into the region
+    strides: np.ndarray  # per span, bytes between blocks
     sizes: np.ndarray
 
 
@@ -170,11 +186,10 @@ class Worker:
                 elif region != idx:
                     raise Unsupported(f"namespace of group {ns.gid} spans several allocations")
                 stride = block_strides[name]
-                if stride < size:
-                    raise Unsupported(f"layer {name}: block stride {stride} < page {size}")
-                offsets.append(r.offset)
-                strides.append(stride)
-                sizes.append(size)
+                for offset, width in r.page_runs(size, stride):
+                    offsets.append(offset)
+                    strides.append(stride)
+                    sizes.append(width)
             assert region is not None
             geometry.append(
                 _NsGeometry(
