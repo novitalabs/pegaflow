@@ -7,11 +7,18 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 import pytest
 
 from pegaflow.connector_v2 import semantics as sem
-from pegaflow.connector_v2.layout import Layout, NsSpec, Parallel, Unsupported, build_layout
+from pegaflow.connector_v2.layout import (
+    Layout,
+    NsSpec,
+    Parallel,
+    Unsupported,
+    build_layout,
+)
 from pegaflow.connector_v2.policy import Policy
 from pegaflow.connector_v2.scheduler import LoadPlan, Scheduler, StepPlan
 from pegaflow.connector_v2.worker import Region, Worker
@@ -470,6 +477,42 @@ def test_load_failure_by_block_or_receive_stops_loading(failed, bad_blocks, load
     assert s.get_num_new_matched_tokens(req, 0) == expected
 
 
+def test_cross_node_lookup_intersects_checkpoints_and_routes_leases():
+    full, ck = _layout(FULL4, CKPT4).namespaces
+    layout = Layout(tuple(replace(ns, roles=((0, True), (0, False))) for ns in (full, ck)))
+    a, b = (layout.for_node(node, 1) for node in range(2))
+    assert a.namespaces[0].namespace != b.namespaces[0].namespace
+    assert all(
+        ns.role(0)["save"] and ns.role(0)["world_size"] == 1
+        for part in (a, b)
+        for ns in part.namespaces
+    )
+    hashes = _hashes(4)
+
+    def server(part, checkpoints):
+        return FakeRpc(
+            {(part.namespaces[0].namespace, h) for h in hashes}
+            | {(part.namespaces[1].namespace, hashes[i]) for i in checkpoints}
+        )
+
+    left, right = server(a, (0, 2)), server(b, (0, 1, 3))
+    right.members_loading = 1
+    scheduler = Scheduler(a, left, "instance", [(b, right)])
+    request = Req("r", 17, hashes)
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (4, True)
+        assert len(left.queries) == 2
+        scheduler.update_state_after_alloc(request, ([1, 2, 3, 4], [5, 6, 7, 8]), 4)
+        (load,) = scheduler.take_plan().loads
+        assert not load.fail and load.blocks == [(0, hashes[0], 1), (1, hashes[0], 5)]
+        assert set(load.leases) == {
+            (n, lease) for n, rpc in enumerate((left, right)) for lease in rpc.leases
+        }
+    finally:
+        scheduler.shutdown()
+
+
 def test_checkpoint_saves_only_at_joint_resume_boundaries():
     # A KDA checkpoint is offered on every fine page, while DCP shards MLA
     # across eight ranks. Only every eighth checkpoint can resume a request.
@@ -521,12 +564,78 @@ class _Rpc:
         self.saved.append(writes)
 
     def load_objects(self, instance_id, device_id, shm, objects, leases):
+        self.loaded_objects = objects
         self.loaded.append((len(objects), sorted(leases)))
 
 
 class _Ready:
     def synchronize(self):
         pass
+
+
+def test_release_manager_policy_sets_group_resume_geometry():
+    def group(policy, specs, *, sharded=False, **params):
+        return SimpleNamespace(
+            manager_config=SimpleNamespace(
+                manager_cls=type(policy, (), {}), params=SimpleNamespace(**params)
+            ),
+            kv_cache_specs=specs,
+            layer_names=list(specs),
+            block_size=1408,
+            dcp_sharded=sharded,
+            sliding_window_reach=2047,
+        )
+
+    cfg = _Config(
+        [
+            group("FullAttentionManager", {"mla": MLAAttentionSpec(1408, 811008)}, sharded=True),
+            group("MambaManager", {"kda": MambaSpec(1408, 915456)}, enable_prefix_caching=True),
+            group("DFlashSlidingWindowManager", {"draft": FullAttentionSpec(1408, 720896)}),
+        ],
+        hash_block_size=1408,
+    )
+    layout = build_layout(cfg, Parallel(8, 1, 8), {})
+    assert layout.groups == [
+        sem.Group(sem.FULL, 11264),
+        sem.Group(sem.CHECKPOINT, 1408),
+        sem.Group(sem.WINDOW, 1408, 2047),
+    ]
+
+
+def test_mixed_pages_survive_scheduler_spec_collapse_and_round_trip():
+    mla, index = MLAAttentionSpec(4, 64), MLAAttentionSpec(4, 16)
+    group = _Group(["mla", "index"], SimpleNamespace(kv_cache_specs={"index": index, "mla": mla}))
+    cfg = _Config(
+        [group],
+        kv_cache_tensors=[
+            SimpleNamespace(layers=["mla"], layer_stride=64),
+            SimpleNamespace(layers=["index"], layer_stride=16),
+        ],
+    )
+    cfg.kv_cache_layout = "BLHNC"
+    layout = build_layout(cfg, Parallel(), {})
+    group.kv_cache_spec = index
+    assert build_layout(cfg, Parallel(), {}) == layout
+    (ns,) = layout.namespaces
+    assert ns.packed_spans == (("index", 16), ("mla", 64))
+    assert ns.role(0)["slice_bytes"] == 80
+    assert len(ns.role(0)["layer_names"]) == 1
+    rpc = _Rpc()
+    w = Worker(layout, rpc, "inst", 0, 0, lambda: _State(1), _Ready)
+    views = {"mla": Region(b"h" * 64, 4096, 320), "index": Region(b"h" * 64, 4096, 8)}
+    strides = {"mla": 256, "index": 128}
+    try:
+        with pytest.raises(Unsupported, match="layer index has no KV cache"):
+            w.register({"mla": views["mla"]}, strides, lambda t: t)
+        w.register(views, strides, lambda t: t)
+        blocks = [(0, b"k" * 32, 2)]
+        w.save(StepPlan(step=1, saves=blocks))
+        w.start(StepPlan(loads=[LoadPlan("r", [(0, b"lease")], blocks)]))
+        assert w.poll() == ({"r"}, set())
+    finally:
+        w.shutdown()
+    assert rpc.loaded_objects == rpc.saved[0]
+    assert struct.unpack("<4Q", rpc.loaded_objects[0][2]) == (264, 16, 832, 64)
 
 
 def test_worker_registers_one_region_and_packs_spans():
@@ -570,19 +679,19 @@ def test_worker_loads_a_step_in_one_rpc_and_fails_it_as_a_whole():
     w.register({"a": "A"}, {"a": 64}, lambda t: Region(b"h" * 64, 10_000, 0))
     step = StepPlan(
         loads=[
-            LoadPlan("r1", [b"l1"], [(0, b"x" * 32, 1)]),
-            LoadPlan("r2", [b"l2"], [(0, b"y" * 32, 2), (0, b"z" * 32, 3)]),
+            LoadPlan("r1", [(0, b"l1"), (1, b"peer")], [(0, b"x" * 32, 1)]),
+            LoadPlan("r2", [(0, b"l2")], [(0, b"y" * 32, 2), (0, b"z" * 32, 3)]),
             LoadPlan("r3", fail=True),
         ]
     )
     w.start(step)
     assert rpc.loaded == [(3, [b"l1", b"l2"])]
     assert w.poll() == ({"r1", "r2", "r3"}, {"r3"})
-    w.start(StepPlan(loads=[LoadPlan("r4", [b"l4"], [(0, b"w" * 32, 4)])]))
+    w.start(StepPlan(loads=[LoadPlan("r4", [(0, b"l4")], [(0, b"w" * 32, 4)])]))
     assert w.poll() == ({"r4"}, {"r4"})
     # A load that never completes fails once it times out.
     states.append(_State(0, ready=False))
-    w.start(StepPlan(loads=[LoadPlan("r5", [b"l5"], [(0, b"v" * 32, 5)])]))
+    w.start(StepPlan(loads=[LoadPlan("r5", [(0, b"l5")], [(0, b"v" * 32, 5)])]))
     assert w.poll() == (set(), set())
     w.LOAD_TIMEOUT_S = -1.0
     assert w.poll() == ({"r5"}, {"r5"})
@@ -600,7 +709,7 @@ def test_worker_reports_failed_loads_by_block_with_one_group():
     w.start(
         StepPlan(
             loads=[
-                LoadPlan("r1", [b"l1"], [(0, b"x" * 32, 1), (0, b"y" * 32, 2)]),
+                LoadPlan("r1", [(0, b"l1")], [(0, b"x" * 32, 1), (0, b"y" * 32, 2)]),
                 LoadPlan("r2", fail=True),  # nothing written: a failed receive
             ]
         )

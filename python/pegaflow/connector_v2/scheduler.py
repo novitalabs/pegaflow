@@ -47,13 +47,18 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any
 
 from . import semantics as sem
 from .layout import Layout
 
 logger = logging.getLogger(__name__)
+
+
+Lease = tuple[int, bytes]  # server index and its opaque lease
 
 
 @dataclass
@@ -65,7 +70,7 @@ class LoadPlan:
     """
 
     req_id: str
-    leases: list[bytes] = field(default_factory=list)
+    leases: list[Lease] = field(default_factory=list)
     blocks: list[tuple[int, bytes, int]] = field(default_factory=list)
     fail: bool = False
 
@@ -84,7 +89,7 @@ class _Hit:
     local: int
     present: list[frozenset[int]]  # per namespace, local blocks included
     keys: list[list[bytes]]  # per namespace
-    leases: dict[int, bytes]  # namespace index -> lease
+    leases: dict[int, tuple[Lease, ...]]  # namespace index -> lease
     n_tokens: int
 
 
@@ -95,18 +100,18 @@ class _Ask:
     keys: list[bytes]
     prefix: bool
     hits: list[int] | None = None
-    lease: bytes | None = None
+    lease: Lease | None = None
 
 
 @dataclass
 class _Req:
     request: Any
-    # Per namespace index, the server's query id, kept for the request's life
+    # Per node and namespace, the server's query id, kept for the request's life
     # as v1 keys prefetches by request id: SSD/RDMA fetches and the server's
     # failed-peer list follow the request across scheduler calls.
-    query_ids: dict[int, str] = field(default_factory=dict)
-    # Per (namespace index, phase), the answer of the lookup in progress.
-    asks: dict[tuple[int, int], _Ask] = field(default_factory=dict)
+    query_ids: dict[tuple[int, int], str] = field(default_factory=dict)
+    # Per (node, namespace index, phase), the answer of the lookup in progress.
+    asks: dict[tuple[int, int, int], _Ask] = field(default_factory=dict)
     hit: _Hit | None = None
     saved_upto: int | None = None
     junction: int = 0  # where the stored full-attention prefix ends
@@ -139,9 +144,12 @@ class _Pass:
 
 
 class Scheduler:
-    def __init__(self, layout: Layout, rpc: Any, instance_id: str):
+    def __init__(
+        self, layout: Layout, rpc: Any, instance_id: str, peers: Sequence[tuple[Layout, Any]] = ()
+    ):
         self._layout = layout
-        self._rpc = rpc
+        self._servers = ((layout, rpc), *peers)
+        self._pool = ThreadPoolExecutor(len(self._servers)) if peers else None
         self._instance_id = instance_id
         self._reqs: dict[str, _Req] = {}
         self._plan = StepPlan()
@@ -184,7 +192,7 @@ class Scheduler:
             self._prefetching.pop(request.request_id, None)  # cancelled, as v1
             hit = None
         # The lookup is over: release every answer the hit does not keep.
-        kept = set(hit.leases.values()) if hit is not None else set()
+        kept = set(chain.from_iterable(hit.leases.values())) if hit is not None else set()
         self._drop_asks(rec, kept)
         self._hint_junction(request, hit.p if hit is not None else local, rec.junction)
         since = self._prefetching.pop(request.request_id, None)
@@ -201,7 +209,30 @@ class Scheduler:
 
     def _query(
         self, rec: _Req, i: int, keys: list[bytes], prefix: bool, phase: int = 0
-    ) -> tuple[list[int], bytes | None]:
+    ) -> tuple[list[int], tuple[Lease, ...]]:
+        if self._pool is None:
+            hits, lease = self._query_node(rec, 0, i, keys, prefix, phase)
+            return hits, (lease,) if lease else ()
+        futures = [
+            self._pool.submit(self._query_node, rec, node, i, keys, prefix, phase)
+            for node in range(len(self._servers))
+        ]
+        # Finish every call before the scheduler retries or frees per-node leases.
+        wait(futures)
+        answers = []
+        pending = _Pass()
+        for future in futures:
+            with pending:
+                answers.append(future.result())
+        pending.wait()
+        hits = set(answers[0][0])
+        for positions, _ in answers[1:]:
+            hits.intersection_update(positions)
+        return sorted(hits), tuple(lease for _, lease in answers if lease and hits)
+
+    def _query_node(
+        self, rec: _Req, node: int, i: int, keys: list[bytes], prefix: bool, phase: int
+    ) -> tuple[list[int], Lease | None]:
         """Hit positions into ``keys`` and the lease; raises ``_Loading``.
 
         A kept answer for the same keys is reused. A query still loading for
@@ -209,30 +240,33 @@ class Scheduler:
         positions of the keys it was asked), then discarded, as v1 drops a
         drifted probe.
         """
-        ask = rec.asks.get((i, phase))
+        ask = rec.asks.get((node, i, phase))
         if ask is not None and ask.hits is not None and (ask.keys, ask.prefix) != (keys, prefix):
             self._release([ask.lease] if ask.lease else [])
             ask = None
         if ask is None:
-            ask = rec.asks[(i, phase)] = _Ask(list(keys), prefix)
+            ask = rec.asks[(node, i, phase)] = _Ask(list(keys), prefix)
         if ask.hits is None:
-            ns = self._layout.namespaces[i].namespace
-            query_id, ans = self._rpc.query_object(
+            layout, rpc = self._servers[node]
+            ns = layout.namespaces[i].namespace
+            query_id, answer = rpc.query_object(
                 self._instance_id,
                 [(ns, k) for k in ask.keys],
                 ask.prefix,
-                rec.query_ids.get(i, ""),
+                rec.query_ids.get((node, i), ""),
             )
             if query_id:
-                rec.query_ids[i] = query_id
-            if not hasattr(ans, "num_hit_blocks"):  # QueryLoading
+                rec.query_ids[node, i] = query_id
+            if not hasattr(answer, "num_hit_blocks"):  # QueryLoading
                 raise _Loading
-            hits = list(ans.hit_positions) if not ask.prefix else list(range(ans.num_hit_blocks))
-            ask.hits, ask.lease = hits, (ans.lease or None)
-            if hits and not ask.lease:
+            hits = (
+                list(answer.hit_positions) if not ask.prefix else list(range(answer.num_hit_blocks))
+            )
+            if hits and not answer.lease:
                 raise RuntimeError(f"namespace {i}: {len(hits)} hits without a lease")
+            ask.hits, ask.lease = hits, ((node, answer.lease) if answer.lease else None)
         if (ask.keys, ask.prefix) != (keys, prefix):
-            return self._query(rec, i, keys, prefix, phase)
+            return self._query_node(rec, node, i, keys, prefix, phase)
         return ask.hits, ask.lease
 
     def _on_gpu(self, i: int, keys: list[bytes], local: int) -> frozenset[int]:
@@ -246,7 +280,7 @@ class Scheduler:
         keys: list[bytes],
         local: int,
         points: Sequence[int],
-        leases: dict[int, bytes],
+        leases: dict[int, tuple[Lease, ...]],
         phase: int,
     ) -> frozenset[int]:
         """Checkpoint namespace ``i``: the states held at ``points``, GPU
@@ -270,7 +304,7 @@ class Scheduler:
         local: int,
         start: int,
         end: int,
-        leases: dict[int, bytes],
+        leases: dict[int, tuple[Lease, ...]],
         phase: int,
     ) -> frozenset[int]:
         """Window namespace ``i``: the blocks of ``[start, end)`` held from
@@ -303,7 +337,7 @@ class Scheduler:
         if sem.resolve(groups, [frozenset(range(len(k))) for k in keys], n_tokens) <= local:
             return None  # even a store holding everything cannot beat vLLM
 
-        leases: dict[int, bytes] = {}
+        leases: dict[int, tuple[Lease, ...]] = {}
         present: list[frozenset[int]] = [frozenset()] * len(nss)
         top = cap
         ckpts = [i for i, ns in enumerate(nss) if ns.group.kind == sem.CHECKPOINT]
@@ -420,7 +454,7 @@ class Scheduler:
             return
         hit, rec.hit = rec.hit, None
         if num_external == 0:
-            self._release(hit.leases.values())
+            self._release(chain.from_iterable(hit.leases.values()))
             return
         plan = LoadPlan(request.request_id)
         p = hit.local + num_external  # vLLM may trim the hit
@@ -443,10 +477,12 @@ class Scheduler:
             )
             plan.fail, plan.blocks = True, []
             rec.no_load = True
-            self._release(hit.leases.values())
+            self._release(chain.from_iterable(hit.leases.values()))
         else:
-            keep = {hit.leases[i] for i in wanted}
-            self._release(lease for lease in hit.leases.values() if lease not in keep)
+            keep = {lease for i in wanted for lease in hit.leases[i]}
+            self._release(
+                lease for lease in chain.from_iterable(hit.leases.values()) if lease not in keep
+            )
             plan.leases = sorted(keep)
             rec.saved_upto = p  # the loaded prefix is in the store already
             rec.loading = frozenset(gpu for _, _, gpu in plan.blocks)
@@ -573,20 +609,22 @@ class Scheduler:
             self._drop_asks(rec)
         self._release(lease for lp in self._plan.loads for lease in lp.leases)
         self._plan.loads.clear()
+        if self._pool is not None:
+            self._pool.shutdown()
 
     def _drop_hit(self, rec: _Req) -> None:
         if rec.hit is not None:
             hit, rec.hit = rec.hit, None
-            self._release(hit.leases.values())
+            self._release(chain.from_iterable(hit.leases.values()))
 
-    def _drop_asks(self, rec: _Req, kept: Container[bytes] = ()) -> None:
+    def _drop_asks(self, rec: _Req, kept: Container[Lease] = ()) -> None:
         asks, rec.asks = rec.asks, {}
         self._release(a.lease for a in asks.values() if a.lease and a.lease not in kept)
 
-    def _release(self, leases: Iterable[bytes]) -> None:
-        for lease in leases:
+    def _release(self, leases: Iterable[Lease]) -> None:
+        for node, lease in leases:
             try:
-                self._rpc.release(lease)
+                self._servers[node][1].release(lease)
             except Exception:
                 # Unreleased leases expire on the server.
                 logger.warning("[PegaKVConnectorV2] lease release failed", exc_info=True)

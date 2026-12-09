@@ -34,6 +34,7 @@ from .worker import Region, Worker
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -108,24 +109,54 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         }
         extra = self._kv_transfer_config.kv_connector_extra_config or {}
         kv_heads = mc.get_total_num_kv_heads()
+        nodes = getattr(pc, "nnodes_within_dp", getattr(pc, "nnodes", 1))
+        if nodes > 1:
+            identity["parallel"] = (
+                par.tp_size,
+                par.pcp_size,
+                par.dcp_size,
+                pc.cp_kv_cache_interleave_size,
+            )
         self._layout = build_layout(kv_cache_config, par, identity, kv_heads)
         is_mla = getattr(mc.hf_text_config, "kv_lora_rank", None) is not None  # v1 detect_mla
         self._policy = Policy.of(
             self._layout.groups, is_mla, extra.get("pegaflow.transfer_backend")
         )
-        if self._policy.copy_per_socket:
+        endpoints = extra.get("pegaflow.endpoints")
+        if endpoints is None:
+            if nodes > 1:
+                raise Unsupported("multi-node TP requires pegaflow.endpoints in node-rank order")
+            host = os.environ.get("PEGAFLOW_HOST") or extra.get("pegaflow.host", "http://127.0.0.1")
+            port = os.environ.get("PEGAFLOW_PORT") or extra.get("pegaflow.port", 50055)
+            endpoints = [f"{host}:{port}"]
+        if (
+            not isinstance(endpoints, list)
+            or len(endpoints) != nodes
+            or not all(isinstance(e, str) and e for e in endpoints)
+            or len(set(endpoints)) != nodes
+            or par.world_size % nodes
+        ):
+            raise Unsupported(
+                "expected one distinct pegaflow.endpoints URL per node and equal rank counts"
+            )
+        local_size = par.world_size // nodes
+        node, local_rank = divmod(world_rank, local_size)
+        if self._policy.copy_per_socket and nodes == 1:
             par = replace(par, sockets=_rank_sockets(par.world_size))
             self._layout = build_layout(kv_cache_config, par, identity, kv_heads)
-        host = os.environ.get("PEGAFLOW_HOST") or extra.get("pegaflow.host", "http://127.0.0.1")
-        port = os.environ.get("PEGAFLOW_PORT") or extra.get("pegaflow.port", 50055)
-        self._rpc = EngineRpcClient(f"{host}:{port}")
+        layouts = (
+            [self._layout.for_node(n, local_size) for n in range(nodes)]
+            if nodes > 1
+            else [self._layout]
+        )
+        self._layout = layouts[node]
         # As v1: vLLM already suffixes engine_id per DP rank.
         self._instance_id = resolve_instance_id(vllm_config)
         logger.info(
             "[PegaKVConnectorV2] role=%s instance=%s endpoint=%s policy=%s groups=%s",
             role.name,
             self._instance_id,
-            self._rpc.endpoint(),
+            endpoints,
             self._policy,
             [(ns.gid, ns.group, ns.num_groups, ns.roles) for ns in self._layout.namespaces],
         )
@@ -134,18 +165,23 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         self._worker: Worker | None = None
         self._pins_bound = False
         if role == KVConnectorRole.SCHEDULER:
-            self._scheduler = Scheduler(self._layout, self._rpc, self._instance_id)
-            # The server logs namespaces by their first 8 bytes in hex.
-            namespaces = ",".join(ns.namespace[:8].hex() for ns in self._layout.namespaces)
-            self._rpc.start_session_watcher(self._instance_id, namespaces)
+            servers = [
+                (layout, EngineRpcClient(url))
+                for layout, url in zip(layouts, endpoints, strict=True)
+            ]
+            for layout, rpc in servers:
+                namespaces = ",".join(ns.namespace[:8].hex() for ns in layout.namespaces)
+                rpc.start_session_watcher(self._instance_id, namespaces)
+            self._scheduler = Scheduler(self._layout, servers[0][1], self._instance_id, servers[1:])
         else:
             from pegaflow import PyLoadState
 
             self._worker = Worker(
                 self._layout,
-                self._rpc,
+                EngineRpcClient(endpoints[node]),
                 self._instance_id,
-                rank=world_rank,
+                rank=local_rank,
+                node=node,
                 device_id=_server_device_id(),
                 new_load_state=PyLoadState,
                 mark_compute=_mark_compute,
@@ -153,6 +189,13 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
                 # vLLM maps failed block ids to requests with one group only.
                 block_errors=len(kv_cache_config.kv_cache_groups) == 1,
             )
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        # The server opens a legacy CUDA IPC handle for each registered region.
+        from vllm.config.kv_transfer import KVCacheAccess
+
+        return KVCacheAccess.LEGACY_IPC
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -335,7 +378,11 @@ def _server_device_id() -> int:
 
 def _world_rank(par: Parallel) -> int:
     """This worker's rank in its instance's TP x PCP grid."""
-    from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group, get_tp_group
+    from vllm.distributed.parallel_state import (
+        get_dcp_group,
+        get_pcp_group,
+        get_tp_group,
+    )
 
     pcp_rank = get_pcp_group().rank_in_group if par.pcp_size > 1 else 0
     rank = par.world_rank(get_tp_group().rank_in_group, pcp_rank)
