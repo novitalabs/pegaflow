@@ -21,16 +21,13 @@ class _Ask:
 
     keys: list[bytes]
     prefix: bool
+    query_id: str = ""
     hits: list[int] | None = None
     lease: Lease | None = None
 
 
 @dataclass
 class QueryState:
-    # Per node and namespace, the server's query id, kept for the request's life
-    # as v1 keys prefetches by request id: SSD/RDMA fetches and the server's
-    # failed-peer list follow the request across scheduler calls.
-    query_ids: dict[tuple[int, int], str] = field(default_factory=dict)
     # Per (node, namespace index, phase), the answer of the lookup in progress.
     asks: dict[tuple[int, int, int], _Ask] = field(default_factory=dict)
 
@@ -98,14 +95,15 @@ class TpShardQueries:
         leases = []
         for node, (positions, lease) in enumerate(answers):
             if prefix and len(positions) > len(common_hits):
-                lease = self._narrow_prefix(node, i, rec.asks[node, i, phase], len(common_hits))
+                lease = self._narrow_prefix(node, i, rec.asks[node, i, phase], common_hits)
             if lease and common_hits:
                 leases.append(lease)
         return common_hits, tuple(leases)
 
-    def _narrow_prefix(self, node: int, i: int, ask: _Ask, common: int) -> Lease | None:
+    def _narrow_prefix(self, node: int, i: int, ask: _Ask, common_hits: list[int]) -> Lease | None:
         # Keep the original pin until the exact replacement has been acquired.
         replacement = None
+        common = len(common_hits)
         if common:
             layout, rpc = self._servers[node]
             ns = layout.namespaces[i].namespace
@@ -121,7 +119,7 @@ class TpShardQueries:
             replacement = (node, answer.lease)
         if ask.lease:
             self.release([ask.lease])
-        ask.hits, ask.lease = list(range(common)), replacement
+        ask.hits, ask.lease = common_hits, replacement
         return replacement
 
     def _query_node(
@@ -143,14 +141,12 @@ class TpShardQueries:
         if ask.hits is None:
             layout, rpc = self._servers[node]
             ns = layout.namespaces[i].namespace
-            query_id, answer = rpc.query_object(
+            ask.query_id, answer = rpc.query_object(
                 self._instance_id,
                 [(ns, k) for k in ask.keys],
                 ask.prefix,
-                rec.query_ids.get((node, i), ""),
+                ask.query_id,
             )
-            if query_id:
-                rec.query_ids[node, i] = query_id
             if not hasattr(answer, "num_hit_blocks"):  # QueryLoading
                 raise QueryLoading
             hits = (

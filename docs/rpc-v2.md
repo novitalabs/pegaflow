@@ -73,7 +73,7 @@ List one endpoint per node in vLLM node-rank order, with equal numbers of consec
 
 ### Kimi K3.1 Pro on two four-GPU nodes
 
-On each node, start `pegaflow-server --addr 0.0.0.0:50055 --pool-size "$POOL_BYTES" --enable-prometheus`. Use the same decimal byte capacity on both servers. For the high-reuse 300-request comparison, set `POOL_BYTES` to 4000000000 or 48000000000 per node.
+On each node, start `pegaflow-server --addr 0.0.0.0:50055 --pool-size "$POOL_BYTES" --enable-prometheus`. Set `POOL_BYTES` to the desired byte capacity per node, using the same value on both servers.
 
 With vLLM 0.35.0, set `HEAD` to the address of node 0, `NODE_RANK` to 0 or 1, and `KV_CONFIG` to the connector JSON above with your gRPC addresses. Set `MODEL` and `DRAFT` to the Kimi-K3.1-Pro and Inferact/Kimi-K3.1-Pro-DSpark weights. Set `TOKENIZER` to the Kimi tokenizer from revision `80aff651e9b2d2f5b9f70f92a0a7a77054418e16`. Launch both processes with the same cache geometry.
 

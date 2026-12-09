@@ -117,11 +117,9 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
                 par.dcp_size,
                 pc.cp_kv_cache_interleave_size,
             )
-        self._layout = build_layout(kv_cache_config, par, identity, kv_heads)
+        layout = build_layout(kv_cache_config, par, identity, kv_heads)
         is_mla = getattr(mc.hf_text_config, "kv_lora_rank", None) is not None  # v1 detect_mla
-        self._policy = Policy.of(
-            self._layout.groups, is_mla, extra.get("pegaflow.transfer_backend")
-        )
+        self._policy = Policy.of(layout.groups, is_mla, extra.get("pegaflow.transfer_backend"))
         endpoints = extra.get("pegaflow.endpoints")
         if endpoints is None:
             if nodes > 1:
@@ -143,13 +141,9 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         node, local_rank = divmod(world_rank, local_size)
         if self._policy.copy_per_socket and nodes == 1:
             par = replace(par, sockets=_rank_sockets(par.world_size))
-            self._layout = build_layout(kv_cache_config, par, identity, kv_heads)
-        layouts = (
-            [self._layout.for_node(n, local_size) for n in range(nodes)]
-            if nodes > 1
-            else [self._layout]
-        )
-        self._layout = layouts[node]
+            layout = build_layout(kv_cache_config, par, identity, kv_heads)
+        self._layout = layout.for_node(node, local_size) if nodes > 1 else layout
+        rpc = EngineRpcClient(endpoints[node])
         # As v1: vLLM already suffixes engine_id per DP rank.
         self._instance_id = resolve_instance_id(vllm_config)
         logger.info(
@@ -165,20 +159,20 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         self._worker: Worker | None = None
         self._pins_bound = False
         if role == KVConnectorRole.SCHEDULER:
-            servers = [
-                (layout, EngineRpcClient(url))
-                for layout, url in zip(layouts, endpoints, strict=True)
+            peers = [
+                (layout.for_node(n, local_size), EngineRpcClient(url))
+                for n, url in enumerate(endpoints[1:], start=1)
             ]
-            for layout, rpc in servers:
-                namespaces = ",".join(ns.namespace[:8].hex() for ns in layout.namespaces)
-                rpc.start_session_watcher(self._instance_id, namespaces)
-            self._scheduler = Scheduler(self._layout, servers[0][1], self._instance_id, servers[1:])
+            for shard, client in [(self._layout, rpc), *peers]:
+                namespaces = ",".join(ns.namespace[:8].hex() for ns in shard.namespaces)
+                client.start_session_watcher(self._instance_id, namespaces)
+            self._scheduler = Scheduler(self._layout, rpc, self._instance_id, peers)
         else:
             from pegaflow import PyLoadState
 
             self._worker = Worker(
                 self._layout,
-                EngineRpcClient(endpoints[node]),
+                rpc,
                 self._instance_id,
                 rank=local_rank,
                 node=node,

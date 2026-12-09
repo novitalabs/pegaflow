@@ -432,6 +432,43 @@ def test_drifted_loading_query_is_answered_then_dropped():
     assert rpc.queries == [(True, 4), (True, 4), (True, 3)] and len(rpc.leases) == 1
 
 
+def test_window_fallback_cannot_return_old_pages_after_local_prefix_grows(monkeypatch):
+    layout = _layout(FULL4, WIN)
+    hashes = _hashes(6)
+    full, window = ([(ns.namespace, h) for h in hashes] for ns in layout.namespaces)
+    stored = {*full, window[2], window[5]}
+    left, right = FakeRpc(stored), FakeRpc(stored)
+    query = left.query_object
+    pending = {}
+
+    def query_with_prefetch(instance, keys, prefix, query_id):
+        # The server returns the pages of an outstanding fetch by ID.
+        if query_id in pending:
+            keys = pending.pop(query_id)
+        elif keys == window[2:4]:
+            query_id = query_id or "fallback"
+            pending[query_id] = keys
+            return query_id, Loading()
+        return query(instance, keys, prefix, query_id)
+
+    monkeypatch.setattr(left, "query_object", query_with_prefetch)
+    scheduler = Scheduler(layout, left, "instance", [(layout, right)])
+    request = Req("r", 25, hashes)
+    try:
+        # Page 4 misses, so the first lookup falls back to window [2, 3].
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        # Five pages now live on the GPU. Both shards must supply page 5.
+        assert scheduler.get_num_new_matched_tokens(request, 20) == (4, True)
+        scheduler.update_state_after_alloc(request, (list(range(10, 16)), list(range(20, 26))), 4)
+        (load,) = scheduler.take_plan().loads
+        assert load.blocks == [(0, hashes[5], 15), (1, hashes[5], 25)]
+        for node, rpc in enumerate((left, right)):
+            pinned = [key for n, lease in load.leases if n == node for key in rpc.leases[lease]]
+            assert set(pinned) == {full[5], window[5]}
+    finally:
+        scheduler.shutdown()
+
+
 def test_block_aligned_prompt_loads_its_last_block():
     layout = _layout(FULL4)
     rpc = FakeRpc({(layout.namespaces[0].namespace, h) for h in _hashes(2)})
@@ -538,7 +575,8 @@ def test_cross_node_prefix_leases_pin_only_the_common_blocks(peer_hits):
         scheduler.shutdown()
 
 
-def test_failed_exact_prefix_query_releases_original_and_partial_leases(monkeypatch):
+@pytest.mark.parametrize("loading", [False, True], ids=["partial", "loading"])
+def test_failed_exact_prefix_query_releases_all_leases(monkeypatch, loading):
     layout = _layout(FULL4)
     (full,) = layout.namespaces
     hashes = _hashes(4)
@@ -550,14 +588,17 @@ def test_failed_exact_prefix_query_releases_original_and_partial_leases(monkeypa
         if requested == keys[:2]:
             assert list(first.leases.values()) == [keys[:2]]
             assert list(second.leases.values()) == [keys[:3]] and query_id == ""
-            requested = requested[:1]
+            if loading:
+                second.loading = 1
+            else:
+                requested = requested[:1]
         return query(instance, requested, prefix, query_id)
 
     monkeypatch.setattr(second, "query_object", short_replacement)
     scheduler = Scheduler(layout, first, "instance", [(layout, second), (layout, shortest)])
     try:
         assert scheduler.get_num_new_matched_tokens(Req("r", 17, hashes), 0) == (0, False)
-        assert second.queries == [(True, 4), (True, 1)]
+        assert second.queries == [(True, 4), (True, 2 if loading else 1)]
         assert not any(server.leases for server in (first, second, shortest))
     finally:
         scheduler.shutdown()
