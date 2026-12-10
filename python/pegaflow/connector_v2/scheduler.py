@@ -521,11 +521,8 @@ class Scheduler:
         for i, ns in enumerate(self._layout.namespaces):
             bt = ns.group.block_tokens
             n_blocks = num_tokens // bt
-            if n_blocks <= 0:
-                continue
+            # An empty required group still bounds the joint restore prefix.
             keys = ns.keys(hashes)[:n_blocks]
-            if not keys:
-                continue
             window_start = (
                 sem.needed(ns.group, num_tokens, num_tokens).start
                 if ns.group.window_at_request_end
@@ -538,7 +535,7 @@ class Scheduler:
                 ckpt_groups.append(entry)
             elif ns.group.kind == sem.WINDOW:
                 win_groups.append(entry)
-        if not full_groups and not ckpt_groups and not win_groups:
+        if not any(keys for _, keys, *_ in chain(full_groups, ckpt_groups, win_groups)):
             return None
         return (full_groups, ckpt_groups, win_groups, self._keep_step_tokens)
 

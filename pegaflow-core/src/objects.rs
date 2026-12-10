@@ -37,7 +37,9 @@ use crate::gpu_worker::{LoadCompletion, build_backend, spawn_pinned_worker, wait
 use crate::metrics::{core_metrics, record_cache_tier_block_requests};
 use crate::offload::{RawSaveBatch, RawSaveLayer};
 use crate::pinned_pool::{MappedPinnedPtr, PinnedAllocation};
-use crate::storage::{MemberCandidates, MembersFetched, MembersPoll, PrefixBlockGroup, column_counts};
+use crate::storage::{
+    MemberCandidates, MembersFetched, MembersPoll, PrefixBlockGroup, column_counts,
+};
 use crate::transfer::{CopyDesc, TransferBackend, TransferMode};
 use crate::{EngineError, NumaNode, PegaEngine, QueryLeaseId};
 

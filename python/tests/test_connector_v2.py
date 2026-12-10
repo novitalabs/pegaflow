@@ -1185,6 +1185,19 @@ def test_cross_node_refresh_uses_each_servers_namespace_and_packed_slot_bytes():
         scheduler.shutdown()
 
 
+def test_refresh_keeps_empty_required_groups_in_the_joint_bound():
+    full, ckpt = _layout(sem.Group(sem.FULL, 16), CKPT4).namespaces
+    full = replace(full, hash_scale=4)
+    rpc = FakeRpc(set())
+    scheduler = Scheduler(Layout((full, ckpt)), rpc, "inst")
+    req = Req("short", 12, _hashes(3))
+    scheduler.get_num_new_matched_tokens(req, 0)
+    scheduler.request_finished(req.request_id)
+    ((_, full_rows, ckpt_rows, _, _),) = rpc.refreshes
+    assert [row[1] for row in full_rows] == [[]]
+    assert [row[1] for row in ckpt_rows] == [req.block_hashes]
+
+
 def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
     # Pure full model also sends refresh_prefix with keep_step_tokens=0.
     full_layout = _layout(FULL4)
