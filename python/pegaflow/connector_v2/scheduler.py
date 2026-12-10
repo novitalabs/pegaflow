@@ -161,14 +161,16 @@ class Scheduler:
             bt = ns.group.block_tokens
             n = cap // bt if self._has_checkpoint else -(-cap // bt)
             keys.append(ns.keys(request.block_hashes)[:n])
-        if sem.resolve(groups, [frozenset(range(len(k))) for k in keys], n_tokens) <= local:
+        # Each candidate needs a hash for its last page in every group.
+        top = min(cap, *(len(k) * g.block_tokens for k, g in zip(keys, groups, strict=True)))
+        if self._has_checkpoint:
+            top -= top % self._resume_step
+        if top <= local:
             return None  # even a store holding everything cannot beat vLLM
 
         leases: dict[int, tuple[Lease, ...]] = {}
         present: list[frozenset[int]] = [frozenset()] * len(nss)
-        top = cap
         members = [i for i, ns in enumerate(nss) if ns.group.kind != sem.FULL]
-        ahead = [p for p in sem.candidates(groups, cap, n_tokens) if p > local]
         pending = QueryPass()
         for i, ns in enumerate(nss):
             if ns.group.kind != sem.FULL:
@@ -185,7 +187,7 @@ class Scheduler:
         pending.wait()
         if self._has_checkpoint:
             rec.junction = top
-        points = [p for p in ahead if p <= top]
+        points = [p for p in sem.candidates(groups, top, n_tokens) if p > local]
         if not points:
             return None
         p = points[0]

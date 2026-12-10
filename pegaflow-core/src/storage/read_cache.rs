@@ -646,18 +646,14 @@ fn remove_lru_batch_from_class(
             return true;
         }
 
-        let Some(key) = class_lru(inner, class)
+        let Some((key, bytes)) = class_lru(inner, class)
             .iter()
             .next()
-            .map(|(key, _)| key.clone())
+            .map(|(key, metadata)| (key.clone(), metadata.bytes))
         else {
             break;
         };
         if inner.cache.is_cache_owned_only(&key) {
-            let bytes = class_lru(inner, class)
-                .peek(&key)
-                .expect("resident LRU candidate")
-                .bytes;
             if !removed.is_empty() && bytes > *remaining {
                 return true;
             }
@@ -861,6 +857,36 @@ mod tests {
             evicted.into_iter().map(|(key, _)| key).collect::<Vec<_>>(),
             vec![reclaimable, retained]
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_reclaim_stops_before_the_next_victim_or_takes_one_oversized() {
+        use crate::block::{RawBlock, Segment};
+        use crate::storage::{StorageConfig, StorageEngine};
+        use std::num::NonZeroU64;
+
+        let engine =
+            StorageEngine::new_with_config(1 << 20, false, StorageConfig::default(), &[]).unwrap();
+        let cache = make_cache();
+        for (id, bytes) in [(1, 64), (2, 128), (3, 32)] {
+            let alloc = engine
+                .allocate(NonZeroU64::new(bytes).unwrap(), None)
+                .unwrap();
+            let slot =
+                RawBlock::single_segment(Segment::new(alloc.as_non_null(), bytes as usize, alloc));
+            cache.batch_insert(vec![(
+                BlockKey::new("ns".into(), vec![id]),
+                Arc::new(SealedBlock::from_slots(vec![(
+                    slot,
+                    pegaflow_common::NumaNode::UNKNOWN,
+                )])),
+            )]);
+        }
+        for (budget, expected) in [(100, 64), (8, 128), (32, 32)] {
+            let evicted = cache.remove_lru_batch_bounded(512, budget);
+            assert_eq!(evicted.len(), 1);
+            assert_eq!(evicted[0].1.memory_footprint(), expected);
+        }
     }
 
     #[test]

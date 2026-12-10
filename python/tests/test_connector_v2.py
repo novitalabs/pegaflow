@@ -368,6 +368,17 @@ def test_window_with_a_hole_selects_a_complete_lower_window():
     assert rpc.queries == [(True, 6), (False, 9)] and len(rpc.leases) == 2
 
 
+def test_window_queries_only_endpoints_with_hashes_in_every_group():
+    layout = _layout(FULL4, sem.Group(sem.WINDOW, 8, 7))
+    full, window = layout.namespaces
+    window = replace(window, hash_scale=2)
+    hashes = _hashes(3)
+    rpc = FakeRpc({(full.namespace, h) for h in hashes} | {(window.namespace, hashes[1])})
+    scheduler = Scheduler(Layout((full, window)), rpc, "inst")
+    # The partial second window page has no key. The first page can resume at 8.
+    assert scheduler.get_num_new_matched_tokens(Req("r", 12, hashes), 0) == (8, True)
+
+
 @pytest.mark.parametrize("ckpt_block,expected", [(3, 16), (0, 4)], ids=["near-top", "deep"])
 def test_hybrid_hit_asks_vllm_to_checkpoint_where_the_full_prefix_ends(ckpt_block, expected):
     layout = _layout(FULL4, CKPT4)
