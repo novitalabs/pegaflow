@@ -193,11 +193,13 @@ class Scheduler:
         pending.wait()
         if self._has_checkpoint:
             rec.junction = top
-        points = [p for p in sem.candidates(groups, top, n_tokens) if p > local]
-        if not points:
+        if top <= local:
             return None
-        p = points[0]
+        p = top
         if members:
+            points = [p for p in sem.candidates(groups, top, n_tokens) if p > local]
+            if not points:
+                return None
             # Every row uses the same ordered token endpoints. A SWA cell
             # can require multiple pages and two columns may share a page.
             rows = []
@@ -235,7 +237,7 @@ class Scheduler:
                 present[i] = present[i].union(need)
 
         hit = _Hit(p, local, present, keys, leases, n_tokens)
-        if p <= local or not sem.resumable_at(groups, p) or not self._wanted(hit, p):
+        if not self._wanted(hit, p):
             return None
         return hit
 
