@@ -940,13 +940,17 @@ impl PegaEngine {
                 n
             }
         };
-        let mut by_layer: BTreeMap<([u8; 32], usize), Vec<usize>> = BTreeMap::new();
+        // TP shards use different namespace digests. Order groups by their first
+        // write in the RPC, including writes already resident on this shard.
+        let mut first_write = HashMap::new();
+        for (i, write) in writes.iter().enumerate() {
+            first_write.entry(write.key.namespace).or_insert(i);
+        }
+        let mut by_layer: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for &i in &todo {
+            let first = first_write[&writes[i].key.namespace];
             for l in 0..shapes[i].layers {
-                by_layer
-                    .entry((writes[i].key.namespace, l))
-                    .or_default()
-                    .push(i);
+                by_layer.entry((first, l)).or_default().push(i);
             }
         }
         let numa = Some(device.numa);
@@ -955,9 +959,9 @@ impl PegaEngine {
         // Pinned base and allocation of each (write, layer) slot.
         let mut slots: HashMap<(usize, usize), (MappedPinnedPtr, usize)> = HashMap::new();
         type Layers = BTreeMap<usize, RawSaveLayer>;
-        let mut batches: BTreeMap<[u8; 32], (usize, Layers)> = BTreeMap::new();
+        let mut batches: BTreeMap<usize, (usize, Layers)> = BTreeMap::new();
         let mut padded = 0u64;
-        for ((ns, layer), list) in &by_layer {
+        for ((first, layer), list) in &by_layer {
             let len = shapes[list[0]].slice_bytes;
             let slot_len = stride(len);
             let groups: Vec<&[usize]> = if blockwise {
@@ -992,7 +996,7 @@ impl PegaEngine {
                     slots.insert((i, *layer), (base, Arc::as_ptr(&alloc) as usize));
                     let shape = &shapes[i];
                     let saved = batches
-                        .entry(*ns)
+                        .entry(*first)
                         .or_insert_with(|| (shape.total_slots(), Layers::new()))
                         .1
                         .entry(*layer)
@@ -1050,9 +1054,9 @@ impl PegaEngine {
             prep.as_secs_f64() * 1000.0,
             start.elapsed().as_secs_f64() * 1000.0,
         );
-        for (ns, (total_slots, layers)) in batches {
+        for (first, (total_slots, layers)) in batches {
             self.storage.send_raw_insert(RawSaveBatch {
-                namespace: hex(&ns),
+                namespace: hex(&writes[first].key.namespace),
                 total_slots,
                 numa_node: device.numa,
                 layers: layers.into_values().collect(),
