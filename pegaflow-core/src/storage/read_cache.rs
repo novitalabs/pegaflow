@@ -399,7 +399,7 @@ impl ReadCache {
                 if promote_tip {
                     promoted.add(touch_or_promote_prefix_evicted(&mut inner, key));
                 } else {
-                    touch_in_class(&mut inner, key);
+                    refresh_recency(&mut inner, key);
                 }
             }
             promoted.record();
@@ -935,12 +935,6 @@ fn remove_lru(inner: &mut ReadCacheInner, class: ResidentClass) -> Option<Remove
         });
     }
     None
-}
-
-fn touch_in_class(inner: &mut ReadCacheInner, key: &BlockKey) {
-    if inner.retained.get(key).is_none() {
-        inner.reclaimable.get(key);
-    }
 }
 
 /// Touch a tip anchor key, promoting it back to `retained` ONLY if it was

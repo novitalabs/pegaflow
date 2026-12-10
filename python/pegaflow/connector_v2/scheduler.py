@@ -115,7 +115,6 @@ class Scheduler:
         self._pins: dict[int, tuple[Any, int]] = {}  # plan step -> (pin token, blocks)
         self._pending_refreshes: dict[int, list[_RefreshPayload]] = {}
         self._pending_refresh_count = 0
-        self._dropped_refreshes = 0
         self._reported_pinned: int | None = None
         self._resume_step = sem.step_of(layout.groups)
         self._has_checkpoint = any(ns.group.kind == sem.CHECKPOINT for ns in layout.namespaces)
@@ -550,11 +549,9 @@ class Scheduler:
         wait_step = rec.last_save_step
         if wait_step is not None and wait_step in self._pins:
             if self._pending_refresh_count >= _MAX_PENDING_REFRESHES:
-                self._dropped_refreshes += 1
                 logger.warning(
-                    "[PegaKVConnectorV2] pending refresh queue full (%d); dropping refresh (total_dropped=%d)",
+                    "[PegaKVConnectorV2] pending refresh queue full (%d); dropping refresh",
                     _MAX_PENDING_REFRESHES,
-                    self._dropped_refreshes,
                 )
                 return
             self._pending_refreshes.setdefault(wait_step, []).append(payload)
@@ -582,9 +579,6 @@ class Scheduler:
         stats, self._stats = self._stats, {}
         if self._prefetching:
             stats["pending_prefetches"] = len(self._prefetching)
-        if self._dropped_refreshes:
-            stats["dropped_prefix_refreshes"] = self._dropped_refreshes
-            self._dropped_refreshes = 0
         # GPU blocks held for unfinished saves. Reported on change only, so
         # the drop to 0 reaches the gauge too.
         pinned = sum(n for _, n in self._pins.values())
