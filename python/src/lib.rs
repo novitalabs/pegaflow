@@ -44,8 +44,8 @@ type PyLeaseLoad = (Vec<u8>, Vec<Vec<Option<u32>>>);
 /// `(offset, len)` pairs back to back.
 type PyObjectSpans = (PyObjectKey, u32, Vec<u8>);
 type PyObjectKey = (Vec<u8>, Vec<u8>);
-/// `(namespace, keys, block_tokens, window_tokens)` for `refresh_prefix`.
-type PyPrefixGroup = (Vec<u8>, Vec<Vec<u8>>, u32, u32);
+/// `(namespace, keys, block_tokens, window_tokens, window_start_block)` for `refresh_prefix`.
+type PyPrefixGroup = (Vec<u8>, Vec<Vec<u8>>, u32, u32, Option<u32>);
 /// Bounded fire-and-forget queue depth for async `refresh_prefix` hints.
 const REFRESH_PREFIX_QUEUE_DEPTH: usize = 128;
 /// Minimum interval between `warn!` logs emitted by the async `refresh_prefix`
@@ -889,11 +889,14 @@ impl EngineRpcClient {
             groups
                 .into_iter()
                 .map(
-                    |(namespace, keys, block_tokens, window_tokens)| PrefixGroupKeys {
-                        namespace,
-                        keys,
-                        block_tokens,
-                        window_tokens,
+                    |(namespace, keys, block_tokens, window_tokens, window_start_block)| {
+                        PrefixGroupKeys {
+                            namespace,
+                            keys,
+                            block_tokens,
+                            window_tokens,
+                            window_start_block,
+                        }
                     },
                 )
                 .collect()

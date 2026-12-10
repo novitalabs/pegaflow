@@ -41,6 +41,14 @@ pub(crate) struct PrefixBlockGroup {
     pub(crate) keys: Vec<BlockKey>,
     pub(crate) block_tokens: usize,
     pub(crate) window_tokens: usize,
+    pub(crate) window_start_block: Option<usize>,
+}
+
+impl PrefixBlockGroup {
+    fn window_start(&self, p: usize) -> usize {
+        self.window_start_block
+            .unwrap_or_else(|| p.saturating_sub(self.window_tokens) / self.block_tokens)
+    }
 }
 
 /// Maximum number of keys processed per `ReadCache` mutex acquisition during
@@ -295,9 +303,10 @@ impl ReadCache {
             .iter()
             .map(|g| {
                 let limit = bound.div_ceil(g.block_tokens).min(g.keys.len());
-                let mut ending = Vec::with_capacity(limit);
+                let first = g.window_start_block.unwrap_or(0).min(limit);
+                let mut ending = Vec::with_capacity(limit - first);
                 let mut count = 0;
-                for chunk in g.keys[..limit].chunks(REFRESH_LOCK_CHUNK_SIZE) {
+                for chunk in g.keys[first..limit].chunks(REFRESH_LOCK_CHUNK_SIZE) {
                     let inner = self.inner.lock();
                     for key in chunk {
                         count = if inner.cache.contains_key(key) {
@@ -308,14 +317,14 @@ impl ReadCache {
                         ending.push(count);
                     }
                 }
-                (g, ending)
+                (g, first, ending)
             })
             .collect();
         move |t| {
-            runs.iter().all(|(g, ending)| {
+            runs.iter().all(|(g, first, ending)| {
                 let hi = t.div_ceil(g.block_tokens);
-                let lo = t.saturating_sub(g.window_tokens) / g.block_tokens;
-                hi > lo && ending.get(hi - 1).is_some_and(|&n| n >= hi - lo)
+                let lo = g.window_start(t);
+                hi <= lo || ending.get(hi - 1 - first).is_some_and(|&n| n >= hi - lo)
             })
         }
     }
@@ -1084,7 +1093,7 @@ fn window_block_range(wg: &PrefixBlockGroup, anchor_tokens: usize) -> (usize, us
         return (0, 0);
     }
     let hi = anchor_tokens.div_ceil(wg.block_tokens).min(wg.keys.len());
-    let lo = (anchor_tokens.saturating_sub(wg.window_tokens) / wg.block_tokens).min(hi);
+    let lo = wg.window_start(anchor_tokens).min(hi);
     (lo, hi)
 }
 
@@ -1777,6 +1786,7 @@ mod tests {
             keys: full.clone(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         assert_eq!(cache.refresh_prefix(&[fg], &[], &[], 0), 0);
         assert_class(&cache, &full[0], ResidentClass::Reclaimable);
@@ -1823,11 +1833,13 @@ mod tests {
             keys: full.clone(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let cg = PrefixBlockGroup {
             keys: ckpt.clone(),
             block_tokens: 256,
             window_tokens: 0,
+            window_start_block: None,
         };
         // keep_step_tokens = 512:
         //   bin 0 = [1..=512]: c0(256) kept, c1(512) dropped
@@ -1895,11 +1907,13 @@ mod tests {
             keys: full.clone(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let wg = PrefixBlockGroup {
             keys: win.clone(),
             block_tokens: 128,
             window_tokens: 255,
+            window_start_block: None,
         };
         // keep_step_tokens = 640 (5 blocks):
         //   first_win_t = 256 -> blocks [0, 2)
@@ -1954,16 +1968,19 @@ mod tests {
             keys: full.clone(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let cg = PrefixBlockGroup {
             keys: ckpt.clone(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let wg = PrefixBlockGroup {
             keys: win.clone(),
             block_tokens: 128,
             window_tokens: 127,
+            window_start_block: None,
         };
         // keep_step_tokens = 512:
         //   bin 0 [1..=512]: keep c0(128), drop c2(384)
@@ -1986,39 +2003,46 @@ mod tests {
 
     #[test]
     fn refresh_keeps_the_last_checkpoint_with_a_complete_swa_window() {
-        let cache = make_cache();
         let page = 1408;
-        let group = |ns: &str, window_tokens| PrefixBlockGroup {
+        let group = |ns: &str, window_tokens, window_start_block| PrefixBlockGroup {
             keys: (0..4u8)
                 .map(|b| BlockKey::new(ns.into(), vec![b]))
                 .collect(),
             block_tokens: page,
             window_tokens,
+            window_start_block,
         };
-        let full = group("f", 0);
-        let checkpoints = ["k0", "k1", "k2"].map(|ns| group(ns, 0));
-        let window = group("w", 2047);
-        // The fourth checkpoint is resident, but its SWA window lacks the last page.
-        for k in full
-            .keys
-            .iter()
-            .chain(checkpoints.iter().flat_map(|g| &g.keys))
-            .chain(&window.keys[..3])
-        {
-            cache.batch_insert(vec![(k.clone(), make_block())]);
+        let full = group("f", 0, None);
+        let checkpoints = ["k0", "k1", "k2"].map(|ns| group(ns, 0, None));
+        for (start, resident, remaining) in [
+            (None, &[0, 1, 2][..], [true, true, true, false]),
+            (Some(2), &[0, 2][..], [false, false, true, false]),
+        ] {
+            let cache = make_cache();
+            let window = group("w", 2047, start);
+            // Ordinary SWA needs pages 1 and 2 at the third checkpoint.
+            // The drafter reads from page 2 onward, so sparse page 1 is immaterial.
+            for k in full
+                .keys
+                .iter()
+                .chain(checkpoints.iter().flat_map(|g| &g.keys))
+                .chain(resident.iter().map(|&b| &window.keys[b]))
+            {
+                cache.batch_insert(vec![(k.clone(), make_block())]);
+            }
+            let demoted = cache.refresh_prefix(
+                std::slice::from_ref(&full),
+                &checkpoints,
+                std::slice::from_ref(&window),
+                86 * page,
+            );
+            drop(cache.remove_lru_batch(demoted));
+            // The shallowest checkpoint and the deepest complete tip at 4224 survive.
+            for g in &checkpoints {
+                assert_eq!(cache.contains_keys(&g.keys[..3]), [true, false, true]);
+            }
+            assert_eq!(cache.contains_keys(&window.keys), remaining);
         }
-        let demoted = cache.refresh_prefix(
-            std::slice::from_ref(&full),
-            &checkpoints,
-            std::slice::from_ref(&window),
-            86 * page,
-        );
-        drop(cache.remove_lru_batch(demoted));
-        // The first checkpoint and the complete tip at 4224 tokens survive pressure.
-        for g in &checkpoints {
-            assert_eq!(cache.contains_keys(&g.keys[..3]), [true, false, true]);
-        }
-        assert_eq!(cache.contains_keys(&window.keys[1..3]), [true, true]);
     }
 
     #[test]
@@ -2040,11 +2064,13 @@ mod tests {
             keys: full,
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let wg = PrefixBlockGroup {
             keys: win.clone(),
             block_tokens: 128,
             window_tokens: 255, // 2 blocks per window
+            window_start_block: None,
         };
         // Rightmost resident tip is 768 (blocks 4..6), first_win_t is 256 (blocks 0..2).
         // Only middle blocks 2, 3 may be demoted; Turn 1's tip window (4, 5) MUST stay retained.
@@ -2073,11 +2099,13 @@ mod tests {
             keys: full.clone(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let wg = PrefixBlockGroup {
             keys: win.clone(),
             block_tokens: 128,
             window_tokens: 255,
+            window_start_block: None,
         };
         assert_eq!(cache.refresh_prefix(&[fg], &[], &[wg], 0), 0);
         // Must interleave w3, f3, w2, f2, w1, f1, w0, f0 (never wipe all windows before full).
@@ -2120,11 +2148,13 @@ mod tests {
             keys: full.clone(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let cg_r2 = PrefixBlockGroup {
             keys: ckpt.clone(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         // R2 keeps c0 (bin 0) and tip c5; demotes c1..c4 via PrefixEviction.
         assert_eq!(cache.refresh_prefix(&[fg_r2], &[cg_r2], &[], 768), 4);
@@ -2136,11 +2166,13 @@ mod tests {
             keys: full[..2].to_vec(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let cg_r1 = PrefixBlockGroup {
             keys: ckpt[..2].to_vec(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         assert_eq!(cache.refresh_prefix(&[fg_r1], &[cg_r1], &[], 768), 0);
         assert_class(&cache, &ckpt[1], ResidentClass::Retained);
@@ -2162,6 +2194,7 @@ mod tests {
             keys: keys[..3].to_vec(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         cache.refresh_prefix(&[sibling(&full)], &[sibling(&ckpt)], &[], 768);
         assert_class(&cache, &ckpt[2], ResidentClass::Reclaimable);
@@ -2169,11 +2202,13 @@ mod tests {
             keys: full[..2].to_vec(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         let cg_r1b = PrefixBlockGroup {
             keys: ckpt[..2].to_vec(),
             block_tokens: 128,
             window_tokens: 0,
+            window_start_block: None,
         };
         assert_eq!(cache.refresh_prefix(&[fg_r1b], &[cg_r1b], &[], 768), 0);
         assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);

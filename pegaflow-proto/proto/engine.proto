@@ -413,6 +413,9 @@ message PrefixGroupKeys {
   uint32 block_tokens = 3;
   // Retained sliding window in tokens (window groups only; 0 otherwise).
   uint32 window_tokens = 4;
+  // Drafter KV is read only from this request-tail block up to the resume point.
+  // If absent, the window instead starts window_tokens before each resume point.
+  optional uint32 window_start_block = 5;
 }
 
 message RefreshPrefixRequest {

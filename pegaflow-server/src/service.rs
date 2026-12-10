@@ -1441,6 +1441,7 @@ impl Engine for GrpcEngineService {
                         keys,
                         block_tokens: g.block_tokens,
                         window_tokens: g.window_tokens,
+                        window_start_block: g.window_start_block,
                     })
                 })
                 .collect()
