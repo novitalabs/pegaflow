@@ -315,6 +315,16 @@ def _layout(*groups: sem.Group) -> Layout:
     return Layout(nss)
 
 
+def test_attention_only_falls_back_at_a_smaller_windows_page_boundary():
+    full, window = _layout(FULL4, sem.Group(sem.WINDOW, 2, 3)).namespaces
+    full = replace(full, hash_scale=2)
+    hashes = _hashes(4)
+    stored = {(full.namespace, key) for key in full.keys(hashes)}
+    stored.update((window.namespace, key) for key in hashes[:3])
+    scheduler = Scheduler(Layout((full, window)), FakeRpc(stored), "inst")
+    assert scheduler.get_num_new_matched_tokens(Req("r", 9, hashes), 0) == (6, True)
+
+
 def test_hit_loads_only_past_local_and_releases_unused_leases():
     layout = _layout(FULL4, WIN)
     hashes = _hashes(6)

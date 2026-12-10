@@ -78,17 +78,20 @@ def candidates(groups: Sequence[Group], top: int, prompt_len: int) -> list[int]:
     """Resume points ``<= top`` worth trying, largest first.
 
     vLLM must compute at least the last prompt token, so ``p <= prompt_len - 1``.
-    Between two multiples of ``step_of`` an attention-only layout needs the
-    blocks of the upper one, so only the cap itself is added.
+    Checkpoints require joint boundaries. Attention alone can stop before
+    the first missing page of any group, including one with smaller pages.
     """
     step = step_of(groups)
     cap = min(top, prompt_len - 1)
     if step == 0 or cap <= 0:
         return []
-    points = list(range(cap // step * step, 0, -step))
-    if cap % step and resumable_at(groups, cap):
-        points.insert(0, cap)
-    return points
+    if any(g.kind == CHECKPOINT for g in groups):
+        return list(range(cap // step * step, 0, -step))
+    widths = {g.block_tokens for g in groups}
+    if len(widths) == 1:
+        return [cap, *range((cap - 1) // step * step, 0, -step)]
+    ends = {p for width in widths for p in range(width, cap, width)}
+    return [cap, *sorted(ends, reverse=True)]
 
 
 def resolve(
