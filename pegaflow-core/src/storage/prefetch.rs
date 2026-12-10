@@ -2,6 +2,7 @@
 // prefetch operations are per-query (low frequency, never a bottleneck).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -280,10 +281,7 @@ impl PrefetchScheduler {
 
     /// Candidates contain missing objects, deepest first. Start at most one
     /// fetch for this query, selecting a complete candidate across tiers.
-    pub(super) fn start_members(&self, id: &str, candidates: Vec<Vec<BlockKey>>) -> bool {
-        if candidates.is_empty() {
-            return false;
-        }
+    pub(super) fn start_members(&self, id: &str, candidates: MemberCandidates) -> bool {
         // As `start_prefetch_task`: a peer that served less than promised
         // for this id is not asked again.
         let rdma_fetch = {
@@ -299,7 +297,7 @@ impl PrefetchScheduler {
         if rdma_fetch.is_none() {
             // No MetaServer to wait on: answer at once when SSD holds none.
             let on_ssd = self.ssd_store.as_ref().is_some_and(|ssd| {
-                ssd.contains_keys(candidates.iter().flatten())
+                ssd.contains_keys(candidates.required_keys(candidates.columns.len()))
                     .contains(&true)
             });
             if !on_ssd {
@@ -832,55 +830,153 @@ async fn run_prefetch_task(deps: PrefetchTaskDeps, input: PrefetchTaskInput) -> 
     build_ready_result(prefix_blocks, total, None, 0, &[], Vec::new())
 }
 
+/// One table entry per page. Columns index windows in that table, so adjacent
+/// endpoints can refer to the same pages without copying their keys.
+pub(crate) struct MemberCandidates {
+    pub(crate) missing: Vec<Option<BlockKey>>,
+    pub(crate) columns: Vec<Vec<Range<usize>>>,
+}
+
+impl MemberCandidates {
+    fn required_keys(&self, columns: usize) -> impl Iterator<Item = &BlockKey> {
+        let mut boundaries = vec![0isize; self.missing.len() + 1];
+        for r in self.columns[..columns].iter().flatten() {
+            boundaries[r.start] += 1;
+            boundaries[r.end] -= 1;
+        }
+        let mut active = 0;
+        self.missing
+            .iter()
+            .zip(boundaries)
+            .filter_map(move |(key, delta)| {
+                active += delta;
+                if active > 0 { key.as_ref() } else { None }
+            })
+    }
+}
+
+/// Count flagged pages per column in time proportional to the page table and
+/// the number of ranges, independent of the length of overlapping windows.
+pub(crate) fn column_counts(
+    columns: &[Vec<Range<usize>>],
+    flags: impl Iterator<Item = bool>,
+) -> Vec<usize> {
+    let mut counts = vec![0usize];
+    for flag in flags {
+        counts.push(counts[counts.len() - 1] + usize::from(flag));
+    }
+    columns
+        .iter()
+        .map(|ranges| ranges.iter().map(|r| counts[r.end] - counts[r.start]).sum())
+        .collect()
+}
+
+impl SsdPrefetchReservation {
+    /// Keep the deepest complete column that fits. A local fallback stays
+    /// reserved while looking up peers; a deeper winner replaces it atomically.
+    fn select_column(&mut self, costs: &[usize], missing: &[usize], limit: usize) -> Option<usize> {
+        let mut state = self.state.lock();
+        let other = state.reserved_ssd_prefetch_blocks - self.blocks;
+        let available = limit.saturating_sub(other);
+        let mut refused = 0;
+        let selected = costs.iter().zip(missing).position(|(&cost, &missing)| {
+            if missing != 0 {
+                return false;
+            }
+            if cost > available {
+                refused = refused.max(cost);
+                return false;
+            }
+            true
+        });
+        if refused != 0 {
+            core_metrics()
+                .ssd_prefetch_backpressure_blocks
+                .add(refused as u64, &[]);
+        }
+        if let Some(i) = selected {
+            self.blocks = costs[i];
+            state.reserved_ssd_prefetch_blocks = other + self.blocks;
+        }
+        selected
+    }
+}
+
 async fn run_members_task(
     deps: PrefetchTaskDeps,
     id: String,
-    candidates: Vec<Vec<BlockKey>>,
+    candidates: MemberCandidates,
 ) -> MembersResult {
     let mut out = MembersResult::default();
-    let unique: HashSet<&BlockKey> = candidates.iter().flatten().collect();
+    let columns = &candidates.columns;
     let on_disk: HashSet<&BlockKey> = deps
         .ssd_store
         .as_ref()
         .map(|ssd| {
-            unique
-                .iter()
-                .copied()
-                .zip(ssd.contains_keys(unique.iter().copied()))
-                .filter_map(|(key, present)| present.then_some(key))
+            let required: Vec<_> = candidates.required_keys(columns.len()).collect();
+            let hits = ssd.contains_keys(required.iter().copied());
+            required
+                .into_iter()
+                .zip(hits)
+                .filter_map(|(k, hit)| hit.then_some(k))
                 .collect()
         })
         .unwrap_or_default();
-    // An SSD-complete column is a local fallback too. Only deeper
-    // candidates can justify a directory lookup or a peer read.
-    let local = candidates
-        .iter()
-        .position(|col| col.iter().all(|k| on_disk.contains(k)));
-    let deeper = &candidates[..local.unwrap_or(candidates.len())];
+    let flags = |key: &Option<BlockKey>| key.as_ref().is_some_and(|k| on_disk.contains(k));
+    let costs = column_counts(columns, candidates.missing.iter().map(flags));
+    let mut reservation = SsdPrefetchReservation {
+        state: Arc::clone(&deps.prefetch_state),
+        blocks: 0,
+    };
     let mut owners = HashMap::new();
-    if let Some(rdma) = &deps.rdma_fetch {
+    let missing_counts = |cols: &[Vec<Range<usize>>], owners: &HashMap<BlockKey, String>| {
+        column_counts(
+            cols,
+            candidates.missing.iter().map(|key| {
+                key.as_ref()
+                    .is_some_and(|k| !on_disk.contains(k) && !owners.contains_key(k))
+            }),
+        )
+    };
+    let mut selected = reservation.select_column(
+        &costs,
+        &missing_counts(columns, &owners),
+        deps.max_prefetch_blocks,
+    );
+    let deeper = selected.unwrap_or(columns.len());
+    if let Some(rdma) = &deps.rdma_fetch
+        && deeper > 0
+    {
         let mut by_ns = BTreeMap::<&str, Vec<Vec<u8>>>::new();
-        let mut seen = HashSet::new();
-        for key in deeper.iter().flatten() {
-            if !on_disk.contains(key) && seen.insert(key) {
-                by_ns
-                    .entry(&key.namespace)
-                    .or_default()
-                    .push(key.hash.clone());
-            }
+        for key in candidates
+            .required_keys(deeper)
+            .filter(|key| !on_disk.contains(key))
+        {
+            by_ns
+                .entry(&key.namespace)
+                .or_default()
+                .push(key.hash.clone());
         }
         for (ns, hashes) in by_ns {
             rdma.locate(ns, &hashes, &mut owners).await;
         }
+        if !owners.is_empty() {
+            selected = reservation
+                .select_column(
+                    &costs[..deeper],
+                    &missing_counts(&columns[..deeper], &owners),
+                    deps.max_prefetch_blocks,
+                )
+                .or(selected);
+        }
     }
-    let Some(selected) = select_member_column(&candidates, &on_disk, &owners) else {
+    let Some(column) = selected else {
         return out;
     };
     let mut on_ssd = Vec::new();
     let mut peers = BTreeMap::<(&str, &str), Vec<Vec<u8>>>::new();
-    let mut seen = HashSet::new();
-    for key in selected {
-        if seen.insert(key) {
+    for i in columns[column].iter().cloned().flatten() {
+        if let Some(key) = &candidates.missing[i] {
             if on_disk.contains(key) {
                 on_ssd.push(key.clone());
             } else if let Some(owner) = owners.get(key) {
@@ -894,19 +990,13 @@ async fn run_members_task(
     if let Some(ssd) = &deps.ssd_store
         && !on_ssd.is_empty()
     {
-        let Some((count, _reservation)) = reserve_ssd_prefetch_slots(
-            Arc::clone(&deps.prefetch_state),
-            deps.max_prefetch_blocks,
-            on_ssd.len(),
-            true,
-        ) else {
-            return out;
-        };
+        let needed = on_ssd.len();
         out.ssd = ssd.prefetch_prefix(on_ssd).await.1;
-        if out.ssd.len() != count {
+        if out.ssd.len() != needed {
             return out;
         }
     }
+    drop(reservation);
     if let Some(rdma) = &deps.rdma_fetch {
         for ((ns, owner), hashes) in peers {
             out.rdma_planned += hashes.len();
@@ -915,18 +1005,6 @@ async fn run_members_task(
         }
     }
     out
-}
-
-fn select_member_column<'a>(
-    candidates: &'a [Vec<BlockKey>],
-    on_disk: &HashSet<&BlockKey>,
-    owners: &HashMap<BlockKey, String>,
-) -> Option<&'a Vec<BlockKey>> {
-    candidates.iter().find(|missing| {
-        missing
-            .iter()
-            .all(|key| on_disk.contains(key) || owners.contains_key(key))
-    })
 }
 
 enum PollResult {
@@ -944,25 +1022,18 @@ mod tests {
     }
 
     #[test]
-    fn selects_a_complete_member_column_across_tiers() {
-        let (absent, disk, peer) = (key(1), key(2), key(3));
-        let cols = vec![
-            vec![absent],
-            vec![disk.clone(), peer.clone()],
-            vec![disk.clone()],
-        ];
-        let on_disk = HashSet::from([&disk]);
-        let mut owners = HashMap::new();
-        assert_eq!(
-            select_member_column(&cols, &on_disk, &owners),
-            Some(&cols[2])
-        );
-        owners.insert(peer, "peer".into());
-        assert_eq!(
-            select_member_column(&cols, &on_disk, &owners),
-            Some(&cols[1])
-        );
-        assert_eq!(select_member_column(&cols[..1], &on_disk, &owners), None);
+    fn member_fallback_fits_remaining_ssd_budget_and_can_be_replaced_by_peer_hit() {
+        let pool = PrefetchScheduler::new(None, None, None, 1).state;
+        let mut reservation = SsdPrefetchReservation {
+            state: Arc::clone(&pool),
+            blocks: 0,
+        };
+        let costs = [2, 0, 1];
+        // First column requires two SSD slots; the second needs a peer.
+        assert_eq!(reservation.select_column(&costs, &[0, 1, 0], 1), Some(2));
+        assert_eq!(pool.lock().reserved_ssd_prefetch_blocks, 1);
+        assert_eq!(reservation.select_column(&costs[..2], &[0, 0], 1), Some(1));
+        assert_eq!(pool.lock().reserved_ssd_prefetch_blocks, 0);
     }
 
     fn block() -> Arc<SealedBlock> {

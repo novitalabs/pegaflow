@@ -304,14 +304,15 @@ class EngineRpcClient:
     def query_object(
         self,
         instance_id: str,
-        keys: list[tuple[bytes, list[list[bytes]]]],
+        keys: list[tuple[bytes, list[bytes], list[tuple[int, int]]]],
         prefix_search: bool,
         query_id: str = "",
     ) -> tuple[str, QueryLoading | QueryReady]:
         """Query a FULL prefix or the deepest complete column of member pages.
 
-        Rows carry a namespace and one list of page prefixes per candidate.
-        Prefix queries send one row and one list. Poll Loading with the original request.
+        Each row carries a namespace, its ordered pages and one half-open range per
+        candidate. FULL sends one row without ranges. A member hit returns its
+        column index in hit_positions. Poll Loading with the original request.
 
         Returns:
             ``(query_id, outcome)``.

@@ -270,13 +270,8 @@ class FakeRpc:
         self.query_ids: list[str] = []
 
     def query_object(self, instance_id, rows, prefix, query_id):
-        keys = []
-        columns = [[] for _ in rows[0][1]]
-        for ns, cells in rows:
-            for col, cell in zip(columns, cells, strict=True):
-                col.extend(range(len(keys), len(keys) + len(cell)))
-                keys.extend((ns, h) for h in cell)
-        self.queries.append((prefix, len(keys)))
+        rows = [(ns, [(ns, h) for h in pages], ranges) for ns, pages, ranges in rows]
+        self.queries.append((prefix, sum(len(pages) for _, pages, _ in rows)))
         self.query_ids.append(query_id)
         query_id = query_id or f"q{len(self.query_ids)}"
         if self.loading:
@@ -285,16 +280,27 @@ class FakeRpc:
         if not prefix and self.members_loading:
             self.members_loading -= 1
             return query_id, Loading()
-        hits = next((c for c in columns if all(keys[i] in self.stored for i in c)), [])
+        held = []
+        positions = []
         if prefix:
-            n = 0
-            while n < len(keys) and keys[n] in self.stored:
-                n += 1
-            hits = list(range(n))
-        lease = f"lease{len(self.queries)}".encode() if hits else b""
+            for key in rows[0][1]:
+                if key not in self.stored:
+                    break
+                held.append(key)
+        else:
+            for i in range(len(rows[0][2])):
+                column = []
+                for _, pages, ranges in rows:
+                    start, end = ranges[i]
+                    column.extend(pages[start:end])
+                if all(key in self.stored for key in column):
+                    positions = [i]
+                    held = column
+                    break
+        lease = f"lease{len(self.queries)}".encode() if held else b""
         if lease:
-            self.leases[lease] = [keys[i] for i in hits]
-        return query_id, Ready(len(hits), lease, [] if prefix else hits)
+            self.leases[lease] = held
+        return query_id, Ready(len(held), lease, positions)
 
     def release(self, lease):
         self.leases.pop(lease, None)
@@ -365,7 +371,54 @@ def test_window_with_a_hole_selects_a_complete_lower_window():
     rpc = FakeRpc(stored)
     s = Scheduler(layout, rpc, "inst")
     assert s.get_num_new_matched_tokens(Req("r", 25, hashes), 0) == (12, True)
-    assert rpc.queries == [(True, 6), (False, 9)] and len(rpc.leases) == 2
+    assert rpc.queries == [(True, 6), (False, 5)] and len(rpc.leases) == 2
+
+
+def test_long_sliding_window_sends_each_page_once():
+    groups = _layout(sem.Group(sem.FULL, 16), sem.Group(sem.WINDOW, 16, 4095))
+    pages = 8192
+    hashes = [i.to_bytes(32, "big") for i in range(pages)]
+    rpc = FakeRpc({(ns.namespace, h) for ns in groups.namespaces for h in hashes})
+    scheduler = Scheduler(groups, rpc, "inst")
+    assert scheduler.get_num_new_matched_tokens(Req("long", 16 * pages + 1, hashes), 0) == (
+        16 * pages,
+        True,
+    )
+    assert rpc.queries == [(True, pages), (False, pages)]
+
+
+@pytest.mark.parametrize(
+    "peer_has_draft,expected,outcome", [(True, 0, "different_positive"), (False, 8, "same_hit")]
+)
+def test_cross_node_empty_draft_column_is_a_hit(peer_has_draft, expected, outcome, caplog):
+    layout = _layout(FULL4, sem.Group(sem.WINDOW, 4, 7, window_at_request_end=True))
+    full, draft = layout.namespaces
+    hashes = _hashes(4)
+    stored = {(full.namespace, key) for key in hashes[:3]}
+    left, right = (
+        FakeRpc(stored),
+        FakeRpc(stored | ({(draft.namespace, hashes[2])} if peer_has_draft else set())),
+    )
+    scheduler = Scheduler(layout, left, "two", [(layout, right)])
+    try:
+        with caplog.at_level("INFO"):
+            assert scheduler.get_num_new_matched_tokens(Req("two", 17, hashes), 0) == (
+                expected,
+                bool(expected),
+            )
+        assert f"outcome={outcome}" in caplog.text
+        if not expected:
+            assert not left.leases and not right.leases
+    finally:
+        scheduler.shutdown()
+
+
+def test_missing_draft_hashes_before_request_tail_do_not_cap_full_hit():
+    full, draft = _layout(FULL4, sem.Group(sem.WINDOW, 8, 7, window_at_request_end=True)).namespaces
+    hashes = _hashes(1)
+    rpc = FakeRpc({(full.namespace, hashes[0])})
+    scheduler = Scheduler(Layout((full, replace(draft, hash_scale=2))), rpc, "tail")
+    assert scheduler.get_num_new_matched_tokens(Req("tail", 33, hashes), 0) == (4, True)
 
 
 def test_window_queries_only_endpoints_with_hashes_in_every_group():

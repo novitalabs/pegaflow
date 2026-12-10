@@ -39,8 +39,8 @@ A lease is consumed once per `LoadObjects` call that carries it and is released 
 
 Each row in `QueryObjectRequest.keys` supplies one namespace. Upgrade the server and V2 client together because the nested encoding of field 2 changed.
 
-- With `prefix_search = true`, send one row with one column containing the ordered FULL prefixes. The reply counts the leading hits.
-- With `prefix_search = false`, place candidate recovery points in columns, deepest first. A cell contains every external page required from its namespace at that endpoint. Empty cells account for GPU-resident pages. The server checks local RAM and looks up backing locations only for deeper candidates. It fetches missing pages of one complete column and leases its pages. The returned positions count individual keys in row, column, page order.
+- With `prefix_search = true`, send one row containing the ordered FULL prefixes and no column ranges. The reply counts the leading hits.
+- With `prefix_search = false`, place candidate recovery points in columns, deepest first. Each row supplies its ordered page table once. A cell is a half-open range into that table, so overlapping SWA windows share entries. An empty range needs no external pages. The server checks local RAM and looks up backing locations only for deeper candidates. It fetches missing pages of one complete column and leases its pages. The server returns the selected column index in `hit_positions`, including when the column requires no external member pages. An empty list is a miss.
 
 Poll a `Loading` answer with the returned `query_id` and the same keys.
 

@@ -1253,16 +1253,16 @@ impl Engine for GrpcEngineService {
                 .map(|row| {
                     Ok(pegaflow_core::NamespaceQuery {
                         namespace: Self::digest(row.namespace, "namespace")?,
+                        prefixes: row
+                            .prefixes
+                            .into_iter()
+                            .map(|p| Self::digest(p, "prefix"))
+                            .collect::<Result<_, Status>>()?,
                         columns: row
                             .columns
                             .into_iter()
-                            .map(|col| {
-                                col.prefixes
-                                    .into_iter()
-                                    .map(|p| Self::digest(p, "prefix"))
-                                    .collect()
-                            })
-                            .collect::<Result<_, Status>>()?,
+                            .map(|col| col.start as usize..col.end as usize)
+                            .collect(),
                     })
                 })
                 .collect::<Result<Vec<_>, Status>>()?;
@@ -1279,7 +1279,7 @@ impl Engine for GrpcEngineService {
                 && let Some(first) = keys.first()
                 && let Ok(mut t) = self.hll_tracker.lock()
             {
-                let prefixes = &first.columns[0];
+                let prefixes = &first.prefixes;
                 let misses: Vec<&[u8]> = prefixes[(*hits).min(prefixes.len())..]
                     .iter()
                     .map(|k| k.as_slice())

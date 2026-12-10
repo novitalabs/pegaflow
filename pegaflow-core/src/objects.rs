@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,7 +37,7 @@ use crate::gpu_worker::{LoadCompletion, build_backend, spawn_pinned_worker, wait
 use crate::metrics::{core_metrics, record_cache_tier_block_requests};
 use crate::offload::{RawSaveBatch, RawSaveLayer};
 use crate::pinned_pool::{MappedPinnedPtr, PinnedAllocation};
-use crate::storage::{MembersFetched, MembersPoll};
+use crate::storage::{MemberCandidates, MembersFetched, MembersPoll, column_counts};
 use crate::transfer::{CopyDesc, TransferBackend, TransferMode};
 use crate::{EngineError, NumaNode, PegaEngine, QueryLeaseId};
 
@@ -58,7 +59,8 @@ impl ObjectKey {
 /// needed from this namespace at that recovery point.
 pub struct NamespaceQuery {
     pub namespace: [u8; 32],
-    pub columns: Vec<Vec<[u8; 32]>>,
+    pub prefixes: Vec<[u8; 32]>,
+    pub columns: Vec<Range<usize>>,
 }
 
 /// Keys log as the first 8 bytes of each digest.
@@ -145,8 +147,8 @@ pub struct NamespaceRole {
 pub enum ObjectQueryStatus {
     /// Missing objects are being fetched; ask again with the same query id.
     Loading,
-    /// Prefix queries: `hits` leading keys. Membership queries: the keys at
-    /// `hit_positions`. The lease holds exactly those; none on 0 hits.
+    /// Prefix queries lease `hits` leading keys. A member hit reports one
+    /// column index and leases its external pages.
     Ready {
         hits: usize,
         lease: Option<QueryLeaseId>,
@@ -735,25 +737,33 @@ impl PegaEngine {
         let consumers = self.objects.query_consumers(instance_id, rows)?;
         let width = rows.first().map_or(0, |row| row.columns.len());
         if rows.iter().any(|row| row.columns.len() != width)
-            || (prefix_search && !rows.is_empty() && (rows.len() != 1 || width != 1))
+            || (prefix_search && (rows.len() > 1 || width != 0))
         {
             return Err(EngineError::InvalidArgument(
                 "invalid QueryObject row or column count".into(),
             ));
         }
-        let mut columns = vec![Vec::new(); width];
+        let mut columns = vec![Vec::with_capacity(rows.len()); width];
         let mut keys = Vec::new();
         for row in rows {
-            let ns = hex(&row.namespace);
-            for (col, prefixes) in columns.iter_mut().zip(&row.columns) {
-                for prefix in prefixes {
-                    col.push(keys.len());
-                    keys.push(BlockKey::new(ns.clone(), prefix.to_vec()));
+            let offset = keys.len();
+            for (col, range) in columns.iter_mut().zip(&row.columns) {
+                if range.start > range.end || range.end > row.prefixes.len() {
+                    return Err(EngineError::InvalidArgument(
+                        "invalid member page range".into(),
+                    ));
                 }
+                col.push(offset + range.start..offset + range.end);
             }
+            let ns = hex(&row.namespace);
+            keys.extend(
+                row.prefixes
+                    .iter()
+                    .map(|prefix| BlockKey::new(ns.clone(), prefix.to_vec())),
+            );
         }
         let tag = format!("objects:{instance_id}:{query_id}");
-        let status = if keys.is_empty() {
+        let status = if prefix_search && keys.is_empty() {
             ObjectQueryStatus::Ready {
                 hits: 0,
                 lease: None,
@@ -763,7 +773,7 @@ impl PegaEngine {
             self.query_object_prefix(instance_id, &tag, &keys, consumers)
                 .await
         } else {
-            self.query_object_members(instance_id, &tag, &keys, &columns, consumers)
+            self.query_object_members(instance_id, &tag, &keys, columns, consumers)
                 .await
         };
         Ok((query_id, status))
@@ -804,7 +814,7 @@ impl PegaEngine {
         instance_id: &str,
         tag: &str,
         keys: &[BlockKey],
-        columns: &[Vec<usize>],
+        mut columns: Vec<Vec<Range<usize>>>,
         consumers: usize,
     ) -> ObjectQueryStatus {
         // A finished fetch answers the query even when it found nothing:
@@ -829,36 +839,40 @@ impl PegaEngine {
             .zip(keys)
             .map(|(resident, key)| resident.or_else(|| fetched.get(key).cloned()))
             .collect::<Vec<_>>();
-        let best = columns
+        let best = column_counts(&columns, found.iter().map(Option::is_none))
             .iter()
-            .position(|col| col.iter().all(|&i| found[i].is_some()));
+            .position(|&missing| missing == 0);
+        let selected: Vec<_> = best
+            .into_iter()
+            .flat_map(|i| columns[i].iter().cloned().flatten())
+            .collect();
         if !polled {
-            let missing: Vec<Vec<BlockKey>> = columns[..best.unwrap_or(columns.len())]
-                .iter()
-                .map(|col| {
-                    col.iter()
-                        .filter(|&&i| found[i].is_none())
-                        .map(|&i| keys[i].clone())
-                        .collect()
-                })
-                .collect();
-            if self.storage.start_members(tag, missing) {
-                return ObjectQueryStatus::Loading;
+            columns.truncate(best.unwrap_or(columns.len()));
+            if !columns.is_empty() {
+                let candidates = MemberCandidates {
+                    missing: keys
+                        .iter()
+                        .zip(&found)
+                        .map(|(k, hit)| hit.is_none().then(|| k.clone()))
+                        .collect(),
+                    columns,
+                };
+                if self.storage.start_members(tag, candidates) {
+                    return ObjectQueryStatus::Loading;
+                }
             }
         }
-        let positions = best.map_or(&[][..], |i| columns[i].as_slice());
-        let selected: Vec<_> = positions.iter().map(|&i| keys[i].clone()).collect();
+        let selected_keys: Vec<_> = selected.iter().map(|&i| keys[i].clone()).collect();
         let mut held = HashMap::new();
-        for ((&i, key), resident) in positions
-            .iter()
-            .zip(selected.iter())
-            .zip(self.storage.get_blocks_aligned(&selected))
+        for ((i, key), resident) in selected
+            .into_iter()
+            .zip(&selected_keys)
+            .zip(self.storage.get_blocks_aligned(&selected_keys))
         {
             if let Some(block) = resident.or_else(|| found[i].clone()) {
                 held.insert(key.clone(), block);
             }
         }
-        let hit_positions: Vec<_> = positions.iter().map(|&i| i as u32).collect();
         // Unchosen columns can be resident too. These counters describe the
         // probed keys, whereas the response describes only the leased column.
         let hits = found.iter().filter(|block| block.is_some()).count();
@@ -868,12 +882,12 @@ impl PegaEngine {
             .cache_block_misses
             .add((keys.len() - hits) as u64, &[]);
         ObjectQueryStatus::Ready {
-            hits: hit_positions.len(),
+            hits: selected_keys.len(),
             lease: (!held.is_empty()).then(|| {
                 self.query_leases
                     .create_objects(instance_id, held, consumers)
             }),
-            hit_positions,
+            hit_positions: best.into_iter().map(|i| i as u32).collect(),
         }
     }
 
