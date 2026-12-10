@@ -37,12 +37,13 @@ A lease is consumed once per `LoadObjects` call that carries it and is released 
 
 ## Queries
 
-Each row in `QueryObjectRequest.keys` supplies one namespace. Upgrade the server and V2 client together because the nested encoding of field 2 changed.
+Pass ordered `ObjectKey` pairs in `keys`. Poll a `Loading` response with the same query ID, keys and candidates.
 
-- With `prefix_search = true`, send one row containing the ordered FULL prefixes and no column ranges. The reply counts the leading hits.
-- With `prefix_search = false`, place candidate recovery points in columns, deepest first. Each row supplies its ordered page table once. A cell is a half-open range into that table, so overlapping SWA windows share entries. An empty range needs no external pages. The server checks local RAM and looks up backing locations only for deeper candidates. It fetches missing pages of one complete column and leases its pages. The server returns the selected column index in `hit_positions`, including when the column requires no external member pages. An empty list is a miss.
+- With `prefix_search = true`, query one namespace without candidates. The response counts leading hits.
+- For independent member keys of one namespace, omit `candidates` and use `prefix_search = false`. The response lists the individual hit key indexes.
+- For joint recovery, set `prefix_search = false` and supply `candidates` deepest first. Each candidate contains ordered, disjoint half-open ranges in the same key table. Neighboring candidates can refer to the same window pages. The server fetches only missing pages of one feasible candidate and returns its index in `hit_positions`. A candidate with no ranges needs no external pages and can be selected without a lease. An empty `hit_positions` indicates a miss.
 
-Poll a `Loading` answer with the returned `query_id` and the same keys.
+V2 pressure reclaim removes at most 512 objects per pass with a configurable resident-byte ceiling (`--max-reclaim-bytes`, default 4 GiB). An oversized first eligible object can be evicted alone. The allocator checks for a sufficient contiguous region between passes.
 
 ## vLLM Connector
 

@@ -269,9 +269,8 @@ class FakeRpc:
         self.queries: list[tuple[bool, int]] = []
         self.query_ids: list[str] = []
 
-    def query_object(self, instance_id, rows, prefix, query_id):
-        rows = [(ns, [(ns, h) for h in pages], ranges) for ns, pages, ranges in rows]
-        self.queries.append((prefix, sum(len(pages) for _, pages, _ in rows)))
+    def query_object(self, instance_id, keys, prefix, query_id, candidates=None):
+        self.queries.append((prefix, len(keys)))
         self.query_ids.append(query_id)
         query_id = query_id or f"q{len(self.query_ids)}"
         if self.loading:
@@ -283,16 +282,13 @@ class FakeRpc:
         held = []
         positions = []
         if prefix:
-            for key in rows[0][1]:
+            for key in keys:
                 if key not in self.stored:
                     break
                 held.append(key)
         else:
-            for i in range(len(rows[0][2])):
-                column = []
-                for _, pages, ranges in rows:
-                    start, end = ranges[i]
-                    column.extend(pages[start:end])
+            for i, ranges in enumerate(candidates):
+                column = [k for start, end in ranges for k in keys[start:end]]
                 if all(key in self.stored for key in column):
                     positions = [i]
                     held = column
@@ -524,15 +520,15 @@ def test_window_fallback_cannot_return_old_pages_after_local_prefix_grows(monkey
     query = left.query_object
     pending = {}
 
-    def query_with_prefetch(instance, keys, prefix, query_id):
+    def query_with_prefetch(instance, keys, prefix, query_id, candidates=None):
         # The server returns the pages of an outstanding fetch by ID.
         if query_id in pending:
-            keys = pending.pop(query_id)
-        elif not prefix and not query_id and len(keys[0][1]) > 1:
+            keys, candidates = pending.pop(query_id)
+        elif not prefix and not query_id and len(keys) > 1:
             query_id = query_id or "fallback"
-            pending[query_id] = keys
+            pending[query_id] = keys, candidates
             return query_id, Loading()
-        return query(instance, keys, prefix, query_id)
+        return query(instance, keys, prefix, query_id, candidates)
 
     monkeypatch.setattr(left, "query_object", query_with_prefetch)
     scheduler = Scheduler(layout, left, "instance", [(layout, right)])

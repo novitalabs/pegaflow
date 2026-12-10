@@ -844,7 +844,7 @@ impl MemberCandidates {
             boundaries[r.start] += 1;
             boundaries[r.end] -= 1;
         }
-        let mut active = 0;
+        let mut active = isize::from(self.columns.is_empty());
         self.missing
             .iter()
             .zip(boundaries)
@@ -909,6 +909,7 @@ async fn run_members_task(
 ) -> MembersResult {
     let mut out = MembersResult::default();
     let columns = &candidates.columns;
+    let independent = columns.is_empty();
     let on_disk: HashSet<&BlockKey> = deps
         .ssd_store
         .as_ref()
@@ -945,7 +946,7 @@ async fn run_members_task(
     );
     let deeper = selected.unwrap_or(columns.len());
     if let Some(rdma) = &deps.rdma_fetch
-        && deeper > 0
+        && (deeper > 0 || independent)
     {
         let mut by_ns = BTreeMap::<&str, Vec<Vec<u8>>>::new();
         for key in candidates
@@ -960,7 +961,7 @@ async fn run_members_task(
         for (ns, hashes) in by_ns {
             rdma.locate(ns, &hashes, &mut owners).await;
         }
-        if !owners.is_empty() {
+        if !owners.is_empty() && !independent {
             selected = reservation
                 .select_column(
                     &costs[..deeper],
@@ -970,12 +971,17 @@ async fn run_members_task(
                 .or(selected);
         }
     }
-    let Some(column) = selected else {
+    let all = 0..candidates.missing.len();
+    let ranges = if independent {
+        std::slice::from_ref(&all)
+    } else if let Some(i) = selected {
+        columns[i].as_slice()
+    } else {
         return out;
     };
     let mut on_ssd = Vec::new();
     let mut peers = BTreeMap::<(&str, &str), Vec<Vec<u8>>>::new();
-    for i in columns[column].iter().cloned().flatten() {
+    for i in ranges.iter().cloned().flatten() {
         if let Some(key) = &candidates.missing[i] {
             if on_disk.contains(key) {
                 on_ssd.push(key.clone());
@@ -990,9 +996,22 @@ async fn run_members_task(
     if let Some(ssd) = &deps.ssd_store
         && !on_ssd.is_empty()
     {
+        let _partial_reservation = if independent {
+            let (reserved, guard) = reserve_ssd_prefetch_slots(
+                Arc::clone(&deps.prefetch_state),
+                deps.max_prefetch_blocks,
+                on_ssd.len(),
+                false,
+            )
+            .unzip();
+            on_ssd.truncate(reserved.unwrap_or(0));
+            guard
+        } else {
+            None
+        };
         let needed = on_ssd.len();
         out.ssd = ssd.prefetch_prefix(on_ssd).await.1;
-        if out.ssd.len() != needed {
+        if !independent && out.ssd.len() != needed {
             return out;
         }
     }

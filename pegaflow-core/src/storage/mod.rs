@@ -34,6 +34,7 @@ use write_path::{InsertDeps, WritePipeline};
 // Each reclaim iteration emits one MetaServer removal command; a small batch
 // turns an eviction burst into a command flood that overflows the removal queue.
 const RECLAIM_BATCH_SIZE: usize = 512;
+pub const DEFAULT_RECLAIM_BATCH_BYTES: u64 = 4 << 30;
 pub const DEFAULT_RDMA_QPS_PER_PEER: usize = 2;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,8 @@ pub struct MemoryCacheCleanupStats {
 
 #[derive(Clone)]
 pub struct StorageConfig {
+    /// Maximum resident bytes per V2 pressure reclaim pass.
+    pub max_reclaim_bytes: u64,
     pub enable_lfu_admission: bool,
     /// Optional hint for expected value size in bytes (tunes cache + allocator granularity).
     pub hint_value_size_bytes: Option<usize>,
@@ -93,6 +96,7 @@ pub const DEFAULT_BACKUP_MAX_BANDWIDTH: u64 = 2 << 30;
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
+            max_reclaim_bytes: DEFAULT_RECLAIM_BATCH_BYTES,
             enable_lfu_admission: false,
             hint_value_size_bytes: None,
             max_prefetch_blocks: DEFAULT_MAX_PREFETCH_BLOCKS,
@@ -124,6 +128,7 @@ pub(crate) struct StorageEngine {
     rdma_transport: Option<Arc<RdmaTransport>>,
     blockwise_alloc: bool,
     object_reclaim: AtomicBool,
+    max_reclaim_bytes: u64,
     metaserver_client: Option<Arc<MetaServerClient>>,
     transfer_lock: Arc<transfer_lock::TransferLockManager>,
 }
@@ -135,6 +140,10 @@ impl StorageEngine {
         config: StorageConfig,
         numa_nodes: &[NumaNode],
     ) -> Result<Arc<Self>, String> {
+        let max_reclaim_bytes = config.max_reclaim_bytes;
+        if max_reclaim_bytes == 0 {
+            return Err("max_reclaim_bytes must be greater than zero".into());
+        }
         let value_size_hint = config.hint_value_size_bytes.filter(|size| *size > 0);
         let unit_hint = value_size_hint.and_then(|size| NonZeroU64::new(size as u64));
         let max_prefetch_blocks = config.max_prefetch_blocks;
@@ -299,6 +308,7 @@ impl StorageEngine {
                 rdma_transport,
                 blockwise_alloc,
                 object_reclaim: AtomicBool::new(false),
+                max_reclaim_bytes,
                 metaserver_client,
                 transfer_lock,
             }
@@ -584,7 +594,7 @@ impl StorageEngine {
             let used_before = self.allocator.usage().0;
 
             let budget = if self.object_reclaim.load(Ordering::Relaxed) {
-                (required_bytes - largest_free).min(4 << 30)
+                self.max_reclaim_bytes
             } else {
                 u64::MAX
             };

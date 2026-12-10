@@ -19,7 +19,7 @@
 //! the SSD cache, RDMA fetch and MetaServer registration with KV blocks. The
 //! engine never interprets a namespace beyond comparing its bytes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -53,14 +53,6 @@ impl ObjectKey {
     fn block_key(&self) -> BlockKey {
         BlockKey::new(hex(&self.namespace), self.prefix.to_vec())
     }
-}
-
-/// One namespace row of a QueryObject request. Each column lists the pages
-/// needed from this namespace at that recovery point.
-pub struct NamespaceQuery {
-    pub namespace: [u8; 32],
-    pub prefixes: Vec<[u8; 32]>,
-    pub columns: Vec<Range<usize>>,
 }
 
 /// Keys log as the first 8 bytes of each digest.
@@ -576,24 +568,24 @@ impl ObjectStore {
             .ok_or_else(|| EngineError::InstanceMissing(format!("{instance} (device {device_id})")))
     }
 
-    fn query_consumers(
-        &self,
-        instance: &str,
-        rows: &[NamespaceQuery],
-    ) -> Result<usize, EngineError> {
+    fn query_consumers(&self, instance: &str, keys: &[ObjectKey]) -> Result<usize, EngineError> {
         let instances = self.instances.lock();
         let inst = instances
             .get(instance)
             .ok_or_else(|| EngineError::InstanceMissing(instance.to_string()))?;
-        let Some(first) = rows.first() else {
+        let Some(first) = keys.first() else {
             return Ok(0);
         };
         let consumers = inst.shape(&first.namespace)?.world_size;
-        for row in &rows[1..] {
-            if inst.shape(&row.namespace)?.world_size != consumers
+        let mut checked = HashSet::from([first.namespace]);
+        for key in &keys[1..] {
+            if !checked.insert(key.namespace) {
+                continue;
+            }
+            if inst.shape(&key.namespace)?.world_size != consumers
                 || inst.devices.values().any(|dev| {
                     dev.roles.contains_key(&first.namespace)
-                        != dev.roles.contains_key(&row.namespace)
+                        != dev.roles.contains_key(&key.namespace)
                 })
             {
                 return Err(EngineError::InvalidArgument(
@@ -730,38 +722,27 @@ impl PegaEngine {
         &self,
         instance_id: &str,
         query_id: Option<&str>,
-        rows: &[NamespaceQuery],
+        keys: &[ObjectKey],
         prefix_search: bool,
+        columns: Vec<Vec<Range<usize>>>,
     ) -> Result<(String, ObjectQueryStatus), EngineError> {
         let query_id = query_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
-        let consumers = self.objects.query_consumers(instance_id, rows)?;
-        let width = rows.first().map_or(0, |row| row.columns.len());
-        if rows.iter().any(|row| row.columns.len() != width)
-            || (prefix_search && (rows.len() > 1 || width != 0))
+        if (prefix_search && !columns.is_empty())
+            || (columns.is_empty() && keys.windows(2).any(|w| w[0].namespace != w[1].namespace))
         {
-            return Err(EngineError::InvalidArgument(
-                "invalid QueryObject row or column count".into(),
-            ));
+            return Err(EngineError::InvalidArgument("ungrouped queries require one namespace and prefix queries cannot specify candidates".into()));
         }
-        let mut columns = vec![Vec::with_capacity(rows.len()); width];
-        let mut keys = Vec::new();
-        for row in rows {
-            let offset = keys.len();
-            for (col, range) in columns.iter_mut().zip(&row.columns) {
-                if range.start > range.end || range.end > row.prefixes.len() {
-                    return Err(EngineError::InvalidArgument(
-                        "invalid member page range".into(),
-                    ));
-                }
-                col.push(offset + range.start..offset + range.end);
+        for ranges in &columns {
+            if ranges.iter().any(|r| r.start > r.end || r.end > keys.len())
+                || ranges.windows(2).any(|w| w[0].end > w[1].start)
+            {
+                return Err(EngineError::InvalidArgument(
+                    "invalid member page range".into(),
+                ));
             }
-            let ns = hex(&row.namespace);
-            keys.extend(
-                row.prefixes
-                    .iter()
-                    .map(|prefix| BlockKey::new(ns.clone(), prefix.to_vec())),
-            );
         }
+        let consumers = self.objects.query_consumers(instance_id, keys)?;
+        let keys: Vec<_> = keys.iter().map(ObjectKey::block_key).collect();
         let tag = format!("objects:{instance_id}:{query_id}");
         let status = if prefix_search && keys.is_empty() {
             ObjectQueryStatus::Ready {
@@ -842,13 +823,21 @@ impl PegaEngine {
         let best = column_counts(&columns, found.iter().map(Option::is_none))
             .iter()
             .position(|&missing| missing == 0);
-        let selected: Vec<_> = best
-            .into_iter()
-            .flat_map(|i| columns[i].iter().cloned().flatten())
-            .collect();
+        let independent = columns.is_empty();
+        let selected: Vec<_> = if independent {
+            found
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.as_ref().map(|_| i))
+                .collect()
+        } else {
+            best.into_iter()
+                .flat_map(|i| columns[i].iter().cloned().flatten())
+                .collect()
+        };
         if !polled {
             columns.truncate(best.unwrap_or(columns.len()));
-            if !columns.is_empty() {
+            if !columns.is_empty() || (independent && selected.len() < keys.len()) {
                 let candidates = MemberCandidates {
                     missing: keys
                         .iter()
@@ -862,6 +851,11 @@ impl PegaEngine {
                 }
             }
         }
+        let hit_positions = if independent {
+            selected.iter().map(|&i| i as u32).collect()
+        } else {
+            best.into_iter().map(|i| i as u32).collect()
+        };
         let selected_keys: Vec<_> = selected.iter().map(|&i| keys[i].clone()).collect();
         let mut held = HashMap::new();
         for ((i, key), resident) in selected
@@ -887,7 +881,7 @@ impl PegaEngine {
                 self.query_leases
                     .create_objects(instance_id, held, consumers)
             }),
-            hit_positions: best.into_iter().map(|i| i as u32).collect(),
+            hit_positions,
         }
     }
 

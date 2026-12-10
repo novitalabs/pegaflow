@@ -12,7 +12,8 @@ from .layout import Layout
 
 logger = logging.getLogger(__name__)
 
-QueryRows = list[tuple[int, list[bytes], list[tuple[int, int]]]]
+QueryKeys = list[tuple[int, bytes]]
+Candidates = list[list[tuple[int, int]]]
 Lease = tuple[int, bytes]  # server index and its opaque lease
 
 
@@ -20,8 +21,8 @@ Lease = tuple[int, bytes]  # server index and its opaque lease
 class _Ask:
     """One namespace query of a lookup; ``hits`` is None while Loading."""
 
-    rows: QueryRows
-    prefix: bool
+    keys: QueryKeys
+    candidates: Candidates | None
     query_id: str = ""
     hits: list[int] | None = None
     lease: Lease | None = None
@@ -69,13 +70,13 @@ class TpShardQueries:
             self._pool.shutdown()
 
     def query(
-        self, rec: QueryState, rows: QueryRows, prefix: bool
+        self, rec: QueryState, keys: QueryKeys, candidates: Candidates | None = None
     ) -> tuple[list[int], tuple[Lease, ...]]:
         if self._pool is None:
-            hits, lease = self._query_node(rec, 0, rows, prefix)
+            hits, lease = self._query_node(rec, 0, keys, candidates)
             return hits, (lease,) if lease else ()
         futures = [
-            self._pool.submit(self._query_node, rec, node, rows, prefix)
+            self._pool.submit(self._query_node, rec, node, keys, candidates)
             for node in range(len(self._servers))
         ]
         wait(futures)
@@ -86,7 +87,7 @@ class TpShardQueries:
                 answers.append(future.result())
         pending.wait()
         hits = [positions for positions, _ in answers]
-        if prefix:
+        if candidates is None:
             common = min(hits, key=len)
         else:
             same = all(h == hits[0] for h in hits)
@@ -99,29 +100,33 @@ class TpShardQueries:
         return common, leases
 
     def _query_node(
-        self, rec: QueryState, node: int, rows: QueryRows, prefix: bool
+        self, rec: QueryState, node: int, keys: QueryKeys, candidates: Candidates | None
     ) -> tuple[list[int], Lease | None]:
-        slot = node, rows[0][0] if prefix else -1
+        slot = node, keys[0][0] if candidates is None else -1
         ask = rec.asks.get(slot)
-        if ask and ask.hits is not None and ask.rows != rows:
+        if ask and ask.hits is not None and (ask.keys, ask.candidates) != (keys, candidates):
             self.release([ask.lease] if ask.lease else [])
             ask = None
         if ask is None:
-            ask = rec.asks[slot] = _Ask(rows, prefix)
+            ask = rec.asks[slot] = _Ask(keys, candidates)
         if ask.hits is None:
             layout, rpc = self._servers[node]
-            keys = [(layout.namespaces[i].namespace, pages, cells) for i, pages, cells in ask.rows]
+            node_keys = [(layout.namespaces[i].namespace, page) for i, page in ask.keys]
             ask.query_id, answer = rpc.query_object(
-                self._instance_id, keys, ask.prefix, ask.query_id
+                self._instance_id, node_keys, ask.candidates is None, ask.query_id, ask.candidates
             )
             if not hasattr(answer, "num_hit_blocks"):
                 raise QueryLoading
-            hits = list(range(answer.num_hit_blocks)) if prefix else list(answer.hit_positions)
+            hits = (
+                list(range(answer.num_hit_blocks))
+                if candidates is None
+                else list(answer.hit_positions)
+            )
             if answer.num_hit_blocks and not answer.lease:
                 raise RuntimeError(f"TP shard {node} returned hits without a lease")
             ask.hits, ask.lease = hits, ((node, answer.lease) if answer.lease else None)
-        if ask.rows != rows:
-            return self._query_node(rec, node, rows, prefix)
+        if (ask.keys, ask.candidates) != (keys, candidates):
+            return self._query_node(rec, node, keys, candidates)
         return ask.hits, ask.lease
 
     def drop_asks(self, rec: QueryState, kept: Container[Lease] = ()) -> None:

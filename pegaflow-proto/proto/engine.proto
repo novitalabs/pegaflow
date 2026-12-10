@@ -351,24 +351,25 @@ message SaveObjectsResponse {
 }
 
 message QueryObjectRequest {
-  message PageRange {
-    uint32 start = 1;
-    uint32 end = 2;
-  }
-  message NamespaceKeys {
-    bytes namespace = 1;
-    repeated bytes prefixes = 2;
-    repeated PageRange columns = 3; // half-open ranges into prefixes
-  }
   string instance_id = 1;
-  // Prefix: one row of ordered keys. Members: one row per namespace,
-  // one column per recovery point, deepest first. Empty cells need no pages.
-  repeated NamespaceKeys keys = 2;
-  // Member hit_positions contains only the selected column index, or is empty on miss.
+  repeated ObjectKey keys = 2;
+  // True: count leading keys of one namespace. False: query members.
   bool prefix_search = 3;
-  // Optional; the server generates one when empty. Poll a Loading answer
-  // with the same query_id and keys.
+  // Poll a Loading answer with the same id, keys and candidates.
   string query_id = 4;
+
+  message Candidate {
+    message KeyRange {
+      // Half-open interval in QueryObjectRequest.keys.
+      uint32 start = 1;
+      uint32 end = 2;
+    }
+    // All referenced keys are required together. Ranges are ordered and disjoint.
+    repeated KeyRange ranges = 1;
+  }
+  // Deepest recovery point first. With candidates, hit_positions identifies
+  // the selected candidate. Without candidates it identifies individual keys.
+  repeated Candidate candidates = 5;
 }
 
 message QueryObjectResponse {

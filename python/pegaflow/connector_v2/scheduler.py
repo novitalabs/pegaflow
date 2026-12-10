@@ -185,7 +185,7 @@ class Scheduler:
             hits, lease = [], None
             if start < len(keys[i]):
                 with pending:
-                    hits, lease = self._shards.query(rec.queries, [(i, keys[i][start:], [])], True)
+                    hits, lease = self._shards.query(rec.queries, [(i, k) for k in keys[i][start:]])
             if lease:
                 leases[i] = lease
             present[i] = frozenset(range(start + len(hits)))
@@ -200,25 +200,23 @@ class Scheduler:
             points = [p for p in sem.candidates(groups, top, n_tokens) if p > local]
             if not points:
                 return None
-            # Every row uses the same ordered token endpoints. A SWA cell
-            # can require multiple pages and two columns may share a page.
-            rows = []
+            # Each group appends its pages once. Neighboring candidates can
+            # share sliding-window pages through ranges into the same key table.
+            member_keys = []
+            candidates: list[list[tuple[int, int]]] = [[] for _ in points]
             for i in members:
                 present[i] = self._on_gpu(i, keys[i], local)
-                # Windows move forward as endpoints increase. Append only new
-                # pages and index each overlapping window into the same list.
-                pages: list[bytes] = []
-                cells = []
                 through = len(present[i])
-                for point in reversed(points):
-                    need = sem.needed(groups[i], point, n_tokens)
+                for column in reversed(range(len(points))):
+                    need = sem.needed(groups[i], points[column], n_tokens)
                     start = max(need.start, len(present[i]))
                     stop = max(need.stop, start)
-                    pages.extend(keys[i][max(through, start) : stop])
-                    cells.append((len(pages) - (stop - start), len(pages)))
+                    member_keys.extend((i, k) for k in keys[i][max(through, start) : stop])
+                    if stop > start:
+                        end = len(member_keys)
+                        candidates[column].append((end - (stop - start), end))
                     through = stop
-                rows.append((i, pages, cells[::-1]))
-            hits, lease = self._shards.query(rec.queries, rows, False)
+            hits, lease = self._shards.query(rec.queries, member_keys, candidates)
             if rec.queries.member_outcome and not rec.member_reported:
                 logger.info(
                     "Cross-node member query req=%s outcome=%s",
