@@ -284,15 +284,40 @@ impl ReadCache {
         record_residence_durations(removed, &*CACHE_RESIDENCE_REASON_PRESSURE)
     }
 
-    fn resident_bitmap_chunked(&self, keys: &[BlockKey]) -> Vec<bool> {
-        let mut present = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(REFRESH_LOCK_CHUNK_SIZE) {
-            let inner = self.inner.lock();
-            for key in chunk {
-                present.push(inner.cache.contains_key(key));
-            }
+    /// Count consecutive resident SWA pages ending at each position. This lets
+    /// overlapping windows share the same page probes across all candidates.
+    fn resident_windows(
+        &self,
+        groups: &[PrefixBlockGroup],
+        bound: usize,
+    ) -> impl Fn(usize) -> bool {
+        let runs: Vec<_> = groups
+            .iter()
+            .map(|g| {
+                let limit = bound.div_ceil(g.block_tokens).min(g.keys.len());
+                let mut ending = Vec::with_capacity(limit);
+                let mut count = 0;
+                for chunk in g.keys[..limit].chunks(REFRESH_LOCK_CHUNK_SIZE) {
+                    let inner = self.inner.lock();
+                    for key in chunk {
+                        count = if inner.cache.contains_key(key) {
+                            count + 1
+                        } else {
+                            0
+                        };
+                        ending.push(count);
+                    }
+                }
+                (g, ending)
+            })
+            .collect();
+        move |t| {
+            runs.iter().all(|(g, ending)| {
+                let hi = t.div_ceil(g.block_tokens);
+                let lo = t.saturating_sub(g.window_tokens) / g.block_tokens;
+                hi > lo && ending.get(hi - 1).is_some_and(|&n| n >= hi - lo)
+            })
         }
-        present
     }
 
     /// Refresh a request's prefix in-class from rightmost to leftmost and
@@ -322,13 +347,12 @@ impl ReadCache {
         let mut drop_ckpt_asc = Vec::new();
         if !checkpoint_groups.is_empty() {
             let bound = bound_with_full(checkpoint_groups);
-            self.select_checkpoint_anchors(
+            (keep_anchors_asc, drop_ckpt_asc) = self.select_checkpoint_anchors(
                 checkpoint_groups,
+                window_groups,
                 step,
                 bound,
                 keep_step_tokens,
-                &mut keep_anchors_asc,
-                &mut drop_ckpt_asc,
             );
         } else if !window_groups.is_empty() && keep_step_tokens > 0 {
             let bound = bound_with_full(window_groups);
@@ -398,15 +422,17 @@ impl ReadCache {
     fn select_checkpoint_anchors(
         &self,
         checkpoint_groups: &[PrefixBlockGroup],
+        window_groups: &[PrefixBlockGroup],
         step: usize,
         bound: usize,
         keep_step_tokens: usize,
-        keep_anchors_asc: &mut Vec<usize>,
-        drop_ckpt_asc: &mut Vec<usize>,
-    ) {
+    ) -> (Vec<usize>, Vec<usize>) {
+        let mut keep_anchors_asc = Vec::new();
+        let mut drop_ckpt_asc = Vec::new();
         if step == 0 || bound < step {
-            return;
+            return (keep_anchors_asc, drop_ckpt_asc);
         }
+        let has_windows = self.resident_windows(window_groups, bound);
         let candidates: Vec<usize> = (step..=bound).step_by(step).collect();
         let mut res_asc = Vec::new();
         for chunk in candidates.chunks(REFRESH_LOCK_CHUNK_SIZE) {
@@ -416,13 +442,13 @@ impl ReadCache {
                     let idx = t / g.block_tokens - 1;
                     inner.cache.contains_key(&g.keys[idx])
                 });
-                if all_resident {
+                if all_resident && has_windows(t) {
                     res_asc.push(t);
                 }
             }
         }
         let Some((&tip_t, earlier)) = res_asc.split_last() else {
-            return;
+            return (keep_anchors_asc, drop_ckpt_asc);
         };
         if let Some(bin_step) = std::num::NonZeroUsize::new(keep_step_tokens) {
             let mut previous_bin = None;
@@ -439,6 +465,7 @@ impl ReadCache {
             keep_anchors_asc.extend_from_slice(earlier);
         }
         keep_anchors_asc.push(tip_t);
+        (keep_anchors_asc, drop_ckpt_asc)
     }
 
     fn select_window_anchors(
@@ -454,21 +481,11 @@ impl ReadCache {
         }
         // Determine the actual rightmost resident SWA tip so aborted or
         // partially saved requests never demote the real resident tip window.
-        let bitmaps: Vec<Vec<bool>> = window_groups
-            .iter()
-            .map(|wg| {
-                let limit = bound.div_ceil(wg.block_tokens).min(wg.keys.len());
-                self.resident_bitmap_chunked(&wg.keys[..limit])
-            })
-            .collect();
+        let has_windows = self.resident_windows(window_groups, bound);
         let mut tip_t = 0usize;
         let mut t = (bound / step) * step;
         while t >= step {
-            let all_resident = window_groups.iter().zip(&bitmaps).all(|(wg, bm)| {
-                let (lo, hi) = window_block_range(wg, t);
-                lo < hi && hi <= bm.len() && bm[lo..hi].iter().all(|&ok| ok)
-            });
-            if all_resident {
+            if has_windows(t) {
                 tip_t = t;
                 break;
             }
@@ -1965,6 +1982,43 @@ mod tests {
         for &b in &[1usize, 2, 3, 5, 6] {
             assert_class(&cache, &win[b], ResidentClass::Reclaimable);
         }
+    }
+
+    #[test]
+    fn refresh_keeps_the_last_checkpoint_with_a_complete_swa_window() {
+        let cache = make_cache();
+        let page = 1408;
+        let group = |ns: &str, window_tokens| PrefixBlockGroup {
+            keys: (0..4u8)
+                .map(|b| BlockKey::new(ns.into(), vec![b]))
+                .collect(),
+            block_tokens: page,
+            window_tokens,
+        };
+        let full = group("f", 0);
+        let checkpoints = ["k0", "k1", "k2"].map(|ns| group(ns, 0));
+        let window = group("w", 2047);
+        // The fourth checkpoint is resident, but its SWA window lacks the last page.
+        for k in full
+            .keys
+            .iter()
+            .chain(checkpoints.iter().flat_map(|g| &g.keys))
+            .chain(&window.keys[..3])
+        {
+            cache.batch_insert(vec![(k.clone(), make_block())]);
+        }
+        let demoted = cache.refresh_prefix(
+            std::slice::from_ref(&full),
+            &checkpoints,
+            std::slice::from_ref(&window),
+            86 * page,
+        );
+        drop(cache.remove_lru_batch(demoted));
+        // The first checkpoint and the complete tip at 4224 tokens survive pressure.
+        for g in &checkpoints {
+            assert_eq!(cache.contains_keys(&g.keys[..3]), [true, false, true]);
+        }
+        assert_eq!(cache.contains_keys(&window.keys[1..3]), [true, true]);
     }
 
     #[test]
