@@ -859,13 +859,14 @@ impl PegaEngine {
             }
         }
         let hit_positions: Vec<_> = positions.iter().map(|&i| i as u32).collect();
+        // Unchosen columns can be resident too. These counters describe the
+        // probed keys, whereas the response describes only the leased column.
+        let hits = found.iter().filter(|block| block.is_some()).count();
         let metrics = core_metrics();
-        metrics
-            .cache_block_hits
-            .add(hit_positions.len() as u64, &[]);
+        metrics.cache_block_hits.add(hits as u64, &[]);
         metrics
             .cache_block_misses
-            .add((keys.len() - hit_positions.len()) as u64, &[]);
+            .add((keys.len() - hits) as u64, &[]);
         ObjectQueryStatus::Ready {
             hits: hit_positions.len(),
             lease: (!held.is_empty()).then(|| {

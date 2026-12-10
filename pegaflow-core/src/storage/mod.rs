@@ -467,8 +467,7 @@ impl StorageEngine {
         self.read_cache.peek_blocks(keys)
     }
 
-    /// Start fetching `keys` of one namespace for `id`, each on its own;
-    /// see [`PrefetchScheduler::start_members`].
+    /// Fetch missing objects of the deepest complete candidate for this query.
     pub(crate) fn start_members(&self, id: &str, candidates: Vec<Vec<BlockKey>>) -> bool {
         self.prefetch.start_members(id, candidates)
     }
@@ -741,13 +740,12 @@ impl StorageEngine {
         keys.len()
     }
 
-    /// Tell the MetaServer whether this node serves an inference instance;
-    /// it decides the decode backup role from this.
     pub(crate) fn register_object_instance(&self) {
         self.object_reclaim.store(true, Ordering::Relaxed);
         self.set_has_instance(true);
     }
 
+    /// Tell the MetaServer whether this node serves an inference instance.
     pub(crate) fn set_has_instance(&self, has_instance: bool) {
         if !has_instance {
             self.object_reclaim.store(false, Ordering::Relaxed);

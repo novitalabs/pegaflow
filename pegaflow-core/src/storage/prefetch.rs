@@ -278,10 +278,8 @@ impl PrefetchScheduler {
         }
     }
 
-    /// Start fetching the `keys` of one namespace for `id`, peers first and
-    /// then SSD, each key on its own. False when nothing can serve them
-    /// (without a peer to ask, SSD is checked here); true as well when a
-    /// fetch of `id` already runs.
+    /// Candidates contain missing objects, deepest first. Start at most one
+    /// fetch for this query, selecting a complete candidate across tiers.
     pub(super) fn start_members(&self, id: &str, candidates: Vec<Vec<BlockKey>>) -> bool {
         if candidates.is_empty() {
             return false;
@@ -853,24 +851,29 @@ async fn run_members_task(
                 .collect()
         })
         .unwrap_or_default();
+    // An SSD-complete column is a local fallback too. Only deeper
+    // candidates can justify a directory lookup or a peer read.
+    let local = candidates
+        .iter()
+        .position(|col| col.iter().all(|k| on_disk.contains(k)));
+    let deeper = &candidates[..local.unwrap_or(candidates.len())];
     let mut owners = HashMap::new();
     if let Some(rdma) = &deps.rdma_fetch {
         let mut by_ns = BTreeMap::<&str, Vec<Vec<u8>>>::new();
-        for key in unique.difference(&on_disk) {
-            by_ns
-                .entry(&key.namespace)
-                .or_default()
-                .push(key.hash.clone());
+        let mut seen = HashSet::new();
+        for key in deeper.iter().flatten() {
+            if !on_disk.contains(key) && seen.insert(key) {
+                by_ns
+                    .entry(&key.namespace)
+                    .or_default()
+                    .push(key.hash.clone());
+            }
         }
         for (ns, hashes) in by_ns {
             rdma.locate(ns, &hashes, &mut owners).await;
         }
     }
-    let Some(selected) = candidates.iter().find(|missing| {
-        missing
-            .iter()
-            .all(|key| on_disk.contains(key) || owners.contains_key(key))
-    }) else {
+    let Some(selected) = select_member_column(&candidates, &on_disk, &owners) else {
         return out;
     };
     let mut on_ssd = Vec::new();
@@ -888,6 +891,22 @@ async fn run_members_task(
             }
         }
     }
+    if let Some(ssd) = &deps.ssd_store
+        && !on_ssd.is_empty()
+    {
+        let Some((count, _reservation)) = reserve_ssd_prefetch_slots(
+            Arc::clone(&deps.prefetch_state),
+            deps.max_prefetch_blocks,
+            on_ssd.len(),
+            true,
+        ) else {
+            return out;
+        };
+        out.ssd = ssd.prefetch_prefix(on_ssd).await.1;
+        if out.ssd.len() != count {
+            return out;
+        }
+    }
     if let Some(rdma) = &deps.rdma_fetch {
         for ((ns, owner), hashes) in peers {
             out.rdma_planned += hashes.len();
@@ -895,20 +914,19 @@ async fn run_members_task(
                 .extend(rdma.fetch_members(&id, ns, owner.to_owned(), &hashes).await);
         }
     }
-    let Some(ssd) = &deps.ssd_store else {
-        return out;
-    };
-    if let Some((reserved, _reservation)) = reserve_ssd_prefetch_slots(
-        Arc::clone(&deps.prefetch_state),
-        deps.max_prefetch_blocks,
-        on_ssd.len(),
-        false,
-    ) {
-        let mut reads = on_ssd;
-        reads.truncate(reserved);
-        out.ssd = ssd.prefetch_prefix(reads).await.1;
-    }
     out
+}
+
+fn select_member_column<'a>(
+    candidates: &'a [Vec<BlockKey>],
+    on_disk: &HashSet<&BlockKey>,
+    owners: &HashMap<BlockKey, String>,
+) -> Option<&'a Vec<BlockKey>> {
+    candidates.iter().find(|missing| {
+        missing
+            .iter()
+            .all(|key| on_disk.contains(key) || owners.contains_key(key))
+    })
 }
 
 enum PollResult {
@@ -923,6 +941,28 @@ mod tests {
 
     fn key(n: u8) -> BlockKey {
         BlockKey::new("ns".to_string(), vec![n])
+    }
+
+    #[test]
+    fn selects_a_complete_member_column_across_tiers() {
+        let (absent, disk, peer) = (key(1), key(2), key(3));
+        let cols = vec![
+            vec![absent],
+            vec![disk.clone(), peer.clone()],
+            vec![disk.clone()],
+        ];
+        let on_disk = HashSet::from([&disk]);
+        let mut owners = HashMap::new();
+        assert_eq!(
+            select_member_column(&cols, &on_disk, &owners),
+            Some(&cols[2])
+        );
+        owners.insert(peer, "peer".into());
+        assert_eq!(
+            select_member_column(&cols, &on_disk, &owners),
+            Some(&cols[1])
+        );
+        assert_eq!(select_member_column(&cols[..1], &on_disk, &owners), None);
     }
 
     fn block() -> Arc<SealedBlock> {
