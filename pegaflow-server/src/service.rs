@@ -1235,6 +1235,7 @@ impl Engine for GrpcEngineService {
             keys,
             prefix_search,
             query_id,
+            candidates,
         } = request.into_inner();
         trace_root!("rpc.query_object", root, || {
             [
@@ -1250,26 +1251,22 @@ impl Engine for GrpcEngineService {
         let fut = async {
             let keys = keys
                 .into_iter()
-                .map(|row| {
-                    Ok(pegaflow_core::NamespaceQuery {
-                        namespace: Self::digest(row.namespace, "namespace")?,
-                        prefixes: row
-                            .prefixes
-                            .into_iter()
-                            .map(|p| Self::digest(p, "prefix"))
-                            .collect::<Result<_, Status>>()?,
-                        columns: row
-                            .columns
-                            .into_iter()
-                            .map(|col| col.start as usize..col.end as usize)
-                            .collect(),
-                    })
-                })
+                .map(|key| Self::object_key(Some(key)))
                 .collect::<Result<Vec<_>, Status>>()?;
+            let candidates = candidates
+                .into_iter()
+                .map(|candidate| {
+                    candidate
+                        .ranges
+                        .into_iter()
+                        .map(|r| r.start as usize..r.end as usize)
+                        .collect()
+                })
+                .collect();
             let query_id = (!query_id.is_empty()).then_some(query_id.as_str());
             let (query_id, answer) = self
                 .engine
-                .query_object(&instance_id, query_id, &keys, prefix_search)
+                .query_object(&instance_id, query_id, &keys, prefix_search, candidates)
                 .await
                 .map_err(Self::map_engine_error)?;
             // Reference hit rate, as v1: prefix queries only. Membership
@@ -1279,12 +1276,11 @@ impl Engine for GrpcEngineService {
                 && let Some(first) = keys.first()
                 && let Ok(mut t) = self.hll_tracker.lock()
             {
-                let prefixes = &first.prefixes;
-                let misses: Vec<&[u8]> = prefixes[(*hits).min(prefixes.len())..]
+                let misses: Vec<&[u8]> = keys[(*hits).min(keys.len())..]
                     .iter()
-                    .map(|k| k.as_slice())
+                    .map(|k| k.prefix.as_slice())
                     .collect();
-                t.record_namespaced_misses(&first.namespace, prefixes.len() as u64, &misses);
+                t.record_namespaced_misses(&first.namespace, keys.len() as u64, &misses);
             }
             Ok((query_id, answer))
         };

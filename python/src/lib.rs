@@ -38,7 +38,6 @@ type PyLeaseLoad = (Vec<u8>, Vec<Vec<Option<u32>>>);
 /// `((namespace, prefix), region_idx, packed spans)`; spans are `<QQ`
 /// `(offset, len)` pairs back to back.
 type PyObjectSpans = (PyObjectKey, u32, Vec<u8>);
-type PyQueryRow = (Vec<u8>, Vec<Vec<u8>>, Vec<(u32, u32)>);
 type PyObjectKey = (Vec<u8>, Vec<u8>);
 
 /// Get or create the global Tokio runtime (shared across all RPC calls)
@@ -687,29 +686,31 @@ impl EngineRpcClient {
     }
 
     /// Query a FULL prefix or the deepest complete member column.
-    #[pyo3(signature = (instance_id, keys, prefix_search, query_id = String::new()))]
+    #[pyo3(signature = (instance_id, keys, prefix_search, query_id = String::new(), candidates=None))]
     fn query_object(
         &self,
         py: Python<'_>,
         instance_id: String,
-        keys: Vec<PyQueryRow>,
+        keys: Vec<PyObjectKey>,
         prefix_search: bool,
         query_id: String,
+        candidates: Option<Vec<Vec<(u32, u32)>>>,
     ) -> PyResult<(String, Py<PyAny>)> {
         let request = QueryObjectRequest {
             instance_id,
-            keys: keys
+            keys: keys.into_iter().map(object_key).collect(),
+            candidates: candidates
+                .unwrap_or_default()
                 .into_iter()
-                .map(
-                    |(namespace, prefixes, columns)| query_object_request::NamespaceKeys {
-                        namespace,
-                        prefixes,
-                        columns: columns
-                            .into_iter()
-                            .map(|(start, end)| query_object_request::PageRange { start, end })
-                            .collect(),
-                    },
-                )
+                .map(|ranges| query_object_request::Candidate {
+                    ranges: ranges
+                        .into_iter()
+                        .map(|(start, end)| query_object_request::candidate::KeyRange {
+                            start,
+                            end,
+                        })
+                        .collect(),
+                })
                 .collect(),
             prefix_search,
             query_id,
