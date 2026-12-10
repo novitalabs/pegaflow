@@ -154,7 +154,8 @@ message QueryReady {
   // to query position hit_positions[i]. Position-aligned so hybrid callers
   // can pick e.g. the rightmost recurrent checkpoint within the attention
   // prefix without a second round trip.
-  // V2 QueryObject members instead return the index of their one complete column.
+  // V2 membership returns indices into keys when candidates is empty. With
+  // candidates, it returns the index of the selected candidate, if any.
   repeated uint32 hit_positions = 3;
 }
 
