@@ -739,7 +739,7 @@ def test_release_manager_policy_sets_group_resume_geometry():
     assert layout.groups == [
         sem.Group(sem.FULL, 11264),
         sem.Group(sem.CHECKPOINT, 1408),
-        sem.Group(sem.WINDOW, 1408, 2047),
+        sem.Group(sem.WINDOW, 1408, 2047, window_at_request_end=True),
     ]
     # With TP8/DCP8 every DCP lane holds distinct MLA bytes, including
     # the four lanes on the second node after its slot IDs are made local.
@@ -750,6 +750,41 @@ def test_release_manager_policy_sets_group_resume_geometry():
     for part in halves:
         assert part.roles == tuple((slot, True) for slot in range(4))
         assert part.hash_scale == 8 and part.group == mla.group
+
+
+@pytest.mark.parametrize(
+    "prompt,stored_draft,expected_hit,expected_draft",
+    [
+        (33, [], 12, []),  # The hit ends before the drafter's read window.
+        (17, [2], 12, [2]),  # Only positions [10, 12) contribute to the hit.
+        (17, [], 8, []),  # Fall back below the missing draft page.
+    ],
+)
+def test_dflash_queries_and_loads_only_the_request_tail(
+    prompt, stored_draft, expected_hit, expected_draft
+):
+    full = _release_group("FullAttentionManager", {"full": AttentionSpec(4, 16)})
+    draft = _release_group("DFlashSlidingWindowManager", {"draft": AttentionSpec(4, 16)})
+    full.block_size = draft.block_size = 4
+    draft.sliding_window_reach = 7
+    layout = build_layout(_Config([full, draft], hash_block_size=4), Parallel(), {})
+    hashes = _hashes(prompt // 4)
+    full_ns, draft_ns = layout.namespaces
+    rpc = FakeRpc(
+        {(full_ns.namespace, key) for key in hashes[:3]}
+        | {(draft_ns.namespace, hashes[i]) for i in stored_draft}
+    )
+    s = Scheduler(layout, rpc, "i")
+    req = Req("r", prompt, hashes)
+    try:
+        assert s.get_num_new_matched_tokens(req, 0) == (expected_hit, True)
+        draft_blocks = [0, 0, 3]  # vLLM leaves the earlier draft positions null.
+        s.update_state_after_alloc(req, ([1, 2, 3], draft_blocks), expected_hit)
+        (load,) = s.take_plan().loads
+        assert not load.fail
+        assert [key for i, key, _ in load.blocks if i == 1] == [hashes[i] for i in expected_draft]
+    finally:
+        s.shutdown()
 
 
 def test_mixed_pages_survive_scheduler_spec_collapse_and_round_trip():

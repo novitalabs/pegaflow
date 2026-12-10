@@ -284,7 +284,14 @@ def build_layout(
             if policy == "FullAttentionManager":
                 groups = {sem.Group(sem.FULL, span)}
             elif policy in ("SlidingWindowManager", "DFlashSlidingWindowManager"):
-                groups = {sem.Group(sem.WINDOW, span, kv_group.sliding_window_reach)}
+                groups = {
+                    sem.Group(
+                        sem.WINDOW,
+                        span,
+                        kv_group.sliding_window_reach,
+                        window_at_request_end=policy == "DFlashSlidingWindowManager",
+                    )
+                }
             elif policy == "MambaManager" and manager.params.enable_prefix_caching:
                 groups = {sem.Group(sem.CHECKPOINT, span)}
             else:

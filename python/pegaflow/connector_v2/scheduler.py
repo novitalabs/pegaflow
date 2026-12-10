@@ -181,7 +181,9 @@ class Scheduler:
         blocks included."""
         g = self._layout.namespaces[i].group
         on_gpu = self._on_gpu(i, keys, local)
-        want = sorted({b for p in points for b in sem.needed(g, p)} - on_gpu)
+        want = sorted(
+            {b for p in points for b in sem.needed(g, p, rec.request.num_tokens)} - on_gpu
+        )
         want = [b for b in want if b < len(keys)]
         if not want:
             return on_gpu
@@ -265,7 +267,7 @@ class Scheduler:
         points = [
             q
             for q in points
-            if all(present[i].issuperset(sem.needed(nss[i].group, q)) for i in ckpts)
+            if all(present[i].issuperset(sem.needed(nss[i].group, q, n_tokens)) for i in ckpts)
         ]
         # Windows ask the blocks of the highest point left. As v1 falls back
         # when window hits are not monotone, a window with a hole asks again
@@ -274,7 +276,7 @@ class Scheduler:
         phase = 0
         while at_p:
             for i in windows:
-                need = sem.needed(nss[i].group, at_p)
+                need = sem.needed(nss[i].group, at_p, n_tokens)
                 leases.pop(i, None)
                 with pending:
                     present[i] = self._window(
@@ -284,7 +286,8 @@ class Scheduler:
             holes = {}
             for i in windows:
                 hole = next(
-                    (b for b in sem.needed(nss[i].group, at_p) if b not in present[i]), None
+                    (b for b in sem.needed(nss[i].group, at_p, n_tokens) if b not in present[i]),
+                    None,
                 )
                 if hole is not None:
                     holes[i] = hole
@@ -295,7 +298,9 @@ class Scheduler:
                     q
                     for q in points
                     if q < at_p
-                    and all(sem.needed(nss[i].group, q).stop <= h for i, h in holes.items())
+                    and all(
+                        sem.needed(nss[i].group, q, n_tokens).stop <= h for i, h in holes.items()
+                    )
                 ),
                 0,
             )
@@ -322,7 +327,7 @@ class Scheduler:
         """Blocks to load per namespace for a hit at ``p``; None if not backed."""
         out: dict[int, list[int]] = {}
         for i, ns in enumerate(self._layout.namespaces):
-            need = sem.needed(ns.group, p)
+            need = sem.needed(ns.group, p, hit.n_tokens)
             if not hit.present[i].issuperset(need):
                 return None
             blocks = [b for b in need if b * ns.group.block_tokens >= hit.local]
