@@ -1126,6 +1126,63 @@ def test_eviction_alpha_parsing_and_keep_step_derivation():
     assert compute_keep_step_tokens(gemma_layout, 0.15) == 8448
 
 
+def test_cross_node_refresh_uses_each_servers_namespace_and_packed_slot_bytes():
+    page = 1408
+    roles = tuple((r, True) for r in range(8))
+    full = NsSpec(
+        3,
+        sem.Group(sem.FULL, page),
+        1,
+        ("index",),
+        b"F" * 32,
+        24 * (811_008 + 95_744),
+        1,
+        ((0, True),) + ((0, False),) * 7,
+    )
+    checkpoints = tuple(
+        NsSpec(
+            i,
+            sem.Group(sem.CHECKPOINT, page),
+            1,
+            tuple(f"k{j}" for j in range(23)),
+            bytes([i]) * 32,
+            915_456,
+            8,
+            roles,
+        )
+        for i in range(3)
+    )
+    window = NsSpec(
+        4,
+        sem.Group(sem.WINDOW, page, 2047),
+        1,
+        tuple(f"w{j}" for j in range(5)),
+        b"W" * 32,
+        720_896,
+        8,
+        roles,
+    )
+    layout = Layout((full, *checkpoints, window))
+    a, b = (layout.for_node(node, 4) for node in range(2))
+    left, right = FakeRpc(set()), FakeRpc(set())
+    scheduler = Scheduler(a, left, "inst", [(b, right)])
+    hashes = _hashes(3)
+    try:
+        req = Req("r", page * 3, hashes)
+        scheduler.get_num_new_matched_tokens(req, 0)
+        scheduler.request_finished(req.request_id)
+        for part, rpc in ((a, left), (b, right)):
+            ((_, fs, cs, ws, step),) = rpc.refreshes
+            assert [entry[0] for entry in fs + cs + ws] == [ns.namespace for ns in part.namespaces]
+            assert all(entry[1] == hashes for entry in fs + cs + ws)
+            # 252,665,856 checkpoint bytes + two 14,417,920-byte window pages,
+            # relative to 21,762,048 FULL bytes per page on this server.
+            assert step == 86 * page
+        assert a.namespaces[0].namespace != b.namespaces[0].namespace
+    finally:
+        scheduler.shutdown()
+
+
 def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
     # Pure full model also sends refresh_prefix with keep_step_tokens=0.
     full_layout = _layout(FULL4)

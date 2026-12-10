@@ -1,8 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use hashlink::LruCache;
 use parking_lot::Mutex;
@@ -429,9 +425,11 @@ impl ReadCache {
             return;
         };
         if let Some(bin_step) = std::num::NonZeroUsize::new(keep_step_tokens) {
-            let mut seen_bins = HashSet::new();
+            let mut previous_bin = None;
             for &t in earlier {
-                if seen_bins.insert((t - 1) / bin_step) {
+                let bin = (t - 1) / bin_step;
+                if previous_bin != Some(bin) {
+                    previous_bin = Some(bin);
                     keep_anchors_asc.push(t);
                 } else {
                     drop_ckpt_asc.push(t);
