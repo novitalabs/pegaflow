@@ -84,6 +84,7 @@ pub struct PrefixGroup {
     pub keys: Vec<[u8; 32]>,
     pub block_tokens: u32,
     pub window_tokens: u32,
+    pub window_start_block: Option<u32>,
 }
 
 /// One `(offset, len)` pair inside a region, in bytes.
@@ -1131,6 +1132,7 @@ impl PegaEngine {
                     keys,
                     block_tokens: g.block_tokens as usize,
                     window_tokens: g.window_tokens as usize,
+                    window_start_block: g.window_start_block.map(|b| b as usize),
                 });
             }
             Ok(out)

@@ -1154,7 +1154,7 @@ def test_cross_node_refresh_uses_each_servers_namespace_and_packed_slot_bytes():
     )
     window = NsSpec(
         4,
-        sem.Group(sem.WINDOW, page, 2047),
+        sem.Group(sem.WINDOW, page, 2047, window_at_request_end=True),
         1,
         tuple(f"w{j}" for j in range(5)),
         b"W" * 32,
@@ -1175,6 +1175,8 @@ def test_cross_node_refresh_uses_each_servers_namespace_and_packed_slot_bytes():
             ((_, fs, cs, ws, step),) = rpc.refreshes
             assert [entry[0] for entry in fs + cs + ws] == [ns.namespace for ns in part.namespaces]
             assert all(entry[1] == hashes for entry in fs + cs + ws)
+            assert all(entry[4] is None for entry in fs + cs)
+            assert ws[0][4] == 1  # (3 * 1408 - 2047) // 1408
             # 252,665,856 checkpoint bytes + two 14,417,920-byte window pages,
             # relative to 21,762,048 FULL bytes per page on this server.
             assert step == 86 * page
@@ -1222,7 +1224,7 @@ def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
     assert len(rpc_swa.refreshes) == 2
     inst, fgs, cgs, wgs, step = rpc_swa.refreshes[1]
     assert (inst, len(fgs), len(cgs), len(wgs)) == ("inst-swa", 1, 0, 1)
-    assert step > 0 and wgs[0][3] == WIN.window_tokens
+    assert step > 0 and wgs[0][3:] == (WIN.window_tokens, None)
 
     # shutdown() drops any unsent pending refreshes cleanly.
     req3 = Req("r3", 16, _hashes(4))

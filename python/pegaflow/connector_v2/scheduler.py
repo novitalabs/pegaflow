@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 # Bounded pending refresh queue waiting for in-flight saves to seal.
 _MAX_PENDING_REFRESHES = 256
-_PrefixGroupPayload = tuple[int, list[bytes], int, int]
+_PrefixGroupPayload = tuple[int, list[bytes], int, int, int | None]
 _RefreshPayload = tuple[
     list[_PrefixGroupPayload],
     list[_PrefixGroupPayload],
@@ -527,7 +527,12 @@ class Scheduler:
             keys = ns.keys(hashes)[:n_blocks]
             if not keys:
                 continue
-            entry = (i, keys, bt, ns.group.window_tokens)
+            window_start = (
+                sem.needed(ns.group, num_tokens, num_tokens).start
+                if ns.group.window_at_request_end
+                else None
+            )
+            entry = (i, keys, bt, ns.group.window_tokens, window_start)
             if ns.group.kind == sem.FULL:
                 full_groups.append(entry)
             elif ns.group.kind == sem.CHECKPOINT:
@@ -561,7 +566,10 @@ class Scheduler:
         full_groups, ckpt_groups, win_groups, keep_step_tokens = payload
         for layout, rpc in self._servers:
             groups = [
-                [(layout.namespaces[i].namespace, keys, bt, win) for i, keys, bt, win in group]
+                [
+                    (layout.namespaces[i].namespace, keys, bt, win, start)
+                    for i, keys, bt, win, start in group
+                ]
                 for group in (full_groups, ckpt_groups, win_groups)
             ]
             try:
