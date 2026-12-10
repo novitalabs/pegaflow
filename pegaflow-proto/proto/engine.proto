@@ -154,6 +154,7 @@ message QueryReady {
   // to query position hit_positions[i]. Position-aligned so hybrid callers
   // can pick e.g. the rightmost recurrent checkpoint within the attention
   // prefix without a second round trip.
+  // V2 QueryObject members instead return the index of their one complete column.
   repeated uint32 hit_positions = 3;
 }
 
@@ -350,19 +351,20 @@ message SaveObjectsResponse {
 }
 
 message QueryObjectRequest {
-  message PrefixList {
-    repeated bytes prefixes = 1;
+  message PageRange {
+    uint32 start = 1;
+    uint32 end = 2;
   }
   message NamespaceKeys {
     bytes namespace = 1;
-    repeated PrefixList columns = 2;
+    repeated bytes prefixes = 2;
+    repeated PageRange columns = 3; // half-open ranges into prefixes
   }
   string instance_id = 1;
-  // Prefix: one row and one ordered list. Members: one row per namespace,
+  // Prefix: one row of ordered keys. Members: one row per namespace,
   // one column per recovery point, deepest first. Empty cells need no pages.
   repeated NamespaceKeys keys = 2;
-  // A member hit holds one complete column. Positions count individual keys
-  // in row/column/page order across the input.
+  // Member hit_positions contains only the selected column index, or is empty on miss.
   bool prefix_search = 3;
   // Optional; the server generates one when empty. Poll a Loading answer
   // with the same query_id and keys.

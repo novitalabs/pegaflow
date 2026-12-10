@@ -38,7 +38,7 @@ type PyLeaseLoad = (Vec<u8>, Vec<Vec<Option<u32>>>);
 /// `((namespace, prefix), region_idx, packed spans)`; spans are `<QQ`
 /// `(offset, len)` pairs back to back.
 type PyObjectSpans = (PyObjectKey, u32, Vec<u8>);
-type PyQueryRow = (Vec<u8>, Vec<Vec<Vec<u8>>>);
+type PyQueryRow = (Vec<u8>, Vec<Vec<u8>>, Vec<(u32, u32)>);
 type PyObjectKey = (Vec<u8>, Vec<u8>);
 
 /// Get or create the global Tokio runtime (shared across all RPC calls)
@@ -214,7 +214,8 @@ struct QueryReady {
     lease: PyQueryLease,
     /// Membership queries (group_id > 0) only: indices into the queried
     /// block_hashes whose block is cached; lease block i corresponds to
-    /// query position hit_positions[i]. Empty for prefix queries.
+    /// query position hit_positions[i]. V2 members return the selected column index.
+    /// Empty for prefix queries.
     #[pyo3(get)]
     hit_positions: Vec<u32>,
 }
@@ -699,13 +700,16 @@ impl EngineRpcClient {
             instance_id,
             keys: keys
                 .into_iter()
-                .map(|(namespace, columns)| query_object_request::NamespaceKeys {
-                    namespace,
-                    columns: columns
-                        .into_iter()
-                        .map(|prefixes| query_object_request::PrefixList { prefixes })
-                        .collect(),
-                })
+                .map(
+                    |(namespace, prefixes, columns)| query_object_request::NamespaceKeys {
+                        namespace,
+                        prefixes,
+                        columns: columns
+                            .into_iter()
+                            .map(|(start, end)| query_object_request::PageRange { start, end })
+                            .collect(),
+                    },
+                )
                 .collect(),
             prefix_search,
             query_id,

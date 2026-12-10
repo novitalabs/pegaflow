@@ -161,8 +161,14 @@ class Scheduler:
             bt = ns.group.block_tokens
             n = cap // bt if self._has_checkpoint else -(-cap // bt)
             keys.append(ns.keys(request.block_hashes)[:n])
-        # Each candidate needs a hash for its last page in every group.
-        top = min(cap, *(len(k) * g.block_tokens for k, g in zip(keys, groups, strict=True)))
+        top = cap
+        for k, group in zip(keys, groups, strict=True):
+            # A short DFlash hit needs zero draft pages until the request's
+            # draft window starts, even when no draft hash has been produced.
+            pages = len(k)
+            if group.window_at_request_end:
+                pages = max(pages, sem.needed(group, cap, n_tokens).start)
+            top = min(top, pages * group.block_tokens)
         if self._has_checkpoint:
             top -= top % self._resume_step
         if top <= local:
@@ -179,7 +185,7 @@ class Scheduler:
             hits, lease = [], None
             if start < len(keys[i]):
                 with pending:
-                    hits, lease = self._shards.query(rec.queries, [(i, [keys[i][start:]])], True)
+                    hits, lease = self._shards.query(rec.queries, [(i, keys[i][start:], [])], True)
             if lease:
                 leases[i] = lease
             present[i] = frozenset(range(start + len(hits)))
@@ -195,17 +201,21 @@ class Scheduler:
             # Every row uses the same ordered token endpoints. A SWA cell
             # can require multiple pages and two columns may share a page.
             rows = []
-            col_positions: list[list[int]] = [[] for _ in points]
-            offset = 0
             for i in members:
                 present[i] = self._on_gpu(i, keys[i], local)
+                # Windows move forward as endpoints increase. Append only new
+                # pages and index each overlapping window into the same list.
+                pages: list[bytes] = []
                 cells = []
-                for col, point in enumerate(points):
-                    cell = [keys[i][b] for b in sem.needed(groups[i], point, n_tokens) if b not in present[i]]
-                    cells.append(cell)
-                    col_positions[col].extend(range(offset, offset + len(cell)))
-                    offset += len(cell)
-                rows.append((i, cells))
+                through = len(present[i])
+                for point in reversed(points):
+                    need = sem.needed(groups[i], point, n_tokens)
+                    start = max(need.start, len(present[i]))
+                    stop = max(need.stop, start)
+                    pages.extend(keys[i][max(through, start) : stop])
+                    cells.append((len(pages) - (stop - start), len(pages)))
+                    through = stop
+                rows.append((i, pages, cells[::-1]))
             hits, lease = self._shards.query(rec.queries, rows, False)
             if rec.queries.member_outcome and not rec.member_reported:
                 logger.info(
@@ -214,12 +224,10 @@ class Scheduler:
                     rec.queries.member_outcome,
                 )
                 rec.member_reported = True
-            if not hits and rec.queries.member_outcome in ("one_miss", "different_positive"):
+            if not hits:
                 return None
-            try:
-                p = points[col_positions.index(hits)]
-            except ValueError:
-                return None
+            (column,) = hits
+            p = points[column]
             for i in members:
                 need = sem.needed(groups[i], p, n_tokens)
                 if any(b not in present[i] for b in need):

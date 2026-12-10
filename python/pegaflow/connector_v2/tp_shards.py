@@ -12,7 +12,7 @@ from .layout import Layout
 
 logger = logging.getLogger(__name__)
 
-QueryRows = list[tuple[int, list[list[bytes]]]]
+QueryRows = list[tuple[int, list[bytes], list[tuple[int, int]]]]
 Lease = tuple[int, bytes]  # server index and its opaque lease
 
 
@@ -110,14 +110,14 @@ class TpShardQueries:
             ask = rec.asks[slot] = _Ask(rows, prefix)
         if ask.hits is None:
             layout, rpc = self._servers[node]
-            keys = [(layout.namespaces[i].namespace, columns) for i, columns in ask.rows]
+            keys = [(layout.namespaces[i].namespace, pages, cells) for i, pages, cells in ask.rows]
             ask.query_id, answer = rpc.query_object(
                 self._instance_id, keys, ask.prefix, ask.query_id
             )
             if not hasattr(answer, "num_hit_blocks"):
                 raise QueryLoading
             hits = list(range(answer.num_hit_blocks)) if prefix else list(answer.hit_positions)
-            if hits and not answer.lease:
+            if answer.num_hit_blocks and not answer.lease:
                 raise RuntimeError(f"TP shard {node} returned hits without a lease")
             ask.hits, ask.lease = hits, ((node, answer.lease) if answer.lease else None)
         if ask.rows != rows:
