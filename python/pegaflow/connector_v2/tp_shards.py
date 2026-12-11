@@ -30,7 +30,8 @@ class _Ask:
 
 @dataclass
 class QueryState:
-    # Per (node, FULL namespace index or -1 for members), the answer of the lookup in progress.
+    # Per (node, FULL namespace index, -1 for members or -2 for their realign
+    # query), the answer of the lookup in progress.
     asks: dict[tuple[int, int], _Ask] = field(default_factory=dict)
     member_outcome: str | None = None
 
@@ -75,9 +76,34 @@ class TpShardQueries:
         if self._pool is None:
             hits, lease = self._query_node(rec, 0, keys, candidates)
             return hits, (lease,) if lease else ()
+        answers = self._ask(rec, range(len(self._servers)), keys, candidates)
+        hits = [positions for positions, _ in answers]
+        if candidates is None:
+            common = min(hits, key=len)
+        elif all(h == hits[0] for h in hits):
+            rec.member_outcome = "same_hit" if hits[0] else "both_miss"
+            common = hits[0]
+        elif not all(hits):
+            rec.member_outcome = "one_miss"
+            common = []
+        else:
+            answers, common = self._realign(rec, keys, candidates, answers)
+            rec.member_outcome = "realigned_hit" if common else "different_positive"
+        leases = tuple(lease for _, lease in answers if lease and common)
+        return common, leases
+
+    def _ask(
+        self,
+        rec: QueryState,
+        nodes: Iterable[int],
+        keys: QueryKeys,
+        candidates: Candidates | None,
+        realign: bool = False,
+    ) -> list[tuple[list[int], Lease | None]]:
+        assert self._pool is not None
         futures = [
-            self._pool.submit(self._query_node, rec, node, keys, candidates)
-            for node in range(len(self._servers))
+            self._pool.submit(self._query_node, rec, node, keys, candidates, realign)
+            for node in nodes
         ]
         wait(futures)
         answers = []
@@ -86,23 +112,50 @@ class TpShardQueries:
             with pending:
                 answers.append(future.result())
         pending.wait()
-        hits = [positions for positions, _ in answers]
-        if candidates is None:
-            common = min(hits, key=len)
+        return answers
+
+    def _realign(
+        self,
+        rec: QueryState,
+        keys: QueryKeys,
+        candidates: Candidates,
+        answers: list[tuple[list[int], Lease | None]],
+    ) -> tuple[list[tuple[list[int], Lease | None]], list[int]]:
+        """Ask the nodes that answered with other points for the leftmost one, once.
+
+        Every node answers with its rightmost complete point, so no point right
+        of the leftmost answer is complete on all of them.
+        """
+        column = max(positions[0] for positions, _ in answers)
+        point_keys: QueryKeys = []
+        ranges = []
+        for start, end in candidates[column]:
+            ranges.append((len(point_keys), len(point_keys) + end - start))
+            point_keys.extend(keys[start:end])
+        others = [node for node, (positions, _) in enumerate(answers) if positions != [column]]
+        if point_keys:
+            again = self._ask(rec, others, point_keys, [ranges], realign=True)
         else:
-            same = all(h == hits[0] for h in hits)
-            if same:
-                rec.member_outcome = "same_hit" if hits[0] else "both_miss"
-            else:
-                rec.member_outcome = "different_positive" if all(hits) else "one_miss"
-            common = hits[0] if same else []
-        leases = tuple(lease for _, lease in answers if lease and common)
-        return common, leases
+            again = [([0], None)] * len(others)  # the point needs none of these keys
+        answers = list(answers)
+        for node, answer in zip(others, again, strict=True):
+            # The first answer pins a point that will not load.
+            first = rec.asks[node, -1]
+            if first.lease:
+                self.release([first.lease])
+                first.lease = None
+            answers[node] = answer
+        return answers, [column] if all(positions for positions, _ in again) else []
 
     def _query_node(
-        self, rec: QueryState, node: int, keys: QueryKeys, candidates: Candidates | None
+        self,
+        rec: QueryState,
+        node: int,
+        keys: QueryKeys,
+        candidates: Candidates | None,
+        realign: bool = False,
     ) -> tuple[list[int], Lease | None]:
-        slot = node, keys[0][0] if candidates is None else -1
+        slot = node, keys[0][0] if candidates is None else -1 - realign
         ask = rec.asks.get(slot)
         if ask and ask.hits is not None and (ask.keys, ask.candidates) != (keys, candidates):
             self.release([ask.lease] if ask.lease else [])
@@ -126,7 +179,7 @@ class TpShardQueries:
                 raise RuntimeError(f"TP shard {node} returned hits without a lease")
             ask.hits, ask.lease = hits, ((node, answer.lease) if answer.lease else None)
         if (ask.keys, ask.candidates) != (keys, candidates):
-            return self._query_node(rec, node, keys, candidates)
+            return self._query_node(rec, node, keys, candidates, realign)
         return ask.hits, ask.lease
 
     def drop_asks(self, rec: QueryState, kept: Container[Lease] = ()) -> None:

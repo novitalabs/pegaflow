@@ -383,10 +383,8 @@ def test_long_sliding_window_sends_each_page_once():
     assert rpc.queries == [(True, pages), (False, pages)]
 
 
-@pytest.mark.parametrize(
-    "peer_has_draft,expected,outcome", [(True, 0, "different_positive"), (False, 8, "same_hit")]
-)
-def test_cross_node_empty_draft_column_is_a_hit(peer_has_draft, expected, outcome, caplog):
+@pytest.mark.parametrize("peer_has_draft,outcome", [(True, "realigned_hit"), (False, "same_hit")])
+def test_cross_node_empty_draft_column_is_a_hit(peer_has_draft, outcome, caplog):
     layout = _layout(FULL4, sem.Group(sem.WINDOW, 4, 7, window_at_request_end=True))
     full, draft = layout.namespaces
     hashes = _hashes(4)
@@ -398,13 +396,10 @@ def test_cross_node_empty_draft_column_is_a_hit(peer_has_draft, expected, outcom
     scheduler = Scheduler(layout, left, "two", [(layout, right)])
     try:
         with caplog.at_level("INFO"):
-            assert scheduler.get_num_new_matched_tokens(Req("two", 17, hashes), 0) == (
-                expected,
-                bool(expected),
-            )
+            # The peer's deeper point needs a draft page the first node lacks.
+            # The point both can resume from needs none.
+            assert scheduler.get_num_new_matched_tokens(Req("two", 17, hashes), 0) == (8, True)
         assert f"outcome={outcome}" in caplog.text
-        if not expected:
-            assert not left.leases and not right.leases
     finally:
         scheduler.shutdown()
 
@@ -594,14 +589,17 @@ def test_load_failure_by_block_or_receive_stops_loading(failed, bad_blocks, load
 
 
 @pytest.mark.parametrize(
-    "peer,expected,outcome",
+    "local,peer,expected,outcome",
     [
-        ((0, 2, 3), 12, "same_hit"),
-        ((0, 1, 3), 0, "different_positive"),
-        ((), 0, "one_miss"),
+        ((0, 2), (0, 2, 3), 12, "same_hit"),
+        # The nodes answer with different points: the one that answered the
+        # deeper point is asked once for the other node's point.
+        ((0, 1, 2), (0, 1, 3), 8, "realigned_hit"),
+        ((0, 2), (0, 1, 3), 0, "different_positive"),
+        ((0, 2), (), 0, "one_miss"),
     ],
 )
-def test_cross_node_lookup_routes_only_matching_endpoints(peer, expected, outcome, caplog):
+def test_cross_node_lookup_routes_only_matching_endpoints(local, peer, expected, outcome, caplog):
     full, ck = _layout(FULL4, CKPT4).namespaces
     layout = Layout(tuple(replace(ns, roles=((0, True), (0, False))) for ns in (full, ck)))
     a, b = (layout.for_node(node, 1) for node in range(2))
@@ -619,7 +617,7 @@ def test_cross_node_lookup_routes_only_matching_endpoints(peer, expected, outcom
             | {(part.namespaces[1].namespace, hashes[i]) for i in checkpoints}
         )
 
-    left, right = server(a, (0, 2)), server(b, peer)
+    left, right = server(a, local), server(b, peer)
     right.stored.remove((b.namespaces[0].namespace, hashes[-1]))
     right.members_loading = 1
     scheduler = Scheduler(a, left, "instance", [(b, right)])
@@ -629,14 +627,16 @@ def test_cross_node_lookup_routes_only_matching_endpoints(peer, expected, outcom
         with caplog.at_level("INFO"):
             assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, bool(expected))
         assert f"outcome={outcome}" in caplog.text
-        assert left.queries == [(True, 4), (False, 3)]
+        realigned = outcome in ("realigned_hit", "different_positive")
+        assert left.queries == [(True, 4), (False, 3)] + [(False, 1)] * realigned
         if not expected:
             assert not left.leases and not right.leases
             return
         scheduler.update_state_after_alloc(request, ([1, 2, 3, 4], [5, 6, 7, 8]), expected)
         (load,) = scheduler.take_plan().loads
-        assert not load.fail and load.blocks == [(0, hashes[i], i + 1) for i in range(3)] + [
-            (1, hashes[2], 7)
+        pages = expected // 4
+        assert not load.fail and load.blocks == [(0, hashes[i], i + 1) for i in range(pages)] + [
+            (1, hashes[pages - 1], 4 + pages)
         ]
         assert set(load.leases) == {
             (n, lease) for n, rpc in enumerate((left, right)) for lease in rpc.leases
