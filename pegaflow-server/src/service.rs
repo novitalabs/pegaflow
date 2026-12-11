@@ -1251,7 +1251,7 @@ impl Engine for GrpcEngineService {
         let fut = async {
             let keys = keys
                 .into_iter()
-                .map(|key| Self::object_key(Some(key)))
+                .map(|k| Self::object_key(Some(k)))
                 .collect::<Result<Vec<_>, Status>>()?;
             let candidates = candidates
                 .into_iter()
