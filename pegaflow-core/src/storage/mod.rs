@@ -10,6 +10,7 @@ use bytesize::ByteSize;
 use log::{debug, info, warn};
 use std::collections::HashSet;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -26,13 +27,14 @@ use pegaflow_common::NumaNode;
 use prefetch::PrefetchScheduler;
 #[cfg(feature = "rdma")]
 use prefetch::RdmaFetch;
-pub(crate) use prefetch::{MembersFetched, MembersPoll};
+pub(crate) use prefetch::{MemberCandidates, MembersFetched, MembersPoll, column_counts};
 pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
 use write_path::{InsertDeps, WritePipeline};
 
 // Each reclaim iteration emits one MetaServer removal command; a small batch
 // turns an eviction burst into a command flood that overflows the removal queue.
 const RECLAIM_BATCH_SIZE: usize = 512;
+pub const DEFAULT_RECLAIM_BATCH_BYTES: u64 = 4 << 30;
 pub const DEFAULT_RDMA_QPS_PER_PEER: usize = 2;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub struct MemoryCacheCleanupStats {
 
 #[derive(Clone)]
 pub struct StorageConfig {
+    /// Maximum resident bytes per V2 pressure reclaim pass.
+    pub max_reclaim_bytes: u64,
     pub enable_lfu_admission: bool,
     /// Optional hint for expected value size in bytes (tunes cache + allocator granularity).
     pub hint_value_size_bytes: Option<usize>,
@@ -92,6 +96,7 @@ pub const DEFAULT_BACKUP_MAX_BANDWIDTH: u64 = 2 << 30;
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
+            max_reclaim_bytes: DEFAULT_RECLAIM_BATCH_BYTES,
             enable_lfu_admission: false,
             hint_value_size_bytes: None,
             max_prefetch_blocks: DEFAULT_MAX_PREFETCH_BLOCKS,
@@ -122,6 +127,8 @@ pub(crate) struct StorageEngine {
     #[cfg(feature = "rdma")]
     rdma_transport: Option<Arc<RdmaTransport>>,
     blockwise_alloc: bool,
+    object_reclaim: AtomicBool,
+    max_reclaim_bytes: u64,
     metaserver_client: Option<Arc<MetaServerClient>>,
     transfer_lock: Arc<transfer_lock::TransferLockManager>,
 }
@@ -133,6 +140,10 @@ impl StorageEngine {
         config: StorageConfig,
         numa_nodes: &[NumaNode],
     ) -> Result<Arc<Self>, String> {
+        let max_reclaim_bytes = config.max_reclaim_bytes;
+        if max_reclaim_bytes == 0 {
+            return Err("max_reclaim_bytes must be greater than zero".into());
+        }
         let value_size_hint = config.hint_value_size_bytes.filter(|size| *size > 0);
         let unit_hint = value_size_hint.and_then(|size| NonZeroU64::new(size as u64));
         let max_prefetch_blocks = config.max_prefetch_blocks;
@@ -296,6 +307,8 @@ impl StorageEngine {
                 #[cfg(feature = "rdma")]
                 rdma_transport,
                 blockwise_alloc,
+                object_reclaim: AtomicBool::new(false),
+                max_reclaim_bytes,
                 metaserver_client,
                 transfer_lock,
             }
@@ -464,10 +477,9 @@ impl StorageEngine {
         self.read_cache.peek_blocks(keys)
     }
 
-    /// Start fetching `keys` of one namespace for `id`, each on its own;
-    /// see [`PrefetchScheduler::start_members`].
-    pub(crate) fn start_members(&self, id: &str, keys: Vec<BlockKey>) -> bool {
-        self.prefetch.start_members(id, keys)
+    /// Fetch missing objects of the deepest complete candidate for this query.
+    pub(crate) fn start_members(&self, id: &str, candidates: MemberCandidates) -> bool {
+        self.prefetch.start_members(id, candidates)
     }
 
     /// Poll the fetch [`Self::start_members`] started for `id`.
@@ -561,6 +573,11 @@ impl StorageEngine {
             .await
     }
 
+    /// Leading keys of `keys` the running prefix fetch of `req_id` should end with.
+    pub(crate) fn planned_prefix(&self, req_id: &str, keys: &[BlockKey]) -> Option<usize> {
+        self.prefetch.planned_prefix(&self.read_cache, req_id, keys)
+    }
+
     fn reclaim_until_allocator_can_allocate(
         &self,
         required_bytes: u64,
@@ -581,7 +598,14 @@ impl StorageEngine {
         while largest_free < required_bytes {
             let used_before = self.allocator.usage().0;
 
-            let evicted = self.read_cache.remove_lru_batch(RECLAIM_BATCH_SIZE);
+            let budget = if self.object_reclaim.load(Ordering::Relaxed) {
+                self.max_reclaim_bytes
+            } else {
+                u64::MAX
+            };
+            let evicted = self
+                .read_cache
+                .remove_lru_batch_bounded(RECLAIM_BATCH_SIZE, budget);
 
             if evicted.is_empty() {
                 break;
@@ -731,9 +755,16 @@ impl StorageEngine {
         keys.len()
     }
 
-    /// Tell the MetaServer whether this node serves an inference instance;
-    /// it decides the decode backup role from this.
+    pub(crate) fn register_object_instance(&self) {
+        self.object_reclaim.store(true, Ordering::Relaxed);
+        self.set_has_instance(true);
+    }
+
+    /// Tell the MetaServer whether this node serves an inference instance.
     pub(crate) fn set_has_instance(&self, has_instance: bool) {
+        if !has_instance {
+            self.object_reclaim.store(false, Ordering::Relaxed);
+        }
         if let Some(client) = &self.metaserver_client {
             client.set_has_instance(has_instance);
         }

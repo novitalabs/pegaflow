@@ -297,6 +297,15 @@ Exported by vLLM (`vllm:pega_*`) from the connector's stats, not by the server.
     forward passes and take schedulable KV capacity.
   - Connector v2 does not report `vllm:pega_pending_save_requests`: its saves
     are tracked per step, and requests never wait on them to finish.
+- **vllm:pega_early_member_query_total** (Counter, connector v2 only)
+  - Lookups that asked for the recovery point while their prefix fetch was
+    still running, at the end the server planned for the fetch.
+- **vllm:pega_early_member_requery_total** (Counter, connector v2 only)
+  - Of those, lookups whose prefix ended left of the point the early query
+    leased, so the point was asked for again and the first query (and any
+    peer fetch it started) was wasted. A high share of
+    `vllm:pega_early_member_query_total` means fetches often deliver less
+    than planned.
 
 ## Configuration
 

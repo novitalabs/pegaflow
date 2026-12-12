@@ -1,31 +1,9 @@
-"""Scheduler side: query -> resolve -> lease -> load plan, and save plans.
+"""vLLM scheduler-side connector for RPC V2.
 
-vLLM-free: the connector passes plain values in and the server client is
-duck-typed (``query_object`` / ``release``), so unit tests drive it with fakes.
-
-Lookup, per request, with ``local`` = vLLM's own hit. A query is a prefix
-query (the leading keys held) or, for a checkpoint, a membership query (every
-key held in memory, on SSD or at a peer; the server fetches those first).
-
-1. Every full namespace gets a prefix query from block ``local / bt``; the
-   shortest answer bounds every hit (``top``).
-2. Then every checkpoint namespace asks a membership query over its states
-   at the resume points up to ``top`` only, in the same step when the prefix
-   answers at once; a state above ``top`` could not be used. Only the points
-   every checkpoint holds stay. A window namespace asks for the blocks
-   the top point needs as a prefix query; one with a hole asks again at the
-   highest lower point whose window ends below the hole, as v1 falls back
-   when window hits are not monotone. Blocks below the local hit are on the
-   GPU already and count as present.
-3. ``semantics.resolve`` picks ``p``; only blocks past the local hit load.
-
-While the server fetches from SSD or peers a query answers Loading and vLLM
-asks again next step. Every namespace of a pass is asked before the lookup
-waits, so their fetches overlap: one wait per pass, not one per namespace. As
-v1 keeps a probe per request, each namespace's answer is kept until the
-lookup ends, so a poll only re-asks what is still loading, under the same
-query id and keys. There is no wait budget: as in v1 the request waits until
-the server answers.
+Query FULL first, then all window and checkpoint groups at aligned candidate
+endpoints. Each server leases one complete endpoint. Only a common endpoint
+can be loaded by all tensor-parallel shards. While a FULL fetch runs, the
+second query is sent ahead, at the end the server planned for the fetch.
 
 Loads are always asynchronous. A plan that cannot load (vLLM trimmed the hit
 off a resume point or handed a null block) is a failed receive like a failed
@@ -47,13 +25,14 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any
 
 from . import semantics as sem
 from .layout import Layout
-from .tp_shards import Lease, QueryLoading, QueryPass, QueryState, TpShardQueries
+from .tp_shards import Lease, QueryLoading, QueryState, TpShardQueries
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +76,7 @@ class _Req:
     hit: _Hit | None = None
     saved_upto: int | None = None
     junction: int = 0  # where the stored full-attention prefix ends
+    member_reported: bool = False
     no_load: bool = False  # a load failed: if vLLM recomputes, never load again
     loading: frozenset[int] = frozenset()  # GPU blocks of the load in flight
 
@@ -167,53 +147,6 @@ class Scheduler:
         bt = self._layout.namespaces[i].group.block_tokens
         return frozenset(range(min(local // bt, len(keys))))
 
-    def _members(
-        self,
-        rec: _Req,
-        i: int,
-        keys: list[bytes],
-        local: int,
-        points: Sequence[int],
-        leases: dict[int, tuple[Lease, ...]],
-        phase: int,
-    ) -> frozenset[int]:
-        """Checkpoint namespace ``i``: the states held at ``points``, GPU
-        blocks included."""
-        g = self._layout.namespaces[i].group
-        on_gpu = self._on_gpu(i, keys, local)
-        want = sorted(
-            {b for p in points for b in sem.needed(g, p, rec.request.num_tokens)} - on_gpu
-        )
-        want = [b for b in want if b < len(keys)]
-        if not want:
-            return on_gpu
-        hits, lease = self._shards.query(rec.queries, i, [keys[b] for b in want], False, phase)
-        if lease:
-            leases[i] = lease
-        return on_gpu | {want[h] for h in hits}
-
-    def _window(
-        self,
-        rec: _Req,
-        i: int,
-        keys: list[bytes],
-        local: int,
-        start: int,
-        end: int,
-        leases: dict[int, tuple[Lease, ...]],
-        phase: int,
-    ) -> frozenset[int]:
-        """Window namespace ``i``: the blocks of ``[start, end)`` held from
-        ``start`` on, GPU blocks included."""
-        on_gpu = self._on_gpu(i, keys, local)
-        start, end = max(start, len(on_gpu)), min(end, len(keys))
-        if start >= end:
-            return on_gpu
-        hits, lease = self._shards.query(rec.queries, i, keys[start:end], True, phase)
-        if lease:
-            leases[i] = lease
-        return on_gpu | frozenset(range(start, start + len(hits)))
-
     def _lookup(self, rec: _Req, local: int) -> _Hit | None:
         request = rec.request
         layout = self._layout
@@ -230,87 +163,134 @@ class Scheduler:
             bt = ns.group.block_tokens
             n = cap // bt if self._has_checkpoint else -(-cap // bt)
             keys.append(ns.keys(request.block_hashes)[:n])
-        if sem.resolve(groups, [frozenset(range(len(k))) for k in keys], n_tokens) <= local:
+        top = cap
+        for k, group in zip(keys, groups, strict=True):
+            # A short DFlash hit needs zero draft pages until the request's
+            # draft window starts, even when no draft hash has been produced.
+            pages = len(k)
+            if group.window_at_request_end:
+                pages = max(pages, sem.needed(group, cap, n_tokens).start)
+            top = min(top, pages * group.block_tokens)
+        if self._has_checkpoint:
+            top -= top % self._resume_step
+        if top <= local:
             return None  # even a store holding everything cannot beat vLLM
 
         leases: dict[int, tuple[Lease, ...]] = {}
         present: list[frozenset[int]] = [frozenset()] * len(nss)
-        top = cap
-        ckpts = [i for i, ns in enumerate(nss) if ns.group.kind == sem.CHECKPOINT]
-        windows = [i for i, ns in enumerate(nss) if ns.group.kind == sem.WINDOW]
-        ahead = [p for p in sem.candidates(groups, cap, n_tokens) if p > local]
-        pending = QueryPass()
+        members = [i for i, ns in enumerate(nss) if ns.group.kind != sem.FULL]
+        # Every full namespace is asked before the pass waits. `planned` is
+        # where the prefix ends if the running fetches deliver their plans.
+        loading = False
+        planned: int | None = top
         for i, ns in enumerate(nss):
             if ns.group.kind != sem.FULL:
                 continue
             start = local // ns.group.block_tokens
             hits, lease = [], None
+            blocks: int | None = 0
             if start < len(keys[i]):
-                with pending:
-                    hits, lease = self._shards.query(rec.queries, i, keys[i][start:], True)
+                try:
+                    hits, lease = self._shards.query(rec.queries, [(i, k) for k in keys[i][start:]])
+                    blocks = len(hits)
+                except QueryLoading as fetch:
+                    loading, blocks = True, fetch.planned
             if lease:
                 leases[i] = lease
             present[i] = frozenset(range(start + len(hits)))
             top = min(top, (start + len(hits)) * ns.group.block_tokens)
-        pending.wait()
+            if planned is not None and blocks is not None:
+                planned = min(planned, (start + blocks) * ns.group.block_tokens)
+            else:
+                planned = None
+        queries = rec.queries
+        if loading:
+            # A prefix fetch can take seconds, and nothing holds the recovery
+            # point it leads to meanwhile. Once the fetch is planned, ask for
+            # the point at its planned end: the server leases it, or fetches
+            # it from a peer, before pressure evicts it.
+            if members and queries.early_top is None and planned is not None and planned > local:
+                queries.early_top = planned
+                self._count("early_member_query_count")
+            if queries.early_top is not None:
+                with suppress(QueryLoading):
+                    self._ask_members(rec, keys, queries.early_top, local)
+                queries.member_outcome = None
+            raise QueryLoading
         if self._has_checkpoint:
             rec.junction = top
-        points = [p for p in ahead if p <= top]
-        if not points:
+        if top <= local:
             return None
-        for i in ckpts:
-            with pending:
-                present[i] = self._members(rec, i, keys[i], local, points, leases, 0)
-        pending.wait()
-        # Only the points every checkpoint holds; the load takes that one
-        # state of each, the rest of the lease is released unloaded.
-        points = [
-            q
-            for q in points
-            if all(present[i].issuperset(sem.needed(nss[i].group, q, n_tokens)) for i in ckpts)
-        ]
-        # Windows ask the blocks of the highest point left. As v1 falls back
-        # when window hits are not monotone, a window with a hole asks again
-        # at the highest lower point whose window ends below the hole.
-        at_p = points[0] if windows and points else 0
-        phase = 0
-        while at_p:
-            for i in windows:
-                need = sem.needed(nss[i].group, at_p, n_tokens)
-                leases.pop(i, None)
-                with pending:
-                    present[i] = self._window(
-                        rec, i, keys[i], local, need.start, need.stop, leases, phase
-                    )
-            pending.wait()
-            holes = {}
-            for i in windows:
-                hole = next(
-                    (b for b in sem.needed(nss[i].group, at_p, n_tokens) if b not in present[i]),
-                    None,
+        p = top
+        if members:
+            # The answer asked ahead of the fetch stands when its point lies
+            # in the stored prefix. One right of it cannot load: ask again.
+            asked, point = queries.early_top, None
+            if asked is not None:
+                point = self._ask_members(rec, keys, asked, local)
+                if point is not None and point[0] > top:
+                    self._count("early_member_requery_count")
+                    asked = None
+            if asked is None or (point is None and asked < top):
+                point = self._ask_members(rec, keys, top, local)
+            if queries.member_outcome and not rec.member_reported:
+                logger.info(
+                    "Cross-node member query req=%s outcome=%s",
+                    request.request_id,
+                    queries.member_outcome,
                 )
-                if hole is not None:
-                    holes[i] = hole
-            if not holes:
-                break
-            at_p = next(
-                (
-                    q
-                    for q in points
-                    if q < at_p
-                    and all(
-                        sem.needed(nss[i].group, q, n_tokens).stop <= h for i, h in holes.items()
-                    )
-                ),
-                0,
-            )
-            phase += 1
+                rec.member_reported = True
+            if point is None:
+                return None
+            p, lease = point
+            for i in members:
+                present[i] = self._on_gpu(i, keys[i], local)
+                need = sem.needed(groups[i], p, n_tokens)
+                if any(b not in present[i] for b in need):
+                    leases[i] = lease
+                present[i] = present[i].union(need)
 
-        p = sem.resolve(groups, present, n_tokens)
         hit = _Hit(p, local, present, keys, leases, n_tokens)
-        if p <= local or not sem.resumable_at(groups, p) or not self._wanted(hit, p):
+        if not self._wanted(hit, p):
             return None
         return hit
+
+    def _ask_members(
+        self, rec: _Req, keys: list[list[bytes]], top: int, local: int
+    ) -> tuple[int, tuple[Lease, ...]] | None:
+        """Lease the rightmost recovery point in ``(local, top]`` whose member
+        pages are all stored: the point and its lease, or None."""
+        groups = self._layout.groups
+        n_tokens = rec.request.num_tokens
+        points = [p for p in sem.candidates(groups, top, n_tokens) if p > local]
+        if not points:
+            return None
+        # Each group appends its pages once. Neighboring candidates can
+        # share sliding-window pages through ranges into the same key table.
+        member_keys = []
+        candidates: list[list[tuple[int, int]]] = [[] for _ in points]
+        for i, group in enumerate(groups):
+            if group.kind == sem.FULL:
+                continue
+            on_gpu = len(self._on_gpu(i, keys[i], local))
+            through = on_gpu
+            for column in reversed(range(len(points))):
+                need = sem.needed(group, points[column], n_tokens)
+                start = max(need.start, on_gpu)
+                stop = max(need.stop, start)
+                member_keys.extend((i, k) for k in keys[i][max(through, start) : stop])
+                if stop > start:
+                    end = len(member_keys)
+                    candidates[column].append((end - (stop - start), end))
+                through = stop
+        hits, lease = self._shards.query(rec.queries, member_keys, candidates)
+        if not hits:
+            return None
+        (column,) = hits
+        return points[column], lease
+
+    def _count(self, stat: str) -> None:
+        self._stats[stat] = self._stats.get(stat, 0) + 1
 
     def _hint_junction(self, request: Any, resumable: int, junction: int) -> None:
         """As v1: when the stored full-attention prefix runs past the resume
@@ -353,7 +333,7 @@ class Scheduler:
             return
         hit, rec.hit = rec.hit, None
         if num_external == 0:
-            self._shards.release(chain.from_iterable(hit.leases.values()))
+            self._shards.release(set(chain.from_iterable(hit.leases.values())))
             return
         plan = LoadPlan(request.request_id)
         p = hit.local + num_external  # vLLM may trim the hit
@@ -376,12 +356,10 @@ class Scheduler:
             )
             plan.fail, plan.blocks = True, []
             rec.no_load = True
-            self._shards.release(chain.from_iterable(hit.leases.values()))
+            self._shards.release(set(chain.from_iterable(hit.leases.values())))
         else:
             keep = {lease for i in wanted for lease in hit.leases[i]}
-            self._shards.release(
-                lease for lease in chain.from_iterable(hit.leases.values()) if lease not in keep
-            )
+            self._shards.release(set(chain.from_iterable(hit.leases.values())) - keep)
             plan.leases = sorted(keep)
             rec.saved_upto = p  # the loaded prefix is in the store already
             rec.loading = frozenset(gpu for _, _, gpu in plan.blocks)
@@ -513,4 +491,4 @@ class Scheduler:
     def _drop_hit(self, rec: _Req) -> None:
         if rec.hit is not None:
             hit, rec.hit = rec.hit, None
-            self._shards.release(chain.from_iterable(hit.leases.values()))
+            self._shards.release(set(chain.from_iterable(hit.leases.values())))

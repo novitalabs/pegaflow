@@ -118,6 +118,23 @@ impl FetchPlan {
         self.block_count
     }
 
+    pub(crate) fn owners(&self) -> impl Iterator<Item = &str> {
+        self.segments
+            .iter()
+            .flat_map(|s| std::iter::repeat_n(s.node.as_str(), s.end - s.start))
+    }
+
+    pub(crate) fn for_owner(node: String, count: usize) -> Self {
+        Self {
+            segments: vec![FetchPlanSegment {
+                node,
+                start: 0,
+                end: count,
+            }],
+            block_count: count,
+        }
+    }
+
     fn segment_blocks_summary(&self) -> String {
         self.segments
             .iter()
