@@ -254,8 +254,9 @@ class Ready:
     hit_positions: list[int] = field(default_factory=list)
 
 
+@dataclass
 class Loading:
-    pass
+    planned_hit_blocks: int | None = None
 
 
 class FakeRpc:
@@ -264,6 +265,7 @@ class FakeRpc:
     def __init__(self, stored: set[tuple[bytes, bytes]]):
         self.stored = stored
         self.loading = 0  # answer Loading this many times first
+        self.planned: int | None = None  # hits a Loading prefix query plans
         self.members_loading = 0  # same, for membership queries only
         self.leases: dict[bytes, list[tuple[bytes, bytes]]] = {}
         self.queries: list[tuple[bool, int]] = []
@@ -275,7 +277,7 @@ class FakeRpc:
         query_id = query_id or f"q{len(self.query_ids)}"
         if self.loading:
             self.loading -= 1
-            return query_id, Loading()
+            return query_id, Loading(self.planned if prefix else None)
         if not prefix and self.members_loading:
             self.members_loading -= 1
             return query_id, Loading()
@@ -476,6 +478,44 @@ def test_loading_polls_only_what_is_still_loading():
     # One prefetch, as v1 counts them: the 4 full blocks and 1 checkpoint load.
     stats = s.take_stats()
     assert stats["prefetch_blocks"] == [5] and "pending_prefetches" not in stats
+
+
+@pytest.mark.parametrize(
+    "planned,full_blocks,points,expected,member_queries,requeries",
+    [
+        (5, 5, [20, 8], (20, True), 1, 0),
+        (5, 4, [8], (8, True), 1, 0),
+        (5, 4, [20, 8], (8, True), 2, 1),
+        (5, 4, [], (0, False), 1, 0),
+        (3, 5, [20], (20, True), 2, 0),
+    ],
+    ids=["as-planned", "point-in-shorter-prefix", "point-past-prefix", "no-point", "longer"],
+)
+def test_planned_prefix_asks_for_its_checkpoint_while_it_loads(
+    planned, full_blocks, points, expected, member_queries, requeries
+):
+    layout = _layout(FULL4, CKPT4)
+    full, ckpt = layout.namespaces
+    hashes = _hashes(6)
+    stored = {(full.namespace, h) for h in hashes[:full_blocks]}
+    stored |= {(ckpt.namespace, hashes[p // 4 - 1]) for p in points}
+    rpc = FakeRpc(stored)
+    rpc.loading, rpc.planned = 1, planned
+    s = Scheduler(layout, rpc, "inst")
+    req = Req("r", 25, hashes)
+    # The checkpoint is asked for at the planned end in the step that learns
+    # it, long before the fetch ends.
+    assert s.get_num_new_matched_tokens(req, 0) == (None, False)
+    assert rpc.queries[1][0] is False
+    # That answer stands when its point lies in the prefix the fetch stored.
+    # Only a point past it, or a prefix longer than planned without one, asks
+    # again; the first is the wasted query the stats count.
+    assert s.get_num_new_matched_tokens(req, 0) == expected
+    assert [prefix for prefix, _ in rpc.queries].count(False) == member_queries
+    stats = s.take_stats()
+    assert stats["early_member_query_count"] == 1
+    assert stats.get("early_member_requery_count", 0) == requeries
+    assert len(rpc.leases) == (2 if expected[1] else 0)
 
 
 def test_loading_namespaces_of_a_pass_wait_together():

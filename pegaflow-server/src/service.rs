@@ -669,7 +669,9 @@ impl Engine for GrpcEngineService {
                             hit_positions: positions,
                         })
                     }
-                    PrefetchStatus::Loading => query_response::Outcome::Loading(QueryLoading {}),
+                    PrefetchStatus::Loading => {
+                        query_response::Outcome::Loading(QueryLoading::default())
+                    }
                 }
             } else if req.group_id > 0 {
                 // Membership query (hybrid-cache checkpoint groups): every
@@ -751,7 +753,9 @@ impl Engine for GrpcEngineService {
                             hit_positions: Vec::new(),
                         })
                     }
-                    PrefetchStatus::Loading => query_response::Outcome::Loading(QueryLoading {}),
+                    PrefetchStatus::Loading => {
+                        query_response::Outcome::Loading(QueryLoading::default())
+                    }
                 }
             };
 
@@ -1294,7 +1298,11 @@ impl Engine for GrpcEngineService {
             }));
         };
         let outcome = match answer {
-            ObjectQueryStatus::Loading => query_object_response::Outcome::Loading(QueryLoading {}),
+            ObjectQueryStatus::Loading { planned } => {
+                query_object_response::Outcome::Loading(QueryLoading {
+                    planned_hit_blocks: planned.map(|blocks| blocks as u64),
+                })
+            }
             ObjectQueryStatus::Ready {
                 hits,
                 lease,
