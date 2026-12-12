@@ -164,17 +164,26 @@ fn u64_to_usize(value: u64, field: &str) -> PyResult<usize> {
 }
 
 #[pyclass(frozen)]
-struct QueryLoading {}
+struct QueryLoading {
+    /// Object prefix queries: leading keys the running fetch should end with,
+    /// set from the poll that finds the fetch planned.
+    #[pyo3(get)]
+    planned_hit_blocks: Option<usize>,
+}
 
 #[pymethods]
 impl QueryLoading {
     #[new]
-    fn new() -> Self {
-        Self {}
+    #[pyo3(signature = (planned_hit_blocks=None))]
+    fn new(planned_hit_blocks: Option<usize>) -> Self {
+        Self { planned_hit_blocks }
     }
 
     fn __repr__(&self) -> String {
-        "QueryLoading()".to_string()
+        match self.planned_hit_blocks {
+            Some(blocks) => format!("QueryLoading(planned_hit_blocks={blocks})"),
+            None => "QueryLoading()".to_string(),
+        }
     }
 }
 
@@ -593,7 +602,7 @@ impl EngineRpcClient {
 
         Python::attach(|py| match response.outcome {
             Some(query_response::Outcome::Loading(_)) => {
-                Py::new(py, QueryLoading {}).map(|obj| obj.into_any())
+                Py::new(py, QueryLoading::new(None)).map(|obj| obj.into_any())
             }
             Some(query_response::Outcome::Ready(ready)) => Py::new(
                 py,
@@ -720,8 +729,12 @@ impl EngineRpcClient {
         })?;
         check_v2_status("query_object", resp.status)?;
         let outcome = match resp.outcome {
-            Some(query_object_response::Outcome::Loading(_)) => {
-                Py::new(py, QueryLoading {})?.into_any()
+            Some(query_object_response::Outcome::Loading(loading)) => {
+                let planned = loading
+                    .planned_hit_blocks
+                    .map(|blocks| u64_to_usize(blocks, "planned_hit_blocks"))
+                    .transpose()?;
+                Py::new(py, QueryLoading::new(planned))?.into_any()
             }
             Some(query_object_response::Outcome::Ready(ready)) => Py::new(
                 py,

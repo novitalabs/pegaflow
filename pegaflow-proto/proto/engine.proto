@@ -140,7 +140,11 @@ message QueryResponse {
   }
 }
 
-message QueryLoading {}
+message QueryLoading {
+  // Object prefix queries: leading keys the running fetch should end with,
+  // set from the poll that finds the fetch planned. The Ready answer can differ.
+  optional uint64 planned_hit_blocks = 1;
+}
 
 message QueryReady {
   // Prefix query (group_id = 0): number of leading hit blocks.

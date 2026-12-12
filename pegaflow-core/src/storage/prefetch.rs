@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
@@ -44,12 +44,14 @@ impl RdmaFetch {
         namespace: &str,
         remaining_hashes: &[Vec<u8>],
         require_full_prefix: bool,
+        planned: impl Fn(usize),
     ) -> Option<(usize, PrefetchResult)> {
         let plan = self.0.query_plan(namespace, remaining_hashes).await?;
         let found = plan.block_count();
         if require_full_prefix && found != remaining_hashes.len() {
             return None;
         }
+        planned(found);
         let blocks = self
             .0
             .fetch_plan(
@@ -119,6 +121,7 @@ impl RdmaFetch {
         _namespace: &str,
         _remaining_hashes: &[Vec<u8>],
         _require_full_prefix: bool,
+        _planned: impl Fn(usize),
     ) -> Option<(usize, PrefetchResult)> {
         None
     }
@@ -142,6 +145,9 @@ impl PrefetchSource {
 struct PrefetchEntry {
     handle: JoinHandle<PrefetchTaskResult>,
     started_at: Instant,
+    /// Leading requested keys the task should end with: the resident run of
+    /// its scan and the run it planned to fetch. Unset until it has a plan.
+    planned: Arc<OnceLock<usize>>,
 }
 
 struct PrefetchTaskResult {
@@ -187,6 +193,7 @@ struct PrefetchTaskInput {
     prefix_blocks: Vec<Arc<SealedBlock>>,
     emit_tier_metrics: bool,
     wait_for_full_prefix: bool,
+    planned: Arc<OnceLock<usize>>,
 }
 
 /// A membership fetch: unlike a prefix fetch, every key stands on its own.
@@ -368,6 +375,24 @@ impl PrefetchScheduler {
             rdma: result.rdma,
             ssd: result.ssd,
         })
+    }
+
+    /// Leading keys of `keys` the running prefix fetch of `req_id` should end
+    /// with: its plan and the resident run behind it, which a finished fetch
+    /// attaches. None until the fetch has a plan.
+    pub(super) fn planned_prefix(
+        &self,
+        read_cache: &ReadCache,
+        req_id: &str,
+        keys: &[BlockKey],
+    ) -> Option<usize> {
+        let fetched = *self.state.lock().active.get(req_id)?.planned.get()?;
+        let tail = read_cache
+            .contains_keys(keys.get(fetched..)?)
+            .into_iter()
+            .take_while(|&resident| resident)
+            .count();
+        Some(fetched + tail)
     }
 
     pub(super) async fn check_and_prefetch(
@@ -584,6 +609,7 @@ impl PrefetchScheduler {
             return false;
         }
 
+        let planned = Arc::new(OnceLock::new());
         let deps = PrefetchTaskDeps {
             rdma_fetch,
             ssd_store: self.ssd_store.clone(),
@@ -597,6 +623,7 @@ impl PrefetchScheduler {
             prefix_blocks: start.prefix_blocks,
             emit_tier_metrics: start.emit_tier_metrics,
             wait_for_full_prefix: start.wait_for_full_prefix,
+            planned: Arc::clone(&planned),
         };
 
         let handle = tokio::spawn(async move { run_prefetch_task(deps, input).await });
@@ -606,6 +633,7 @@ impl PrefetchScheduler {
             PrefetchEntry {
                 handle,
                 started_at: Instant::now(),
+                planned,
             },
         );
         true
@@ -751,12 +779,23 @@ async fn run_prefetch_task(deps: PrefetchTaskDeps, input: PrefetchTaskInput) -> 
         prefix_blocks,
         emit_tier_metrics,
         wait_for_full_prefix,
+        planned: plan,
     } = input;
     let remaining_hashes: Vec<Vec<u8>> = remaining_keys.iter().map(|k| k.hash.clone()).collect();
+    let hit = prefix_blocks.len();
+    let planned = |found: usize| {
+        let _ = plan.set(hit + found);
+    };
 
     if let Some(rdma) = deps.rdma_fetch.as_ref()
         && let Some((found, blocks)) = rdma
-            .try_fetch_prefix(&req_id, &namespace, &remaining_hashes, wait_for_full_prefix)
+            .try_fetch_prefix(
+                &req_id,
+                &namespace,
+                &remaining_hashes,
+                wait_for_full_prefix,
+                &planned,
+            )
             .await
     {
         return build_ready_result(
@@ -779,6 +818,7 @@ async fn run_prefetch_task(deps: PrefetchTaskDeps, input: PrefetchTaskInput) -> 
                 wait_for_full_prefix,
             )
         {
+            planned(reserved);
             let keys = remaining_keys[..reserved].to_vec();
             let (found, blocks) = ssd.prefetch_prefix(keys).await;
             // wait_for_full_prefix is all-or-nothing: a partial SSD result
@@ -802,7 +842,7 @@ async fn run_prefetch_task(deps: PrefetchTaskDeps, input: PrefetchTaskInput) -> 
         while started_at.elapsed() < REMOTE_WAIT_TIMEOUT {
             tokio::time::sleep(REMOTE_WAIT_POLL_INTERVAL).await;
             if let Some((found, blocks)) = rdma
-                .try_fetch_prefix(&req_id, &namespace, &remaining_hashes, true)
+                .try_fetch_prefix(&req_id, &namespace, &remaining_hashes, true, &planned)
                 .await
             {
                 return build_ready_result(
@@ -1154,6 +1194,7 @@ mod tests {
             PrefetchEntry {
                 handle,
                 started_at: Instant::now(),
+                planned: Arc::default(),
             },
         );
         scheduler.poll_existing(read_cache, "req").await
@@ -1206,6 +1247,29 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert!(Arc::ptr_eq(&blocks[1], &tail));
         assert_eq!(missing, 1);
+    }
+
+    #[tokio::test]
+    async fn planned_prefix_is_the_plan_and_the_resident_run_behind_it() {
+        // The scan hit key 0 and the task planned key 1; key 2 is resident here.
+        let scheduler = PrefetchScheduler::new(None, None, None, 16);
+        let read_cache = ReadCache::new(1 << 20, false, None);
+        read_cache.batch_insert(vec![(key(2), block())]);
+        let planned = Arc::new(OnceLock::new());
+        scheduler.state.lock().active.insert(
+            "req".to_string(),
+            PrefetchEntry {
+                handle: tokio::spawn(std::future::pending()),
+                started_at: Instant::now(),
+                planned: Arc::clone(&planned),
+            },
+        );
+        let keys = [key(0), key(1), key(2), key(3)];
+
+        // Nothing to report until the task has a plan.
+        assert_eq!(scheduler.planned_prefix(&read_cache, "req", &keys), None);
+        planned.set(2).unwrap();
+        assert_eq!(scheduler.planned_prefix(&read_cache, "req", &keys), Some(3));
     }
 
     #[tokio::test]

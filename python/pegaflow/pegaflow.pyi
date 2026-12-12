@@ -53,7 +53,8 @@ class PegaRdmaV1Engine:
     def num_qps(self) -> int: ...
 
 class QueryLoading:
-    def __init__(self) -> None: ...
+    planned_hit_blocks: int | None
+    def __init__(self, planned_hit_blocks: int | None = None) -> None: ...
 
 class QueryReady:
     num_hit_blocks: int

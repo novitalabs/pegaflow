@@ -138,7 +138,9 @@ pub struct NamespaceRole {
 #[derive(Debug)]
 pub enum ObjectQueryStatus {
     /// Missing objects are being fetched; ask again with the same query id.
-    Loading,
+    /// A prefix query reports the leading keys its fetch should end with,
+    /// from the poll that finds the fetch planned.
+    Loading { planned: Option<usize> },
     /// Prefix queries lease `hits` leading keys. A member hit reports one
     /// column index and leases its external pages.
     Ready {
@@ -773,7 +775,9 @@ impl PegaEngine {
             .check_prefix_and_prefetch(tag, &keys[0].namespace, &hashes, false)
             .await;
         let PrefetchStatus::Ready { blocks, missing } = status else {
-            return ObjectQueryStatus::Loading;
+            return ObjectQueryStatus::Loading {
+                planned: self.storage.planned_prefix(tag, keys),
+            };
         };
         let metrics = core_metrics();
         metrics.cache_block_hits.add(blocks.len() as u64, &[]);
@@ -802,7 +806,7 @@ impl PegaEngine {
         // starting another one for the same keys would loop forever.
         let (polled, fetched): (bool, HashMap<BlockKey, Arc<SealedBlock>>) =
             match self.storage.poll_members(tag).await {
-                MembersPoll::Loading => return ObjectQueryStatus::Loading,
+                MembersPoll::Loading => return ObjectQueryStatus::Loading { planned: None },
                 MembersPoll::Done(MembersFetched { rdma, ssd }) => {
                     // Only the blocks a backing tier brought in: most keys are
                     // candidate checkpoints the client never uses, so their
@@ -847,7 +851,7 @@ impl PegaEngine {
                     columns,
                 };
                 if self.storage.start_members(tag, candidates) {
-                    return ObjectQueryStatus::Loading;
+                    return ObjectQueryStatus::Loading { planned: None };
                 }
             }
         }

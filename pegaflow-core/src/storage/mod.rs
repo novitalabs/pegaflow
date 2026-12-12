@@ -573,6 +573,11 @@ impl StorageEngine {
             .await
     }
 
+    /// Leading keys of `keys` the running prefix fetch of `req_id` should end with.
+    pub(crate) fn planned_prefix(&self, req_id: &str, keys: &[BlockKey]) -> Option<usize> {
+        self.prefetch.planned_prefix(&self.read_cache, req_id, keys)
+    }
+
     fn reclaim_until_allocator_can_allocate(
         &self,
         required_bytes: u64,

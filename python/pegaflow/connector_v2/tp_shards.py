@@ -34,30 +34,21 @@ class QueryState:
     # query), the answer of the lookup in progress.
     asks: dict[tuple[int, int], _Ask] = field(default_factory=dict)
     member_outcome: str | None = None
+    # Where the prefix was planned to end when the members were asked ahead
+    # of its fetch.
+    early_top: int | None = None
 
 
 class QueryLoading(Exception):
-    """A namespace query is still fetching from SSD or peers."""
+    """A namespace query is still fetching from SSD or peers.
 
+    ``planned`` is the number of hits a prefix query should end with, once
+    every server fetching for it has a plan.
+    """
 
-class QueryPass:
-    """Asks every namespace of a lookup pass: ``with`` swallows ``QueryLoading``,
-    ``wait`` raises it once the whole pass was asked."""
-
-    loading = False
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, kind: Any, exc: Any, tb: Any) -> bool:
-        if kind is QueryLoading:
-            self.loading = True
-            return True
-        return False
-
-    def wait(self) -> None:
-        if self.loading:
-            raise QueryLoading
+    def __init__(self, planned: int | None = None):
+        super().__init__()
+        self.planned = planned
 
 
 class TpShardQueries:
@@ -106,12 +97,19 @@ class TpShardQueries:
             for node in nodes
         ]
         wait(futures)
+        # Every node is asked before the pass waits. A prefix ends where the
+        # shortest node does, by its answer or its plan.
         answers = []
-        pending = QueryPass()
+        plans: list[int | None] = []
         for future in futures:
-            with pending:
+            try:
                 answers.append(future.result())
-        pending.wait()
+                plans.append(len(answers[-1][0]))
+            except QueryLoading as fetch:
+                plans.append(fetch.planned)
+        if len(answers) < len(plans):
+            known = candidates is None and None not in plans
+            raise QueryLoading(min(plans) if known else None)
         return answers
 
     def _realign(
@@ -169,7 +167,7 @@ class TpShardQueries:
                 self._instance_id, node_keys, ask.candidates is None, ask.query_id, ask.candidates
             )
             if not hasattr(answer, "num_hit_blocks"):
-                raise QueryLoading
+                raise QueryLoading(answer.planned_hit_blocks)
             hits = (
                 list(range(answer.num_hit_blocks))
                 if candidates is None
@@ -184,6 +182,7 @@ class TpShardQueries:
 
     def drop_asks(self, rec: QueryState, kept: Container[Lease] = ()) -> None:
         asks, rec.asks = rec.asks, {}
+        rec.early_top = None
         self.release(a.lease for a in asks.values() if a.lease and a.lease not in kept)
 
     def release(self, leases: Iterable[Lease]) -> None:
