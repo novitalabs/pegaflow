@@ -139,8 +139,12 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
             )
         local_size = par.world_size // nodes
         node, local_rank = divmod(world_rank, local_size)
-        if self._policy.copy_per_socket and nodes == 1:
-            par = replace(par, sockets=_rank_sockets(par.world_size))
+        if self._policy.copy_per_socket:
+            # The scheduler sees the GPUs of its own node only, so every node
+            # is taken to place its ranks on sockets as this one does. A node
+            # that differs registers other namespaces, and the scheduler's
+            # queries to it fail as not registered.
+            par = replace(par, sockets=_rank_sockets(local_size) * nodes)
             layout = build_layout(kv_cache_config, par, identity, kv_heads)
         self._layout = layout.for_node(node, local_size) if nodes > 1 else layout
         rpc = EngineRpcClient(endpoints[node])
@@ -392,10 +396,10 @@ def _world_rank(par: Parallel) -> int:
     return rank
 
 
-def _rank_sockets(world_size: int) -> tuple[int, ...]:
-    """CPU socket (``physical_package_id``) next to each world rank's GPU, from
-    NVML and sysfs without touching CUDA, so the scheduler and every worker
-    compute the same list. Unknown: all 0, one socket."""
+def _rank_sockets(local_size: int) -> tuple[int, ...]:
+    """CPU socket (``physical_package_id``) next to the GPU of each rank on
+    this node, from NVML and sysfs without touching CUDA, so the scheduler and
+    every worker compute the same list. Unknown: all 0, one socket."""
     from vllm.platforms import current_platform
     from vllm.third_party import pynvml
 
@@ -403,7 +407,7 @@ def _rank_sockets(world_size: int) -> tuple[int, ...]:
         pynvml.nvmlInit()
         try:
             out = []
-            for r in range(world_size):
+            for r in range(local_size):
                 gpu = current_platform.device_id_to_physical_device_id(r)
                 bus = pynvml.nvmlDeviceGetPciInfo(pynvml.nvmlDeviceGetHandleByIndex(gpu)).busId
                 out.append(_pci_socket(bus.decode() if isinstance(bus, bytes) else bus))
@@ -412,7 +416,7 @@ def _rank_sockets(world_size: int) -> tuple[int, ...]:
             pynvml.nvmlShutdown()
     except Exception:
         logger.warning("[PegaKVConnectorV2] GPU sockets unknown: one socket", exc_info=True)
-        return (0,) * world_size
+        return (0,) * local_size
 
 
 def _pci_socket(bus_id: str) -> int:

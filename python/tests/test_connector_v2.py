@@ -712,18 +712,20 @@ def test_full_attention_head_count_must_apply_to_every_layer(draft_heads, overri
 
 
 @pytest.mark.parametrize(
-    "policy,max_shards,local_roles",
+    "policy,max_shards,sockets,local_roles",
     [
-        ("FullAttentionManager", None, _r(0, 0, 0, 0)),
-        ("FullAttentionManager", 4, _r(0, 0, 1, 1)),
-        ("SlidingWindowManager", None, _r(0, 1, 2, 3)),
+        ("FullAttentionManager", None, (), _r(0, 0, 0, 0)),
+        ("FullAttentionManager", 4, (), _r(0, 0, 1, 1)),
+        ("SlidingWindowManager", None, (), _r(0, 1, 2, 3)),
+        # Two sockets on each node: a replicated part keeps one copy on each.
+        ("FullAttentionManager", None, (0, 0, 1, 1) * 2, _r(0, 0, 1, 1)),
     ],
 )
-def test_release_gqa_saves_each_distinct_part_per_node(policy, max_shards, local_roles):
+def test_release_gqa_saves_each_distinct_part_per_node(policy, max_shards, sockets, local_roles):
     spec = AttentionSpec(1408, 16, num_kv_heads=1, max_tp_shards=max_shards)
     full = _release_group("FullAttentionManager", {"anchor": spec}, sharded=True)
     target = _release_group(policy, {"target": spec}, sharded=True)
-    layout = build_layout(_Config([full, target]), Parallel(8), {}, kv_heads=2)
+    layout = build_layout(_Config([full, target]), Parallel(8, sockets=sockets), {}, kv_heads=2)
     assert layout.namespaces[1].num_groups == 2 * sum(save for _, save in local_roles)
     for node in range(2):
         ns = layout.for_node(node, 4).namespaces[1]
