@@ -119,7 +119,12 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
             )
         layout = build_layout(kv_cache_config, par, identity, kv_heads)
         is_mla = getattr(mc.hf_text_config, "kv_lora_rank", None) is not None  # v1 detect_mla
-        self._policy = Policy.of(layout.groups, is_mla, extra.get("pegaflow.transfer_backend"))
+        raw_alpha: object | None = os.environ.get("PEGAFLOW_EVICT_ALPHA")
+        if raw_alpha is None or raw_alpha == "":
+            raw_alpha = extra.get("pegaflow.eviction_alpha")
+        self._policy = Policy.of(
+            layout.groups, is_mla, extra.get("pegaflow.transfer_backend"), raw_alpha
+        )
         endpoints = extra.get("pegaflow.endpoints")
         if endpoints is None:
             if nodes > 1:
@@ -170,7 +175,13 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
             for shard, client in [(self._layout, rpc), *peers]:
                 namespaces = ",".join(ns.namespace[:8].hex() for ns in shard.namespaces)
                 client.start_session_watcher(self._instance_id, namespaces)
-            self._scheduler = Scheduler(self._layout, rpc, self._instance_id, peers)
+            self._scheduler = Scheduler(
+                self._layout,
+                rpc,
+                self._instance_id,
+                peers,
+                eviction_alpha=self._policy.eviction_alpha,
+            )
         else:
             from pegaflow import PyLoadState
 

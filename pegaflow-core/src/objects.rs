@@ -37,7 +37,9 @@ use crate::gpu_worker::{LoadCompletion, build_backend, spawn_pinned_worker, wait
 use crate::metrics::{core_metrics, record_cache_tier_block_requests};
 use crate::offload::{RawSaveBatch, RawSaveLayer};
 use crate::pinned_pool::{MappedPinnedPtr, PinnedAllocation};
-use crate::storage::{MemberCandidates, MembersFetched, MembersPoll, column_counts};
+use crate::storage::{
+    MemberCandidates, MembersFetched, MembersPoll, PrefixBlockGroup, column_counts,
+};
 use crate::transfer::{CopyDesc, TransferBackend, TransferMode};
 use crate::{EngineError, NumaNode, PegaEngine, QueryLeaseId};
 
@@ -74,6 +76,17 @@ fn hex(bytes: &[u8]) -> String {
         .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]])
         .map(char::from)
         .collect()
+}
+
+/// Ordered object keys of one RPC V2 namespace along a request's prefix,
+/// leftmost (block 0) to rightmost.
+#[derive(Debug, Clone)]
+pub struct PrefixGroup {
+    pub namespace: [u8; 32],
+    pub keys: Vec<[u8; 32]>,
+    pub block_tokens: u32,
+    pub window_tokens: u32,
+    pub window_start_block: Option<u32>,
 }
 
 /// One `(offset, len)` pair inside a region, in bytes.
@@ -1061,6 +1074,78 @@ impl PegaEngine {
             });
         }
         Ok(())
+    }
+
+    /// Refresh a finished request's prefix in-class from rightmost to leftmost
+    /// and soft-demote superseded intermediate checkpoints / sliding-window
+    /// blocks into `reclaimable` from leftmost to rightmost.
+    ///
+    /// Flushes the async write pipeline first so blocks sealed from the
+    /// finishing request are visible in `ReadCache`. Returns the number of
+    /// blocks moved from `retained` to `reclaimable`.
+    pub async fn refresh_prefix(
+        &self,
+        instance_id: &str,
+        full_groups: &[PrefixGroup],
+        checkpoint_groups: &[PrefixGroup],
+        window_groups: &[PrefixGroup],
+        keep_step_tokens: u32,
+    ) -> Result<usize, EngineError> {
+        {
+            let instances = self.objects.instances.lock();
+            let inst = instances
+                .get(instance_id)
+                .ok_or_else(|| EngineError::InstanceMissing(instance_id.to_string()))?;
+            for g in full_groups
+                .iter()
+                .chain(checkpoint_groups)
+                .chain(window_groups)
+            {
+                if !inst.namespaces.contains_key(&g.namespace) {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "namespace {} is not registered on instance {instance_id}",
+                        hex(&g.namespace[..8])
+                    )));
+                }
+            }
+        }
+        let convert = |groups: &[PrefixGroup],
+                       require_window: bool|
+         -> Result<Vec<PrefixBlockGroup>, EngineError> {
+            let mut out = Vec::with_capacity(groups.len());
+            for g in groups {
+                if g.block_tokens == 0 {
+                    return Err(EngineError::InvalidArgument(
+                        "prefix group block_tokens must be positive".into(),
+                    ));
+                }
+                if require_window && g.window_tokens == 0 {
+                    return Err(EngineError::InvalidArgument(
+                        "window group window_tokens must be positive".into(),
+                    ));
+                }
+                let ns = hex(&g.namespace);
+                let keys = g
+                    .keys
+                    .iter()
+                    .map(|k| BlockKey::new(ns.clone(), k.to_vec()))
+                    .collect();
+                out.push(PrefixBlockGroup {
+                    keys,
+                    block_tokens: g.block_tokens as usize,
+                    window_tokens: g.window_tokens as usize,
+                    window_start_block: g.window_start_block.map(|b| b as usize),
+                });
+            }
+            Ok(out)
+        };
+        let full = convert(full_groups, false)?;
+        let ckpts = convert(checkpoint_groups, false)?;
+        let wins = convert(window_groups, true)?;
+        self.storage.flush_write_pipeline().await;
+        Ok(self
+            .storage
+            .refresh_prefix(&full, &ckpts, &wins, keep_step_tokens as usize))
     }
 
     /// Copy the objects `spans` name, held by `leases`, into device

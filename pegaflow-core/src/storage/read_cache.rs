@@ -7,8 +7,8 @@ use crate::block::{BlockKey, SealedBlock};
 use crate::cache::{CacheInsertOutcome, TinyLfuCache};
 use crate::metrics::{
     CACHE_CLASS_RECLAIMABLE, CACHE_CLASS_RETAINED, CACHE_RESIDENCE_REASON_CLEANUP,
-    CACHE_RESIDENCE_REASON_PRESSURE, DEMOTION_BACKUP_HINT, DEMOTION_RECLAIM_HINT,
-    DEMOTION_TRANSFER, core_metrics,
+    CACHE_RESIDENCE_REASON_PRESSURE, DEMOTION_BACKUP_HINT, DEMOTION_PREFIX_EVICTION,
+    DEMOTION_RECLAIM_HINT, DEMOTION_TRANSFER, core_metrics,
 };
 
 /// Why resident blocks moved from retained to reclaimable.
@@ -20,6 +20,8 @@ pub(crate) enum DemotionReason {
     ReclaimHint,
     /// The MetaServer reported a live decode backup for reported candidates.
     BackupHint,
+    /// Prefix refresh soft-demoted superseded intermediate checkpoints or SWA blocks.
+    PrefixEviction,
 }
 
 impl DemotionReason {
@@ -28,9 +30,31 @@ impl DemotionReason {
             Self::TransferRelease => &*DEMOTION_TRANSFER,
             Self::ReclaimHint => &*DEMOTION_RECLAIM_HINT,
             Self::BackupHint => &*DEMOTION_BACKUP_HINT,
+            Self::PrefixEviction => &*DEMOTION_PREFIX_EVICTION,
         }
     }
 }
+
+/// Ordered keys of one RPC V2 namespace along a request's prefix,
+/// leftmost (index 0) to rightmost (index `keys.len() - 1`).
+pub(crate) struct PrefixBlockGroup {
+    pub(crate) keys: Vec<BlockKey>,
+    pub(crate) block_tokens: usize,
+    pub(crate) window_tokens: usize,
+    pub(crate) window_start_block: Option<usize>,
+}
+
+impl PrefixBlockGroup {
+    fn window_start(&self, p: usize) -> usize {
+        self.window_start_block
+            .unwrap_or_else(|| p.saturating_sub(self.window_tokens) / self.block_tokens)
+    }
+}
+
+/// Maximum number of keys processed per `ReadCache` mutex acquisition during
+/// prefix refresh and demotion, capping critical-section tail latency under
+/// concurrent RPC traffic.
+const REFRESH_LOCK_CHUNK_SIZE: usize = 256;
 
 /// Resident bytes per replacement class.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -71,6 +95,8 @@ struct ResidentMetadata {
     generation: u64,
     /// Footprint at insertion, used for per-class byte accounting.
     bytes: u64,
+    /// Reason this block entered `reclaimable`; `None` while `retained`.
+    demotion_reason: Option<DemotionReason>,
 }
 
 struct RemovedResident {
@@ -266,6 +292,239 @@ impl ReadCache {
         record_residence_durations(removed, &*CACHE_RESIDENCE_REASON_PRESSURE)
     }
 
+    /// Count consecutive resident SWA pages ending at each position. This lets
+    /// overlapping windows share the same page probes across all candidates.
+    fn resident_windows(
+        &self,
+        groups: &[PrefixBlockGroup],
+        bound: usize,
+    ) -> impl Fn(usize) -> bool {
+        let runs: Vec<_> = groups
+            .iter()
+            .map(|g| {
+                let limit = bound.div_ceil(g.block_tokens).min(g.keys.len());
+                let first = g.window_start_block.unwrap_or(0).min(limit);
+                let mut ending = Vec::with_capacity(limit - first);
+                let mut count = 0;
+                for chunk in g.keys[first..limit].chunks(REFRESH_LOCK_CHUNK_SIZE) {
+                    let inner = self.inner.lock();
+                    for key in chunk {
+                        count = if inner.cache.contains_key(key) {
+                            count + 1
+                        } else {
+                            0
+                        };
+                        ending.push(count);
+                    }
+                }
+                (g, first, ending)
+            })
+            .collect();
+        move |t| {
+            runs.iter().all(|(g, first, ending)| {
+                let hi = t.div_ceil(g.block_tokens);
+                let lo = g.window_start(t);
+                hi <= lo || ending.get(hi - 1 - first).is_some_and(|&n| n >= hi - lo)
+            })
+        }
+    }
+
+    /// Refresh a request's prefix in-class from rightmost to leftmost and
+    /// soft-demote superseded intermediate checkpoints / sliding-window blocks
+    /// into `reclaimable` from leftmost to rightmost.
+    ///
+    /// Returns the number of blocks moved from `retained` to `reclaimable`.
+    pub(crate) fn refresh_prefix(
+        &self,
+        full_groups: &[PrefixBlockGroup],
+        checkpoint_groups: &[PrefixBlockGroup],
+        window_groups: &[PrefixBlockGroup],
+        keep_step_tokens: usize,
+    ) -> usize {
+        let step = full_groups
+            .iter()
+            .chain(checkpoint_groups)
+            .chain(window_groups)
+            .map(|g| g.block_tokens)
+            .fold(1usize, lcm);
+        let full_bound = min_token_span(full_groups);
+        let bound_with_full = |groups: &[PrefixBlockGroup]| {
+            min_token_span(groups).map_or(0, |m| full_bound.map_or(m, |f| m.min(f)))
+        };
+
+        let mut keep_anchors_asc = Vec::new();
+        let mut drop_ckpt_asc = Vec::new();
+        if !checkpoint_groups.is_empty() {
+            let bound = bound_with_full(checkpoint_groups);
+            (keep_anchors_asc, drop_ckpt_asc) = self.select_checkpoint_anchors(
+                checkpoint_groups,
+                window_groups,
+                step,
+                bound,
+                keep_step_tokens,
+            );
+        } else if !window_groups.is_empty() && keep_step_tokens > 0 {
+            let bound = bound_with_full(window_groups);
+            self.select_window_anchors(
+                window_groups,
+                step,
+                bound,
+                keep_step_tokens,
+                &mut keep_anchors_asc,
+            );
+        }
+
+        let mut drop_win_blocks = vec![Vec::new(); window_groups.len()];
+        if keep_step_tokens > 0
+            && let Some(&tip_t) = keep_anchors_asc.last()
+        {
+            collect_uncovered_window_blocks(
+                window_groups,
+                &keep_anchors_asc,
+                tip_t,
+                &mut drop_win_blocks,
+            );
+        }
+
+        let refresh_order = build_refresh_order(
+            full_groups,
+            checkpoint_groups,
+            window_groups,
+            &keep_anchors_asc,
+        );
+        for chunk in refresh_order.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+            let mut inner = self.inner.lock();
+            let mut promoted = Promoted::default();
+            for &(key, promote_tip) in chunk {
+                if promote_tip {
+                    promoted.add(touch_or_promote_prefix_evicted(&mut inner, key));
+                } else {
+                    refresh_recency(&mut inner, key);
+                }
+            }
+            promoted.record();
+        }
+
+        let demote_items = build_demote_items(
+            checkpoint_groups,
+            &drop_ckpt_asc,
+            window_groups,
+            &drop_win_blocks,
+        );
+        let mut total_demoted = 0usize;
+        for chunk in demote_items.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+            let mut inner = self.inner.lock();
+            let mut moved = Demoted::default();
+            for &(_, key) in chunk {
+                moved.add(mark_reclaimable_with_generation(
+                    &mut inner,
+                    key,
+                    None,
+                    DemotionReason::PrefixEviction,
+                ));
+            }
+            total_demoted += moved.record(DemotionReason::PrefixEviction);
+        }
+        total_demoted
+    }
+
+    fn select_checkpoint_anchors(
+        &self,
+        checkpoint_groups: &[PrefixBlockGroup],
+        window_groups: &[PrefixBlockGroup],
+        step: usize,
+        bound: usize,
+        keep_step_tokens: usize,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let mut keep_anchors_asc = Vec::new();
+        let mut drop_ckpt_asc = Vec::new();
+        if step == 0 || bound < step {
+            return (keep_anchors_asc, drop_ckpt_asc);
+        }
+        let has_windows = self.resident_windows(window_groups, bound);
+        let candidates: Vec<usize> = (step..=bound).step_by(step).collect();
+        let mut res_asc = Vec::new();
+        for chunk in candidates.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+            let inner = self.inner.lock();
+            for &t in chunk {
+                let all_resident = checkpoint_groups.iter().all(|g| {
+                    let idx = t / g.block_tokens - 1;
+                    inner.cache.contains_key(&g.keys[idx])
+                });
+                if all_resident && has_windows(t) {
+                    res_asc.push(t);
+                }
+            }
+        }
+        let Some((&tip_t, earlier)) = res_asc.split_last() else {
+            return (keep_anchors_asc, drop_ckpt_asc);
+        };
+        if let Some(bin_step) = std::num::NonZeroUsize::new(keep_step_tokens) {
+            let mut previous_bin = None;
+            for &t in earlier {
+                let bin = (t - 1) / bin_step;
+                if previous_bin != Some(bin) {
+                    previous_bin = Some(bin);
+                    keep_anchors_asc.push(t);
+                } else {
+                    drop_ckpt_asc.push(t);
+                }
+            }
+        } else {
+            keep_anchors_asc.extend_from_slice(earlier);
+        }
+        keep_anchors_asc.push(tip_t);
+        (keep_anchors_asc, drop_ckpt_asc)
+    }
+
+    fn select_window_anchors(
+        &self,
+        window_groups: &[PrefixBlockGroup],
+        step: usize,
+        bound: usize,
+        keep_step_tokens: usize,
+        keep_anchors_asc: &mut Vec<usize>,
+    ) {
+        if step == 0 || bound < step {
+            return;
+        }
+        // Determine the actual rightmost resident SWA tip so aborted or
+        // partially saved requests never demote the real resident tip window.
+        let has_windows = self.resident_windows(window_groups, bound);
+        let mut tip_t = 0usize;
+        let mut t = (bound / step) * step;
+        while t >= step {
+            if has_windows(t) {
+                tip_t = t;
+                break;
+            }
+            t -= step;
+        }
+        if tip_t == 0 {
+            return;
+        }
+        let first_win_t = window_groups
+            .iter()
+            .map(|g| {
+                g.window_tokens
+                    .div_ceil(g.block_tokens)
+                    .saturating_mul(g.block_tokens)
+            })
+            .max()
+            .unwrap_or(0);
+        if first_win_t > 0 && first_win_t < tip_t {
+            keep_anchors_asc.push(first_win_t);
+        }
+        let mut anchor = keep_step_tokens;
+        while anchor < tip_t {
+            if anchor > first_win_t {
+                keep_anchors_asc.push(anchor);
+            }
+            anchor = anchor.saturating_add(keep_step_tokens);
+        }
+        keep_anchors_asc.push(tip_t);
+    }
+
     pub(super) fn remove_all(&self) -> Vec<(BlockKey, Arc<SealedBlock>)> {
         let removed = {
             let mut inner = self.inner.lock();
@@ -359,6 +618,7 @@ impl ReadCache {
                     &mut inner,
                     &key,
                     Some(generation),
+                    DemotionReason::ReclaimHint,
                 ));
             }
         }
@@ -379,7 +639,9 @@ impl ReadCache {
         let mut inner = self.inner.lock();
         let mut moved = Demoted::default();
         for key in keys {
-            moved.add(mark_reclaimable_with_generation(&mut inner, key, None));
+            moved.add(mark_reclaimable_with_generation(
+                &mut inner, key, None, reason,
+            ));
         }
         moved.record(reason)
     }
@@ -484,6 +746,7 @@ fn insert_block(
                     inserted_at: Instant::now(),
                     generation,
                     bytes: footprint_bytes,
+                    demotion_reason: None,
                 },
             );
             *class_bytes(inner, class) += footprint_bytes;
@@ -576,13 +839,53 @@ impl Demoted {
     }
 }
 
+/// Blocks and bytes promoted back from reclaimable to retained in one batch.
+#[derive(Default)]
+struct Promoted {
+    blocks: i64,
+    bytes: i64,
+}
+
+impl Promoted {
+    fn add(&mut self, bytes: Option<u64>) {
+        if let Some(bytes) = bytes {
+            self.blocks += 1;
+            self.bytes += bytes as i64;
+        }
+    }
+
+    fn record(self) {
+        if self.blocks > 0 {
+            let m = core_metrics();
+            m.cache_resident_blocks
+                .add(self.blocks, &*CACHE_CLASS_RETAINED);
+            m.cache_resident_blocks
+                .add(-self.blocks, &*CACHE_CLASS_RECLAIMABLE);
+            m.cache_resident_bytes_by_class
+                .add(self.bytes, &*CACHE_CLASS_RETAINED);
+            m.cache_resident_bytes_by_class
+                .add(-self.bytes, &*CACHE_CLASS_RECLAIMABLE);
+        }
+    }
+}
+
 /// Returns the footprint moved, or `None` if the block stayed where it was.
 fn mark_reclaimable_with_generation(
     inner: &mut ReadCacheInner,
     key: &BlockKey,
     expected_generation: Option<u64>,
+    reason: DemotionReason,
 ) -> Option<u64> {
     if !inner.cache.contains_key(key) {
+        return None;
+    }
+    if let Some(metadata) = inner.reclaimable.peek_mut(key) {
+        if metadata.demotion_reason == Some(DemotionReason::PrefixEviction)
+            && reason != DemotionReason::PrefixEviction
+            && expected_generation.is_none_or(|generation| metadata.generation == generation)
+        {
+            metadata.demotion_reason = Some(reason);
+        }
         return None;
     }
     if let Some(expected_generation) = expected_generation {
@@ -591,7 +894,8 @@ fn mark_reclaimable_with_generation(
             _ => return None,
         }
     }
-    if let Some(metadata) = inner.retained.remove(key) {
+    if let Some(mut metadata) = inner.retained.remove(key) {
+        metadata.demotion_reason = Some(reason);
         inner.class_bytes.retained -= metadata.bytes;
         inner.class_bytes.reclaimable += metadata.bytes;
         inner.reclaimable.insert(key.clone(), metadata);
@@ -631,6 +935,184 @@ fn remove_lru(inner: &mut ReadCacheInner, class: ResidentClass) -> Option<Remove
         });
     }
     None
+}
+
+/// Touch a tip anchor key, promoting it back to `retained` ONLY if it was
+/// previously demoted locally by `DemotionReason::PrefixEviction` (e.g. a
+/// concurrent sibling fork treated this request's tip as an intermediate
+/// checkpoint/window). Peer-replicated blocks (`TransferRelease`,
+/// `ReclaimHint`, `BackupHint`) stay in `reclaimable` to preserve cluster dedup.
+fn touch_or_promote_prefix_evicted(inner: &mut ReadCacheInner, key: &BlockKey) -> Option<u64> {
+    if inner.retained.get(key).is_some() {
+        return None;
+    }
+    let can_promote = inner
+        .reclaimable
+        .peek(key)
+        .is_some_and(|m| m.demotion_reason == Some(DemotionReason::PrefixEviction));
+    if can_promote {
+        if let Some(mut metadata) = inner.reclaimable.remove(key) {
+            metadata.demotion_reason = None;
+            inner.class_bytes.reclaimable -= metadata.bytes;
+            inner.class_bytes.retained += metadata.bytes;
+            inner.retained.insert(key.clone(), metadata);
+            return Some(metadata.bytes);
+        }
+    } else {
+        inner.reclaimable.get(key);
+    }
+    None
+}
+
+fn min_token_span(groups: &[PrefixBlockGroup]) -> Option<usize> {
+    groups
+        .iter()
+        .map(|g| g.keys.len().saturating_mul(g.block_tokens))
+        .min()
+}
+
+/// Build the interleaved right-to-left refresh sequence.
+/// Each entry is `(key, promote_if_prefix_evicted)`, where promotion is enabled
+/// only for this request's rightmost tip anchor (checkpoint and/or SWA window).
+fn build_refresh_order<'a>(
+    full_groups: &'a [PrefixBlockGroup],
+    checkpoint_groups: &'a [PrefixBlockGroup],
+    window_groups: &'a [PrefixBlockGroup],
+    keep_anchors_asc: &[usize],
+) -> Vec<(&'a BlockKey, bool)> {
+    let est: usize = full_groups.iter().map(|g| g.keys.len()).sum::<usize>()
+        + keep_anchors_asc.len() * checkpoint_groups.len()
+        + window_groups.iter().map(|g| g.keys.len()).sum::<usize>();
+    let mut order = Vec::with_capacity(est);
+
+    let Some(&tip_t) = keep_anchors_asc.last() else {
+        // Pure full, full+SWA with keep_step_tokens==0, or hybrid with no resident anchor:
+        // interleave window & full blocks by descending token end (window before full on tie).
+        let mut tagged: Vec<(usize, u8, &'a BlockKey)> = Vec::with_capacity(est);
+        for wg in window_groups {
+            for (b, key) in wg.keys.iter().enumerate() {
+                tagged.push(((b + 1).saturating_mul(wg.block_tokens), 0, key));
+            }
+        }
+        for fg in full_groups {
+            for (b, key) in fg.keys.iter().enumerate() {
+                tagged.push(((b + 1).saturating_mul(fg.block_tokens), 1, key));
+            }
+        }
+        tagged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        order.extend(tagged.into_iter().map(|(_, _, k)| (k, false)));
+        return order;
+    };
+
+    // Trailing full blocks past the rightmost anchor evict first.
+    // Note: in triple-hybrid (Full + SWA + Checkpoint) layouts, any trailing SWA
+    // blocks past `tip_t` cannot be resumed without a checkpoint past `tip_t`
+    // and are intentionally left untouched to age out naturally.
+    for fg in full_groups {
+        let lo = tip_t.div_ceil(fg.block_tokens).min(fg.keys.len());
+        order.extend(fg.keys[lo..].iter().rev().map(|k| (k, false)));
+    }
+
+    // Interleave right-to-left: each anchor (ckpt + SWA window) before its full segment.
+    let tip_idx = keep_anchors_asc.len() - 1;
+    for idx in (0..keep_anchors_asc.len()).rev() {
+        let is_tip = idx == tip_idx;
+        let cur_t = keep_anchors_asc[idx];
+        let prev_t = if idx > 0 {
+            keep_anchors_asc[idx - 1]
+        } else {
+            0
+        };
+        for cg in checkpoint_groups {
+            order.push((&cg.keys[cur_t / cg.block_tokens - 1], is_tip));
+        }
+        for wg in window_groups {
+            let (lo, hi) = window_block_range(wg, cur_t);
+            order.extend(wg.keys[lo..hi].iter().rev().map(|k| (k, is_tip)));
+        }
+        for fg in full_groups {
+            let hi = cur_t.div_ceil(fg.block_tokens).min(fg.keys.len());
+            let lo = if prev_t == 0 {
+                0
+            } else {
+                prev_t.div_ceil(fg.block_tokens).min(hi)
+            };
+            order.extend(fg.keys[lo..hi].iter().rev().map(|k| (k, false)));
+        }
+    }
+    order
+}
+
+fn build_demote_items<'a>(
+    checkpoint_groups: &'a [PrefixBlockGroup],
+    drop_ckpt_asc: &[usize],
+    window_groups: &'a [PrefixBlockGroup],
+    drop_win_blocks: &[Vec<usize>],
+) -> Vec<(usize, &'a BlockKey)> {
+    let mut items = Vec::new();
+    for &t in drop_ckpt_asc {
+        for cg in checkpoint_groups {
+            items.push((t, &cg.keys[t / cg.block_tokens - 1]));
+        }
+    }
+    for (wg, blocks) in window_groups.iter().zip(drop_win_blocks) {
+        for &b in blocks {
+            items.push(((b + 1).saturating_mul(wg.block_tokens), &wg.keys[b]));
+        }
+    }
+    if items.len() > 1 {
+        items.sort_by_key(|&(t, _)| t);
+    }
+    items
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn lcm(a: usize, b: usize) -> usize {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    (a / gcd(a, b)).checked_mul(b).unwrap_or(0)
+}
+
+fn window_block_range(wg: &PrefixBlockGroup, anchor_tokens: usize) -> (usize, usize) {
+    if wg.block_tokens == 0 || wg.keys.is_empty() || anchor_tokens == 0 {
+        return (0, 0);
+    }
+    let hi = anchor_tokens.div_ceil(wg.block_tokens).min(wg.keys.len());
+    let lo = wg.window_start(anchor_tokens).min(hi);
+    (lo, hi)
+}
+
+fn collect_uncovered_window_blocks(
+    window_groups: &[PrefixBlockGroup],
+    keep_anchors_asc: &[usize],
+    tip_tokens: usize,
+    drop_win_blocks: &mut [Vec<usize>],
+) {
+    for (wg, out) in window_groups.iter().zip(drop_win_blocks.iter_mut()) {
+        let limit = tip_tokens.div_ceil(wg.block_tokens).min(wg.keys.len());
+        let mut covered = vec![false; limit];
+        for &anchor_t in keep_anchors_asc {
+            let (lo, hi) = window_block_range(wg, anchor_t);
+            let hi = hi.min(limit);
+            for slot in &mut covered[lo..hi] {
+                *slot = true;
+            }
+        }
+        for (b, &is_covered) in covered.iter().enumerate() {
+            if !is_covered {
+                out.push(b);
+            }
+        }
+    }
 }
 
 fn remove_lru_batch_from_class(
@@ -1280,5 +1762,449 @@ mod tests {
             cache.batch_insert_resident_keys(vec![(key.clone(), make_block())]),
             vec![key]
         );
+    }
+
+    #[test]
+    fn refresh_prefix_pure_full_reverses_order_in_class() {
+        let cache = make_cache();
+        let full: Vec<BlockKey> = (0..4u8)
+            .map(|b| BlockKey::new("f".into(), vec![b]))
+            .collect();
+        for k in &full {
+            cache.batch_insert(vec![(k.clone(), make_block())]);
+        }
+        // Put full[0] in reclaimable to verify no cross-queue promotion.
+        cache.mark_reclaimable_keys(&[full[0].clone()], DemotionReason::TransferRelease);
+
+        let fg = PrefixBlockGroup {
+            keys: full.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        assert_eq!(cache.refresh_prefix(&[fg], &[], &[], 0), 0);
+        assert_class(&cache, &full[0], ResidentClass::Reclaimable);
+
+        // Reclaimable full[0] evicts first, then retained full[3], full[2], full[1] (right -> left).
+        let evicted: Vec<BlockKey> = cache
+            .remove_lru_batch(4)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            evicted,
+            vec![
+                full[0].clone(),
+                full[3].clone(),
+                full[2].clone(),
+                full[1].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn refresh_prefix_checkpoint_fixed_step_interleaved_and_in_class() {
+        let cache = make_cache();
+        // Heterogeneous cadence: full=128 tok (12 blocks = 1536 tok), ckpt=256 tok (6 slots = 1536 tok).
+        let full: Vec<BlockKey> = (0..12u8)
+            .map(|b| BlockKey::new("f".into(), vec![b]))
+            .collect();
+        let ckpt: Vec<BlockKey> = (0..6u8)
+            .map(|b| BlockKey::new("c".into(), vec![b]))
+            .collect();
+        for k in &full {
+            cache.batch_insert(vec![(k.clone(), make_block())]);
+        }
+        // Resident checkpoints at token boundaries 256(c0), 512(c1), 768(c2), 1024(c3), 1280(c4).
+        // Leave c5 (1536) absent so full[10..12] are trailing full blocks past rightmost ckpt c4.
+        for &b in &[0usize, 1, 2, 3, 4] {
+            cache.batch_insert(vec![(ckpt[b].clone(), make_block())]);
+        }
+        // Mark full[0] reclaimable beforehand to prove no cross-queue promotion.
+        cache.mark_reclaimable_keys(&[full[0].clone()], DemotionReason::TransferRelease);
+
+        let fg = PrefixBlockGroup {
+            keys: full.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let cg = PrefixBlockGroup {
+            keys: ckpt.clone(),
+            block_tokens: 256,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        // keep_step_tokens = 512:
+        //   bin 0 = [1..=512]: c0(256) kept, c1(512) dropped
+        //   bin 1 = [513..=1024]: c2(768) kept, c3(1024) dropped
+        //   tip = c4(1280) always kept.
+        assert_eq!(cache.refresh_prefix(&[fg], &[cg], &[], 512), 2);
+        assert_class(&cache, &full[0], ResidentClass::Reclaimable);
+        assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
+        assert_class(&cache, &ckpt[3], ResidentClass::Reclaimable);
+        for &b in &[0usize, 2, 4] {
+            assert_class(&cache, &ckpt[b], ResidentClass::Retained);
+        }
+
+        // Reclaimable order: full[0] (in-class refreshed before demote) then dropped ckpts L->R: c1, c3.
+        let rec: Vec<BlockKey> = cache
+            .remove_lru_batch(3)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(rec, vec![full[0].clone(), ckpt[1].clone(), ckpt[3].clone()]);
+
+        // Retained order: trailing full[11], full[10], then interleaved right->left:
+        // c4(1280) -> f9..f6 -> c2(768) -> f5..f2 -> c0(256) -> f1 (f0 already evicted from reclaimable).
+        let ret: Vec<BlockKey> = cache
+            .remove_lru_batch(20)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            ret,
+            vec![
+                full[11].clone(),
+                full[10].clone(),
+                ckpt[4].clone(),
+                full[9].clone(),
+                full[8].clone(),
+                full[7].clone(),
+                full[6].clone(),
+                ckpt[2].clone(),
+                full[5].clone(),
+                full[4].clone(),
+                full[3].clone(),
+                full[2].clone(),
+                ckpt[0].clone(),
+                full[1].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn refresh_prefix_swa_fixed_step_retains_windows_and_demotes_middle_left_to_right() {
+        let cache = make_cache();
+        // Gemma-like Full + SWA: bt=128, window_tokens=255 (2 blocks per anchor), 10 blocks = 1280 tok.
+        let full: Vec<BlockKey> = (0..10u8)
+            .map(|b| BlockKey::new("f".into(), vec![b]))
+            .collect();
+        let win: Vec<BlockKey> = (0..10u8)
+            .map(|b| BlockKey::new("w".into(), vec![b]))
+            .collect();
+        for k in full.iter().chain(&win) {
+            cache.batch_insert(vec![(k.clone(), make_block())]);
+        }
+
+        let fg = PrefixBlockGroup {
+            keys: full.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let wg = PrefixBlockGroup {
+            keys: win.clone(),
+            block_tokens: 128,
+            window_tokens: 255,
+            window_start_block: None,
+        };
+        // keep_step_tokens = 640 (5 blocks):
+        //   first_win_t = 256 -> blocks [0, 2)
+        //   step 640          -> blocks [3, 5)
+        //   tip 1280          -> blocks [8, 10)
+        // Dropped middle SWA blocks (L->R): w2, w5, w6, w7.
+        assert_eq!(cache.refresh_prefix(&[fg], &[], &[wg], 640), 4);
+        for &b in &[2usize, 5, 6, 7] {
+            assert_class(&cache, &win[b], ResidentClass::Reclaimable);
+        }
+        for &b in &[0usize, 1, 3, 4, 8, 9] {
+            assert_class(&cache, &win[b], ResidentClass::Retained);
+        }
+
+        let rec: Vec<BlockKey> = cache
+            .remove_lru_batch(4)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            rec,
+            vec![
+                win[2].clone(),
+                win[5].clone(),
+                win[6].clone(),
+                win[7].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn refresh_prefix_triple_hybrid_aligns_swa_to_kept_checkpoints() {
+        let cache = make_cache();
+        // Full + SWA + Checkpoint: bt=128, window_tokens=127 (1 block), 8 blocks = 1024 tok.
+        let full: Vec<BlockKey> = (0..8u8)
+            .map(|b| BlockKey::new("f".into(), vec![b]))
+            .collect();
+        let ckpt: Vec<BlockKey> = (0..8u8)
+            .map(|b| BlockKey::new("c".into(), vec![b]))
+            .collect();
+        let win: Vec<BlockKey> = (0..8u8)
+            .map(|b| BlockKey::new("w".into(), vec![b]))
+            .collect();
+        for k in full.iter().chain(&win) {
+            cache.batch_insert(vec![(k.clone(), make_block())]);
+        }
+        // Resident checkpoints at blocks 0(128), 2(384), 4(640), 5(768), 7(1024).
+        for &b in &[0usize, 2, 4, 5, 7] {
+            cache.batch_insert(vec![(ckpt[b].clone(), make_block())]);
+        }
+        let fg = PrefixBlockGroup {
+            keys: full.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let cg = PrefixBlockGroup {
+            keys: ckpt.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let wg = PrefixBlockGroup {
+            keys: win.clone(),
+            block_tokens: 128,
+            window_tokens: 127,
+            window_start_block: None,
+        };
+        // keep_step_tokens = 512:
+        //   bin 0 [1..=512]: keep c0(128), drop c2(384)
+        //   bin 1 [513..=1024]: keep c4(640), drop c5(768)
+        //   tip: keep c7(1024)
+        // Kept SWA blocks match kept checkpoints: w0, w4, w7; dropped SWA: w1, w2, w3, w5, w6.
+        // Total demoted = 2 ckpt (c2, c5) + 5 win (w1, w2, w3, w5, w6) = 7.
+        assert_eq!(cache.refresh_prefix(&[fg], &[cg], &[wg], 512), 7);
+        for &b in &[0usize, 4, 7] {
+            assert_class(&cache, &ckpt[b], ResidentClass::Retained);
+            assert_class(&cache, &win[b], ResidentClass::Retained);
+        }
+        for &b in &[2usize, 5] {
+            assert_class(&cache, &ckpt[b], ResidentClass::Reclaimable);
+        }
+        for &b in &[1usize, 2, 3, 5, 6] {
+            assert_class(&cache, &win[b], ResidentClass::Reclaimable);
+        }
+    }
+
+    #[test]
+    fn refresh_keeps_the_last_checkpoint_with_a_complete_swa_window() {
+        let page = 1408;
+        let group = |ns: &str, window_tokens, window_start_block| PrefixBlockGroup {
+            keys: (0..4u8)
+                .map(|b| BlockKey::new(ns.into(), vec![b]))
+                .collect(),
+            block_tokens: page,
+            window_tokens,
+            window_start_block,
+        };
+        let full = group("f", 0, None);
+        let checkpoints = ["k0", "k1", "k2"].map(|ns| group(ns, 0, None));
+        for (start, resident, remaining) in [
+            (None, &[0, 1, 2][..], [true, true, true, false]),
+            (Some(2), &[0, 2][..], [false, false, true, false]),
+        ] {
+            let cache = make_cache();
+            let window = group("w", 2047, start);
+            // Ordinary SWA needs pages 1 and 2 at the third checkpoint.
+            // The drafter reads from page 2 onward, so sparse page 1 is immaterial.
+            for k in full
+                .keys
+                .iter()
+                .chain(checkpoints.iter().flat_map(|g| &g.keys))
+                .chain(resident.iter().map(|&b| &window.keys[b]))
+            {
+                cache.batch_insert(vec![(k.clone(), make_block())]);
+            }
+            let demoted = cache.refresh_prefix(
+                std::slice::from_ref(&full),
+                &checkpoints,
+                std::slice::from_ref(&window),
+                86 * page,
+            );
+            drop(cache.remove_lru_batch(demoted));
+            // The shallowest checkpoint and the deepest complete tip at 4224 survive.
+            for g in &checkpoints {
+                assert_eq!(cache.contains_keys(&g.keys[..3]), [true, false, true]);
+            }
+            assert_eq!(cache.contains_keys(&window.keys), remaining);
+        }
+    }
+
+    #[test]
+    fn refresh_prefix_swa_aborted_suffix_does_not_demote_resident_tip_window() {
+        let cache = make_cache();
+        // Turn 1 cached 6 blocks (768 tok); Turn 2 aborted with 12-block prompt (blocks 6..12 absent).
+        let full: Vec<BlockKey> = (0..12u8)
+            .map(|b| BlockKey::new("f".into(), vec![b]))
+            .collect();
+        let win: Vec<BlockKey> = (0..12u8)
+            .map(|b| BlockKey::new("w".into(), vec![b]))
+            .collect();
+        for b in 0..6 {
+            cache.batch_insert(vec![(full[b].clone(), make_block())]);
+            cache.batch_insert(vec![(win[b].clone(), make_block())]);
+        }
+
+        let fg = PrefixBlockGroup {
+            keys: full,
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let wg = PrefixBlockGroup {
+            keys: win.clone(),
+            block_tokens: 128,
+            window_tokens: 255, // 2 blocks per window
+            window_start_block: None,
+        };
+        // Rightmost resident tip is 768 (blocks 4..6), first_win_t is 256 (blocks 0..2).
+        // Only middle blocks 2, 3 may be demoted; Turn 1's tip window (4, 5) MUST stay retained.
+        assert_eq!(cache.refresh_prefix(&[fg], &[], &[wg], 1024), 2);
+        for &b in &[0usize, 1, 4, 5] {
+            assert_class(&cache, &win[b], ResidentClass::Retained);
+        }
+        for &b in &[2usize, 3] {
+            assert_class(&cache, &win[b], ResidentClass::Reclaimable);
+        }
+    }
+
+    #[test]
+    fn refresh_prefix_swa_zero_step_interleaves_window_and_full_right_to_left() {
+        let cache = make_cache();
+        let full: Vec<BlockKey> = (0..4u8)
+            .map(|b| BlockKey::new("f".into(), vec![b]))
+            .collect();
+        let win: Vec<BlockKey> = (0..4u8)
+            .map(|b| BlockKey::new("w".into(), vec![b]))
+            .collect();
+        for k in full.iter().chain(&win) {
+            cache.batch_insert(vec![(k.clone(), make_block())]);
+        }
+        let fg = PrefixBlockGroup {
+            keys: full.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let wg = PrefixBlockGroup {
+            keys: win.clone(),
+            block_tokens: 128,
+            window_tokens: 255,
+            window_start_block: None,
+        };
+        assert_eq!(cache.refresh_prefix(&[fg], &[], &[wg], 0), 0);
+        // Must interleave w3, f3, w2, f2, w1, f1, w0, f0 (never wipe all windows before full).
+        let evicted: Vec<BlockKey> = cache
+            .remove_lru_batch(8)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            evicted,
+            vec![
+                win[3].clone(),
+                full[3].clone(),
+                win[2].clone(),
+                full[2].clone(),
+                win[1].clone(),
+                full[1].clone(),
+                win[0].clone(),
+                full[0].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn refresh_prefix_promotes_only_prefix_evicted_tip_not_transfer_demoted() {
+        let cache = make_cache();
+        // Shared prefix of 6 blocks (bt=128): R2 spans 0..6 and demotes c1 (256),
+        // which is the tip of concurrent sibling request R1 (0..2).
+        let full: Vec<BlockKey> = (0..6u8)
+            .map(|b| BlockKey::new("f".into(), vec![b]))
+            .collect();
+        let ckpt: Vec<BlockKey> = (0..6u8)
+            .map(|b| BlockKey::new("c".into(), vec![b]))
+            .collect();
+        for k in full.iter().chain(&ckpt) {
+            cache.batch_insert(vec![(k.clone(), make_block())]);
+        }
+
+        let fg_r2 = PrefixBlockGroup {
+            keys: full.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let cg_r2 = PrefixBlockGroup {
+            keys: ckpt.clone(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        // R2 keeps c0 (bin 0) and tip c5; demotes c1..c4 via PrefixEviction.
+        assert_eq!(cache.refresh_prefix(&[fg_r2], &[cg_r2], &[], 768), 4);
+        assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
+
+        // Now sibling R1 finishes with prefix 0..2: c1 is R1's own tip and was
+        // demoted locally by PrefixEviction, so it promotes back to Retained.
+        let fg_r1 = PrefixBlockGroup {
+            keys: full[..2].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let cg_r1 = PrefixBlockGroup {
+            keys: ckpt[..2].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        assert_eq!(cache.refresh_prefix(&[fg_r1], &[cg_r1], &[], 768), 0);
+        assert_class(&cache, &ckpt[1], ResidentClass::Retained);
+
+        // Contrast: if c1 is demoted by TransferRelease (copied by a peer),
+        // R1 refreshing c1 as tip MUST NOT promote it back to Retained.
+        cache.mark_reclaimable_keys(
+            std::slice::from_ref(&ckpt[1]),
+            DemotionReason::TransferRelease,
+        );
+        assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
+
+        // A peer can fetch c2 after it was already soft-demoted by R2.
+        assert_eq!(
+            cache.mark_reclaimable_keys(&ckpt[2..3], DemotionReason::TransferRelease),
+            0
+        );
+        let sibling = |keys: &[BlockKey]| PrefixBlockGroup {
+            keys: keys[..3].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        cache.refresh_prefix(&[sibling(&full)], &[sibling(&ckpt)], &[], 768);
+        assert_class(&cache, &ckpt[2], ResidentClass::Reclaimable);
+        let fg_r1b = PrefixBlockGroup {
+            keys: full[..2].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        let cg_r1b = PrefixBlockGroup {
+            keys: ckpt[..2].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+            window_start_block: None,
+        };
+        assert_eq!(cache.refresh_prefix(&[fg_r1b], &[cg_r1b], &[], 768), 0);
+        assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
     }
 }
