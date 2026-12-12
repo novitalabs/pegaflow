@@ -48,10 +48,12 @@ import logging
 import time
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any
 
 from . import semantics as sem
 from .layout import Layout
+from .tp_shards import Lease, QueryLoading, QueryPass, QueryState, TpShardQueries
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +67,7 @@ class LoadPlan:
     """
 
     req_id: str
-    leases: list[bytes] = field(default_factory=list)
+    leases: list[Lease] = field(default_factory=list)
     blocks: list[tuple[int, bytes, int]] = field(default_factory=list)
     fail: bool = False
 
@@ -84,29 +86,14 @@ class _Hit:
     local: int
     present: list[frozenset[int]]  # per namespace, local blocks included
     keys: list[list[bytes]]  # per namespace
-    leases: dict[int, bytes]  # namespace index -> lease
+    leases: dict[int, tuple[Lease, ...]]  # namespace index -> lease
     n_tokens: int
-
-
-@dataclass
-class _Ask:
-    """One namespace query of a lookup; ``hits`` is None while Loading."""
-
-    keys: list[bytes]
-    prefix: bool
-    hits: list[int] | None = None
-    lease: bytes | None = None
 
 
 @dataclass
 class _Req:
     request: Any
-    # Per namespace index, the server's query id, kept for the request's life
-    # as v1 keys prefetches by request id: SSD/RDMA fetches and the server's
-    # failed-peer list follow the request across scheduler calls.
-    query_ids: dict[int, str] = field(default_factory=dict)
-    # Per (namespace index, phase), the answer of the lookup in progress.
-    asks: dict[tuple[int, int], _Ask] = field(default_factory=dict)
+    queries: QueryState = field(default_factory=QueryState)
     hit: _Hit | None = None
     saved_upto: int | None = None
     junction: int = 0  # where the stored full-attention prefix ends
@@ -114,35 +101,12 @@ class _Req:
     loading: frozenset[int] = frozenset()  # GPU blocks of the load in flight
 
 
-class _Loading(Exception):
-    """A namespace query is still fetching from SSD or peers."""
-
-
-class _Pass:
-    """Asks every namespace of a lookup pass: ``with`` swallows ``_Loading``,
-    ``wait`` raises it once the whole pass was asked."""
-
-    loading = False
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, kind: Any, exc: Any, tb: Any) -> bool:
-        if kind is _Loading:
-            self.loading = True
-            return True
-        return False
-
-    def wait(self) -> None:
-        if self.loading:
-            raise _Loading
-
-
 class Scheduler:
-    def __init__(self, layout: Layout, rpc: Any, instance_id: str):
+    def __init__(
+        self, layout: Layout, rpc: Any, instance_id: str, peers: Sequence[tuple[Layout, Any]] = ()
+    ):
         self._layout = layout
-        self._rpc = rpc
-        self._instance_id = instance_id
+        self._shards = TpShardQueries(((layout, rpc), *peers), instance_id)
         self._reqs: dict[str, _Req] = {}
         self._plan = StepPlan()
         self._steps = 0
@@ -150,6 +114,7 @@ class Scheduler:
         self._unpin: Callable[[Any], None] | None = None
         self._pins: dict[int, tuple[Any, int]] = {}  # plan step -> (pin token, blocks)
         self._reported_pinned: int | None = None
+        self._resume_step = sem.step_of(layout.groups)
         self._has_checkpoint = any(ns.group.kind == sem.CHECKPOINT for ns in layout.namespaces)
         self._prefetching: dict[str, float] = {}  # req id -> first Loading answer
         self._stats: dict[str, Any] = {}
@@ -173,7 +138,7 @@ class Scheduler:
             return 0, False
         try:
             hit = self._lookup(rec, local)
-        except _Loading:
+        except QueryLoading:
             self._prefetching.setdefault(request.request_id, time.perf_counter())
             return None, False
         except Exception:
@@ -183,8 +148,8 @@ class Scheduler:
             self._prefetching.pop(request.request_id, None)  # cancelled, as v1
             hit = None
         # The lookup is over: release every answer the hit does not keep.
-        kept = set(hit.leases.values()) if hit is not None else set()
-        self._drop_asks(rec, kept)
+        kept = set(chain.from_iterable(hit.leases.values())) if hit is not None else set()
+        self._shards.drop_asks(rec.queries, kept)
         self._hint_junction(request, hit.p if hit is not None else local, rec.junction)
         since = self._prefetching.pop(request.request_id, None)
         if since is not None:
@@ -198,42 +163,6 @@ class Scheduler:
         rec.hit = hit
         return hit.p - local, True
 
-    def _query(
-        self, rec: _Req, i: int, keys: list[bytes], prefix: bool, phase: int = 0
-    ) -> tuple[list[int], bytes | None]:
-        """Hit positions into ``keys`` and the lease; raises ``_Loading``.
-
-        A kept answer for the same keys is reused. A query still loading for
-        other keys is polled with its own keys first (the server answers
-        positions of the keys it was asked), then discarded, as v1 drops a
-        drifted probe.
-        """
-        ask = rec.asks.get((i, phase))
-        if ask is not None and ask.hits is not None and (ask.keys, ask.prefix) != (keys, prefix):
-            self._release([ask.lease] if ask.lease else [])
-            ask = None
-        if ask is None:
-            ask = rec.asks[(i, phase)] = _Ask(list(keys), prefix)
-        if ask.hits is None:
-            ns = self._layout.namespaces[i].namespace
-            query_id, ans = self._rpc.query_object(
-                self._instance_id,
-                [(ns, k) for k in ask.keys],
-                ask.prefix,
-                rec.query_ids.get(i, ""),
-            )
-            if query_id:
-                rec.query_ids[i] = query_id
-            if not hasattr(ans, "num_hit_blocks"):  # QueryLoading
-                raise _Loading
-            hits = list(ans.hit_positions) if not ask.prefix else list(range(ans.num_hit_blocks))
-            ask.hits, ask.lease = hits, (ans.lease or None)
-            if hits and not ask.lease:
-                raise RuntimeError(f"namespace {i}: {len(hits)} hits without a lease")
-        if (ask.keys, ask.prefix) != (keys, prefix):
-            return self._query(rec, i, keys, prefix, phase)
-        return ask.hits, ask.lease
-
     def _on_gpu(self, i: int, keys: list[bytes], local: int) -> frozenset[int]:
         bt = self._layout.namespaces[i].group.block_tokens
         return frozenset(range(min(local // bt, len(keys))))
@@ -245,18 +174,20 @@ class Scheduler:
         keys: list[bytes],
         local: int,
         points: Sequence[int],
-        leases: dict[int, bytes],
+        leases: dict[int, tuple[Lease, ...]],
         phase: int,
     ) -> frozenset[int]:
         """Checkpoint namespace ``i``: the states held at ``points``, GPU
         blocks included."""
         g = self._layout.namespaces[i].group
         on_gpu = self._on_gpu(i, keys, local)
-        want = sorted({b for p in points for b in sem.needed(g, p)} - on_gpu)
+        want = sorted(
+            {b for p in points for b in sem.needed(g, p, rec.request.num_tokens)} - on_gpu
+        )
         want = [b for b in want if b < len(keys)]
         if not want:
             return on_gpu
-        hits, lease = self._query(rec, i, [keys[b] for b in want], False, phase)
+        hits, lease = self._shards.query(rec.queries, i, [keys[b] for b in want], False, phase)
         if lease:
             leases[i] = lease
         return on_gpu | {want[h] for h in hits}
@@ -269,7 +200,7 @@ class Scheduler:
         local: int,
         start: int,
         end: int,
-        leases: dict[int, bytes],
+        leases: dict[int, tuple[Lease, ...]],
         phase: int,
     ) -> frozenset[int]:
         """Window namespace ``i``: the blocks of ``[start, end)`` held from
@@ -278,7 +209,7 @@ class Scheduler:
         start, end = max(start, len(on_gpu)), min(end, len(keys))
         if start >= end:
             return on_gpu
-        hits, lease = self._query(rec, i, keys[start:end], True, phase)
+        hits, lease = self._shards.query(rec.queries, i, keys[start:end], True, phase)
         if lease:
             leases[i] = lease
         return on_gpu | frozenset(range(start, start + len(hits)))
@@ -302,13 +233,13 @@ class Scheduler:
         if sem.resolve(groups, [frozenset(range(len(k))) for k in keys], n_tokens) <= local:
             return None  # even a store holding everything cannot beat vLLM
 
-        leases: dict[int, bytes] = {}
+        leases: dict[int, tuple[Lease, ...]] = {}
         present: list[frozenset[int]] = [frozenset()] * len(nss)
         top = cap
         ckpts = [i for i, ns in enumerate(nss) if ns.group.kind == sem.CHECKPOINT]
         windows = [i for i, ns in enumerate(nss) if ns.group.kind == sem.WINDOW]
         ahead = [p for p in sem.candidates(groups, cap, n_tokens) if p > local]
-        pending = _Pass()
+        pending = QueryPass()
         for i, ns in enumerate(nss):
             if ns.group.kind != sem.FULL:
                 continue
@@ -316,7 +247,7 @@ class Scheduler:
             hits, lease = [], None
             if start < len(keys[i]):
                 with pending:
-                    hits, lease = self._query(rec, i, keys[i][start:], True)
+                    hits, lease = self._shards.query(rec.queries, i, keys[i][start:], True)
             if lease:
                 leases[i] = lease
             present[i] = frozenset(range(start + len(hits)))
@@ -336,7 +267,7 @@ class Scheduler:
         points = [
             q
             for q in points
-            if all(present[i].issuperset(sem.needed(nss[i].group, q)) for i in ckpts)
+            if all(present[i].issuperset(sem.needed(nss[i].group, q, n_tokens)) for i in ckpts)
         ]
         # Windows ask the blocks of the highest point left. As v1 falls back
         # when window hits are not monotone, a window with a hole asks again
@@ -345,7 +276,7 @@ class Scheduler:
         phase = 0
         while at_p:
             for i in windows:
-                need = sem.needed(nss[i].group, at_p)
+                need = sem.needed(nss[i].group, at_p, n_tokens)
                 leases.pop(i, None)
                 with pending:
                     present[i] = self._window(
@@ -355,7 +286,8 @@ class Scheduler:
             holes = {}
             for i in windows:
                 hole = next(
-                    (b for b in sem.needed(nss[i].group, at_p) if b not in present[i]), None
+                    (b for b in sem.needed(nss[i].group, at_p, n_tokens) if b not in present[i]),
+                    None,
                 )
                 if hole is not None:
                     holes[i] = hole
@@ -366,7 +298,9 @@ class Scheduler:
                     q
                     for q in points
                     if q < at_p
-                    and all(sem.needed(nss[i].group, q).stop <= h for i, h in holes.items())
+                    and all(
+                        sem.needed(nss[i].group, q, n_tokens).stop <= h for i, h in holes.items()
+                    )
                 ),
                 0,
             )
@@ -393,7 +327,7 @@ class Scheduler:
         """Blocks to load per namespace for a hit at ``p``; None if not backed."""
         out: dict[int, list[int]] = {}
         for i, ns in enumerate(self._layout.namespaces):
-            need = sem.needed(ns.group, p)
+            need = sem.needed(ns.group, p, hit.n_tokens)
             if not hit.present[i].issuperset(need):
                 return None
             blocks = [b for b in need if b * ns.group.block_tokens >= hit.local]
@@ -419,7 +353,7 @@ class Scheduler:
             return
         hit, rec.hit = rec.hit, None
         if num_external == 0:
-            self._release(hit.leases.values())
+            self._shards.release(chain.from_iterable(hit.leases.values()))
             return
         plan = LoadPlan(request.request_id)
         p = hit.local + num_external  # vLLM may trim the hit
@@ -442,10 +376,12 @@ class Scheduler:
             )
             plan.fail, plan.blocks = True, []
             rec.no_load = True
-            self._release(hit.leases.values())
+            self._shards.release(chain.from_iterable(hit.leases.values()))
         else:
-            keep = {hit.leases[i] for i in wanted}
-            self._release(lease for lease in hit.leases.values() if lease not in keep)
+            keep = {lease for i in wanted for lease in hit.leases[i]}
+            self._shards.release(
+                lease for lease in chain.from_iterable(hit.leases.values()) if lease not in keep
+            )
             plan.leases = sorted(keep)
             rec.saved_upto = p  # the loaded prefix is in the store already
             rec.loading = frozenset(gpu for _, _, gpu in plan.blocks)
@@ -522,12 +458,12 @@ class Scheduler:
                 continue
             for gid, block_id, boundary in states:
                 i = by_gid.get(gid)
-                if i is None or block_id == 0:
+                if i is None or block_id == 0 or boundary <= 0 or boundary % self._resume_step:
                     continue
                 bt = nss[i].group.block_tokens
                 keys = nss[i].keys(rec.request.block_hashes)
                 b = boundary // bt - 1
-                if boundary % bt == 0 and 0 <= b < len(keys):
+                if b < len(keys):
                     saves.append((i, keys[b], block_id))
         if saves:
             self._pins[step] = (self._pin([block_id for _, _, block_id in saves]), len(saves))
@@ -552,7 +488,7 @@ class Scheduler:
         self._prefetching.pop(req_id, None)
         if rec is not None:
             self._drop_hit(rec)
-            self._drop_asks(rec)
+            self._shards.drop_asks(rec.queries)
 
     def take_stats(self) -> dict[str, Any]:
         """Stats since the last call, as ``PegaKVConnectorStats`` data."""
@@ -569,23 +505,12 @@ class Scheduler:
     def shutdown(self) -> None:
         for rec in self._reqs.values():
             self._drop_hit(rec)
-            self._drop_asks(rec)
-        self._release(lease for lp in self._plan.loads for lease in lp.leases)
+            self._shards.drop_asks(rec.queries)
+        self._shards.release(lease for lp in self._plan.loads for lease in lp.leases)
         self._plan.loads.clear()
+        self._shards.shutdown()
 
     def _drop_hit(self, rec: _Req) -> None:
         if rec.hit is not None:
             hit, rec.hit = rec.hit, None
-            self._release(hit.leases.values())
-
-    def _drop_asks(self, rec: _Req, kept: Container[bytes] = ()) -> None:
-        asks, rec.asks = rec.asks, {}
-        self._release(a.lease for a in asks.values() if a.lease and a.lease not in kept)
-
-    def _release(self, leases: Iterable[bytes]) -> None:
-        for lease in leases:
-            try:
-                self._rpc.release(lease)
-            except Exception:
-                # Unreleased leases expire on the server.
-                logger.warning("[PegaKVConnectorV2] lease release failed", exc_info=True)
+            self._shards.release(chain.from_iterable(hit.leases.values()))

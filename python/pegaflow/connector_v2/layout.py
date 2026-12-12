@@ -62,9 +62,12 @@ class NsSpec:
     hash_scale: int  # group block_size // vLLM hash_block_size
     layers: tuple[str, ...]
     namespace: bytes  # 32-byte digest
-    page_bytes: int  # one rank's bytes of one layer of one block: one slot
+    page_bytes: int  # bytes per registered slot on one saving rank
     num_groups: int  # slot groups of an object: one per (part, socket)
     roles: tuple[tuple[int, bool], ...]  # (group, save) of each world rank
+
+    # Physical spans of one compound slot, sorted by layer name on every rank.
+    packed_spans: tuple[tuple[str, int], ...] = ()
 
     def keys(self, block_hashes: Sequence[bytes]) -> list[bytes]:
         """32-byte object prefixes of this group's blocks."""
@@ -93,6 +96,39 @@ class Layout:
     def groups(self) -> list[sem.Group]:
         return [ns.group for ns in self.namespaces]
 
+    def for_node(self, node: int, ranks_per_node: int) -> Layout:
+        """Register just the slots held by this node, in local CUDA rank order."""
+        start = node * ranks_per_node
+        namespaces = []
+        for ns in self.namespaces:
+            groups = [g for g, _ in ns.roles[start : start + ranks_per_node]]
+            roles = _roles(groups, (0,) * ranks_per_node)
+            segment = json.dumps([len(ns.roles), start, groups, ns.page_bytes]).encode()
+            namespaces.append(
+                dataclasses.replace(
+                    ns,
+                    namespace=hashlib.sha256(ns.namespace + segment).digest(),
+                    num_groups=len(set(groups)),
+                    roles=roles,
+                )
+            )
+        return Layout(tuple(namespaces))
+
+
+def full_attention_kv_heads(vllm_config: Any) -> int | None:
+    """A model-wide head count is usable only when it also describes the draft and all layers."""
+    counts = set()
+    draft = getattr(vllm_config.speculative_config, "draft_model_config", None)
+    for model in (vllm_config.model_config, draft):
+        if model is None:
+            continue
+        counts.add(model.get_total_num_kv_heads())
+        arch = getattr(model, "model_arch_config", None)
+        for override in getattr(arch, "per_layer_overrides", None) or ():
+            if "total_num_kv_heads" in override:
+                counts.add(override["total_num_kv_heads"])
+    return counts.pop() if len(counts) == 1 else None
+
 
 def _content(spec: Any, par: Parallel, gid: int, kv_heads: int | None) -> tuple[int, ...]:
     """Per world rank, which part of a layer it holds: its head shard over TP
@@ -109,7 +145,7 @@ def _content(spec: Any, par: Parallel, gid: int, kv_heads: int | None) -> tuple[
     elif name == "MambaSpec":
         heads = 1 if getattr(spec, "tp_replicated", False) else tp
     else:
-        replicas = kv_heads if name == "FullAttentionSpec" else None
+        replicas = kv_heads if name in ("FullAttentionSpec", "AttentionSpec") else None
         heads = min(tp, getattr(spec, "max_tp_shards", None) or replicas or tp)
     if tp % heads:
         raise Unsupported(f"group {gid}: tp_size {tp} is not a multiple of {heads} shards")
@@ -214,36 +250,99 @@ def build_layout(
     gids = getattr(kv_cache_config, "prefix_cacheable_group_ids", None)
     if gids is None:
         gids = range(len(kv_cache_config.kv_cache_groups))
+    # vLLM collapses UniformTypeKVCacheSpecs to one representative on the
+    # scheduler. BLHNC tensor placement retains the actual per-layer page sizes.
+    placed_pages = {
+        name: tensor.layer_stride
+        for tensor in getattr(kv_cache_config, "kv_cache_tensors", ())
+        if getattr(kv_cache_config, "kv_cache_layout", None) == "BLHNC"
+        for name in tensor.layers
+    }
     found = []
     for gid in gids:
         kv_group = kv_cache_config.kv_cache_groups[gid]
         layers = tuple(kv_group.layer_names)
-        specs = _layer_specs(kv_group.kv_cache_spec, layers)
-        if not specs:
+        # Since vLLM 0.35 the allocation policy is stored on KVCacheGroup,
+        # independently of the per-layer physical representation.
+        if not layers:
             continue
-        groups = {_kind(s, gid, par.dcp_size) for s in specs}
-        pages = {int(s.page_size_bytes) for s in specs}
-        contents = {_content(s, par, gid, kv_heads) for s in specs}
-        if len(groups) != 1 or len(pages) != 1 or len(contents) != 1:
-            raise Unsupported(f"group {gid}: layers differ in kind, page size or rank split")
-        (group,), (page,), (content,) = groups, pages, contents
+        manager = getattr(kv_group, "manager_config", None)
+        if manager is None:
+            spec = kv_group.kv_cache_spec
+            specs = _layer_specs(spec, layers)
+            groups = {_kind(s, gid, par.dcp_size) for s in specs}
+            per_layer = getattr(spec, "kv_cache_specs", None)
+            # Older schedulers retain only the first spec in this group.
+            if placed_pages and per_layer:
+                spec = next(iter(per_layer.values()))
+        else:
+            spec = kv_group
+            per_layer = kv_group.kv_cache_specs
+            specs = [per_layer[name] for name in layers]
+            span = kv_group.block_size * (par.dcp_size if kv_group.dcp_sharded else 1)
+            policy = manager.manager_cls.__name__
+            if policy == "FullAttentionManager":
+                groups = {sem.Group(sem.FULL, span)}
+            elif policy in ("SlidingWindowManager", "DFlashSlidingWindowManager"):
+                groups = {
+                    sem.Group(
+                        sem.WINDOW,
+                        span,
+                        kv_group.sliding_window_reach,
+                        window_at_request_end=policy == "DFlashSlidingWindowManager",
+                    )
+                }
+            elif policy == "MambaManager" and manager.params.enable_prefix_caching:
+                groups = {sem.Group(sem.CHECKPOINT, span)}
+            else:
+                raise Unsupported(f"group {gid}: unsupported prefix cache manager {policy}")
+        sizes = tuple(
+            placed_pages.get(name, int(s.page_size_bytes))
+            for name, s in zip(layers, specs, strict=True)
+        )
+        if per_layer and any(
+            size != s.page_size_bytes for size, s in zip(sizes, specs, strict=True)
+        ):
+            raise Unsupported(f"group {gid}: BLHNC placement differs from per-layer page sizes")
+        pages = set(sizes)
+        model_heads = kv_heads if all(g.kind == sem.FULL for g in groups) else None
+        contents = {_content(s, par, gid, model_heads) for s in specs}
+        if len(groups) != 1 or len(contents) != 1:
+            raise Unsupported(f"group {gid}: layers differ in kind or rank split")
+        (group,), (content,) = groups, contents
+        packed_spans = ()
+        if len(pages) == 1:
+            (page,) = pages
+        else:
+            # Register one RPC slot per rank. Its spans gather all physical
+            # layers, which need not be contiguous or have the same stride.
+            if not all(name in placed_pages for name in layers):
+                raise Unsupported(f"group {gid}: mixed page sizes need BLHNC tensor placement")
+            packed_spans = tuple(sorted(zip(layers, sizes, strict=True)))
+            layers = (packed_spans[0][0],)
+            page = sum(size for _, size in packed_spans)
         bt = group.block_tokens
         hbs = hash_bs or bt
         if bt % hbs:
             raise Unsupported(f"group {gid}: block_size {bt} is not a multiple of hash {hbs}")
-        found.append((gid, kv_group, layers, group, page, content, bt // hbs))
+        found.append((gid, _spec_doc(spec), layers, group, page, content, bt // hbs, packed_spans))
     sockets = par.sockets or (0,) * par.world_size
     out: list[NsSpec] = []
-    for gid, kv_group, layers, group, page, content, hash_scale in found:
+    for gid, spec_doc, layers, group, page, content, hash_scale, packed_spans in found:
         roles = _roles(content, sockets)
-        # Content only: nothing here depends on TP, PCP or DCP.
+        # The collapsed scheduler spec and worker must identify the same bytes.
         doc = {
             **identity,
             "gid": gid,
-            "spec": _spec_doc(kv_group.kv_cache_spec),
+            "spec": spec_doc,
             "kind": [group.kind, group.block_tokens, group.window_tokens],
             "kv_cache_layout": getattr(kv_cache_config, "kv_cache_layout", None),
         }
+        if doc["kv_cache_layout"] == "BHLNC":
+            # Old writers treated interleaved layer pages as contiguous.
+            doc["page_format"] = "per-head-spans"
+        if packed_spans:
+            doc["packed_spans"] = packed_spans
         blob = json.dumps(doc, sort_keys=True, default=str).encode()
         out.append(
             NsSpec(
@@ -255,6 +354,7 @@ def build_layout(
                 page_bytes=page,
                 num_groups=max(g for g, _ in roles) + 1,
                 roles=roles,
+                packed_spans=packed_spans,
             )
         )
     out.sort(key=lambda ns: ns.group.kind != sem.FULL)

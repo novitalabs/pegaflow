@@ -7,11 +7,20 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from pegaflow.connector_v2 import semantics as sem
-from pegaflow.connector_v2.layout import Layout, NsSpec, Parallel, Unsupported, build_layout
+from pegaflow.connector_v2.layout import (
+    Layout,
+    NsSpec,
+    Parallel,
+    Unsupported,
+    build_layout,
+    full_attention_kv_heads,
+)
 from pegaflow.connector_v2.policy import Policy
 from pegaflow.connector_v2.scheduler import LoadPlan, Scheduler, StepPlan
 from pegaflow.connector_v2.worker import Region, Worker
@@ -55,6 +64,10 @@ class _Spec:
     page_size_bytes: int
     max_tp_shards: int | None = None
     num_kv_heads: int | None = None  # per TP rank, as vLLM's
+
+
+class AttentionSpec(_Spec):
+    pass
 
 
 class FullAttentionSpec(_Spec):
@@ -246,13 +259,13 @@ class Loading:
 
 
 class FakeRpc:
-    """Holds a set of (namespace, prefix) keys; leases are counters."""
+    """Track stored keys and the keys pinned by each outstanding lease."""
 
     def __init__(self, stored: set[tuple[bytes, bytes]]):
         self.stored = stored
         self.loading = 0  # answer Loading this many times first
         self.members_loading = 0  # same, for membership queries only
-        self.leases: set[bytes] = set()
+        self.leases: dict[bytes, list[tuple[bytes, bytes]]] = {}
         self.queries: list[tuple[bool, int]] = []
         self.query_ids: list[str] = []
 
@@ -272,13 +285,13 @@ class FakeRpc:
             while n < len(keys) and keys[n] in self.stored:
                 n += 1
             hits = list(range(n))
-        lease = f"lease{len(self.leases)}".encode() if hits else b""
+        lease = f"lease{len(self.queries)}".encode() if hits else b""
         if lease:
-            self.leases.add(lease)
+            self.leases[lease] = [keys[i] for i in hits]
         return query_id, Ready(len(hits), lease, [] if prefix else hits)
 
     def release(self, lease):
-        self.leases.discard(lease)
+        self.leases.pop(lease, None)
 
 
 @dataclass
@@ -300,6 +313,16 @@ def _hashes(n: int) -> list[bytes]:
 def _layout(*groups: sem.Group) -> Layout:
     nss = tuple(_ns(i, g, bytes([65 + i])) for i, g in enumerate(groups))
     return Layout(nss)
+
+
+def test_attention_only_falls_back_at_a_smaller_windows_page_boundary():
+    full, window = _layout(FULL4, sem.Group(sem.WINDOW, 2, 3)).namespaces
+    full = replace(full, hash_scale=2)
+    hashes = _hashes(4)
+    stored = {(full.namespace, key) for key in full.keys(hashes)}
+    stored.update((window.namespace, key) for key in hashes[:3])
+    scheduler = Scheduler(Layout((full, window)), FakeRpc(stored), "inst")
+    assert scheduler.get_num_new_matched_tokens(Req("r", 9, hashes), 0) == (6, True)
 
 
 def test_hit_loads_only_past_local_and_releases_unused_leases():
@@ -425,6 +448,43 @@ def test_drifted_loading_query_is_answered_then_dropped():
     assert rpc.queries == [(True, 4), (True, 4), (True, 3)] and len(rpc.leases) == 1
 
 
+def test_window_fallback_cannot_return_old_pages_after_local_prefix_grows(monkeypatch):
+    layout = _layout(FULL4, WIN)
+    hashes = _hashes(6)
+    full, window = ([(ns.namespace, h) for h in hashes] for ns in layout.namespaces)
+    stored = {*full, window[2], window[5]}
+    left, right = FakeRpc(stored), FakeRpc(stored)
+    query = left.query_object
+    pending = {}
+
+    def query_with_prefetch(instance, keys, prefix, query_id):
+        # The server returns the pages of an outstanding fetch by ID.
+        if query_id in pending:
+            keys = pending.pop(query_id)
+        elif keys == window[2:4]:
+            query_id = query_id or "fallback"
+            pending[query_id] = keys
+            return query_id, Loading()
+        return query(instance, keys, prefix, query_id)
+
+    monkeypatch.setattr(left, "query_object", query_with_prefetch)
+    scheduler = Scheduler(layout, left, "instance", [(layout, right)])
+    request = Req("r", 25, hashes)
+    try:
+        # Page 4 misses, so the first lookup falls back to window [2, 3].
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        # Five pages now live on the GPU. Both shards must supply page 5.
+        assert scheduler.get_num_new_matched_tokens(request, 20) == (4, True)
+        scheduler.update_state_after_alloc(request, (list(range(10, 16)), list(range(20, 26))), 4)
+        (load,) = scheduler.take_plan().loads
+        assert load.blocks == [(0, hashes[5], 15), (1, hashes[5], 25)]
+        for node, rpc in enumerate((left, right)):
+            pinned = [key for n, lease in load.leases if n == node for key in rpc.leases[lease]]
+            assert set(pinned) == {full[5], window[5]}
+    finally:
+        scheduler.shutdown()
+
+
 def test_block_aligned_prompt_loads_its_last_block():
     layout = _layout(FULL4)
     rpc = FakeRpc({(layout.namespaces[0].namespace, h) for h in _hashes(2)})
@@ -470,6 +530,113 @@ def test_load_failure_by_block_or_receive_stops_loading(failed, bad_blocks, load
     assert s.get_num_new_matched_tokens(req, 0) == expected
 
 
+def test_cross_node_lookup_intersects_checkpoints_and_routes_leases():
+    full, ck = _layout(FULL4, CKPT4).namespaces
+    layout = Layout(tuple(replace(ns, roles=((0, True), (0, False))) for ns in (full, ck)))
+    a, b = (layout.for_node(node, 1) for node in range(2))
+    assert a.namespaces[0].namespace != b.namespaces[0].namespace
+    assert all(
+        ns.role(0)["save"] and ns.role(0)["world_size"] == 1
+        for part in (a, b)
+        for ns in part.namespaces
+    )
+    hashes = _hashes(4)
+
+    def server(part, checkpoints):
+        return FakeRpc(
+            {(part.namespaces[0].namespace, h) for h in hashes}
+            | {(part.namespaces[1].namespace, hashes[i]) for i in checkpoints}
+        )
+
+    left, right = server(a, (0, 2)), server(b, (0, 1, 3))
+    right.stored.remove((b.namespaces[0].namespace, hashes[-1]))
+    right.members_loading = 1
+    scheduler = Scheduler(a, left, "instance", [(b, right)])
+    request = Req("r", 17, hashes)
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (4, True)
+        # The exact prefix pin survives the checkpoint Loading/retry.
+        assert left.queries == [(True, 4), (True, 3), (False, 3)]
+        scheduler.update_state_after_alloc(request, ([1, 2, 3, 4], [5, 6, 7, 8]), 4)
+        (load,) = scheduler.take_plan().loads
+        assert not load.fail and load.blocks == [(0, hashes[0], 1), (1, hashes[0], 5)]
+        assert set(load.leases) == {
+            (n, lease) for n, rpc in enumerate((left, right)) for lease in rpc.leases
+        }
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("peer_hits", [0, 2, 4], ids=["miss", "shorter-peer", "equal"])
+def test_cross_node_prefix_leases_pin_only_the_common_blocks(peer_hits):
+    layout = _layout(FULL4)
+    (full,) = layout.namespaces
+    hashes = _hashes(4)
+    keys = [(full.namespace, h) for h in hashes]
+    left, right = FakeRpc(set(keys)), FakeRpc(set(keys[:peer_hits]))
+    scheduler = Scheduler(layout, left, "instance", [(layout, right)])
+    request = Req("r", 17, hashes)
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (peer_hits * 4, bool(peer_hits))
+        expected_pins = [keys[:peer_hits]] if peer_hits else []
+        assert list(left.leases.values()) == list(right.leases.values()) == expected_pins
+        assert right.queries == [(True, 4)]
+        assert left.queries == ([(True, 4), (True, 2)] if peer_hits == 2 else [(True, 4)])
+        if peer_hits:
+            scheduler.update_state_after_alloc(request, ([1, 2, 3, 4],), peer_hits * 4)
+            (load,) = scheduler.take_plan().loads
+            assert load.leases == [(0, next(iter(left.leases))), (1, next(iter(right.leases)))]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("loading", [False, True], ids=["partial", "loading"])
+def test_failed_exact_prefix_query_releases_all_leases(monkeypatch, loading):
+    layout = _layout(FULL4)
+    (full,) = layout.namespaces
+    hashes = _hashes(4)
+    keys = [(full.namespace, h) for h in hashes]
+    first, second, shortest = (FakeRpc(set(keys[:n])) for n in (4, 3, 2))
+    query = second.query_object
+
+    def short_replacement(instance, requested, prefix, query_id):
+        if requested == keys[:2]:
+            assert list(first.leases.values()) == [keys[:2]]
+            assert list(second.leases.values()) == [keys[:3]] and query_id == ""
+            if loading:
+                second.loading = 1
+            else:
+                requested = requested[:1]
+        return query(instance, requested, prefix, query_id)
+
+    monkeypatch.setattr(second, "query_object", short_replacement)
+    scheduler = Scheduler(layout, first, "instance", [(layout, second), (layout, shortest)])
+    try:
+        assert scheduler.get_num_new_matched_tokens(Req("r", 17, hashes), 0) == (0, False)
+        assert second.queries == [(True, 4), (True, 2 if loading else 1)]
+        assert not any(server.leases for server in (first, second, shortest))
+    finally:
+        scheduler.shutdown()
+
+
+def test_checkpoint_saves_only_at_joint_resume_boundaries():
+    # A KDA checkpoint is offered on every fine page, while DCP shards MLA
+    # across eight ranks. Only every eighth checkpoint can resume a request.
+    page = 1408
+    layout = _layout(sem.Group(sem.FULL, page * 8), sem.Group(sem.CHECKPOINT, page))
+    scheduler = Scheduler(layout, FakeRpc(set()), "inst")
+    pins = []
+    scheduler.bind_pins(lambda ids: pins.extend(ids), lambda _: None)
+    hashes = _hashes(17)
+    request = Req("r", 17 * page + 1, hashes)
+    scheduler.get_num_new_matched_tokens(request, 0)
+    offers = [(1, b, b * page) for b in range(1, 18)]
+    scheduler.plan_saves([], lambda _: None, {"r": offers})
+    assert scheduler.take_plan().saves == [(1, hashes[7], 8), (1, hashes[15], 16)]
+    assert pins == [8, 16]
+
+
 def test_saves_pin_blocks_until_every_worker_saved():
     layout = _layout(FULL4, CKPT4)
     rpc = FakeRpc(set())
@@ -504,12 +671,210 @@ class _Rpc:
         self.saved.append(writes)
 
     def load_objects(self, instance_id, device_id, shm, objects, leases):
+        self.loaded_objects = objects
         self.loaded.append((len(objects), sorted(leases)))
 
 
 class _Ready:
     def synchronize(self):
         pass
+
+
+def _release_group(policy, specs, *, sharded=False, **params):
+    return SimpleNamespace(
+        manager_config=SimpleNamespace(
+            manager_cls=type(policy, (), {}), params=SimpleNamespace(**params)
+        ),
+        kv_cache_specs=specs,
+        layer_names=list(specs),
+        block_size=1408,
+        dcp_sharded=sharded,
+        sliding_window_reach=2047,
+    )
+
+
+@pytest.mark.parametrize(
+    "draft_heads,overrides,expected",
+    [(None, None, 2), (2, None, 2), (4, None, None), (None, [{"total_num_kv_heads": 1}], None)],
+)
+def test_full_attention_head_count_must_apply_to_every_layer(draft_heads, overrides, expected):
+    main = SimpleNamespace(
+        get_total_num_kv_heads=lambda: 2,
+        model_arch_config=SimpleNamespace(per_layer_overrides=overrides),
+    )
+    draft = (
+        None if draft_heads is None else SimpleNamespace(get_total_num_kv_heads=lambda: draft_heads)
+    )
+    config = SimpleNamespace(
+        model_config=main, speculative_config=SimpleNamespace(draft_model_config=draft)
+    )
+    assert full_attention_kv_heads(config) == expected
+
+
+@pytest.mark.parametrize(
+    "policy,max_shards,sockets,local_roles",
+    [
+        ("FullAttentionManager", None, (), _r(0, 0, 0, 0)),
+        ("FullAttentionManager", 4, (), _r(0, 0, 1, 1)),
+        ("SlidingWindowManager", None, (), _r(0, 1, 2, 3)),
+        # Two sockets on each node: a replicated part keeps one copy on each.
+        ("FullAttentionManager", None, (0, 0, 1, 1) * 2, _r(0, 0, 1, 1)),
+    ],
+)
+def test_release_gqa_saves_each_distinct_part_per_node(policy, max_shards, sockets, local_roles):
+    spec = AttentionSpec(1408, 16, num_kv_heads=1, max_tp_shards=max_shards)
+    full = _release_group("FullAttentionManager", {"anchor": spec}, sharded=True)
+    target = _release_group(policy, {"target": spec}, sharded=True)
+    layout = build_layout(_Config([full, target]), Parallel(8, sockets=sockets), {}, kv_heads=2)
+    assert layout.namespaces[1].num_groups == 2 * sum(save for _, save in local_roles)
+    for node in range(2):
+        ns = layout.for_node(node, 4).namespaces[1]
+        assert ns.roles == local_roles
+
+
+def test_release_manager_policy_sets_group_resume_geometry():
+    cfg = _Config(
+        [
+            _release_group(
+                "FullAttentionManager", {"mla": MLAAttentionSpec(1408, 811008)}, sharded=True
+            ),
+            _release_group(
+                "MambaManager", {"kda": MambaSpec(1408, 915456)}, enable_prefix_caching=True
+            ),
+            _release_group(
+                "DFlashSlidingWindowManager", {"draft": FullAttentionSpec(1408, 720896)}
+            ),
+        ],
+        hash_block_size=1408,
+    )
+    layout = build_layout(cfg, Parallel(8, 1, 8), {})
+    assert layout.groups == [
+        sem.Group(sem.FULL, 11264),
+        sem.Group(sem.CHECKPOINT, 1408),
+        sem.Group(sem.WINDOW, 1408, 2047, window_at_request_end=True),
+    ]
+    # With TP8/DCP8 every DCP lane holds distinct MLA bytes, including
+    # the four lanes on the second node after its slot IDs are made local.
+    mla = layout.namespaces[0]
+    assert mla.roles == tuple((lane, True) for lane in range(8))
+    halves = [layout.for_node(node, 4).namespaces[0] for node in (0, 1)]
+    assert halves[0].namespace != halves[1].namespace
+    for part in halves:
+        assert part.roles == tuple((slot, True) for slot in range(4))
+        assert part.hash_scale == 8 and part.group == mla.group
+
+
+@pytest.mark.parametrize(
+    "prompt,stored_draft,expected_hit,expected_draft",
+    [
+        (33, [], 12, []),  # The hit ends before the drafter's read window.
+        (17, [2], 12, [2]),  # Only positions [10, 12) contribute to the hit.
+        (17, [], 8, []),  # Fall back below the missing draft page.
+    ],
+)
+def test_dflash_queries_and_loads_only_the_request_tail(
+    prompt, stored_draft, expected_hit, expected_draft
+):
+    full = _release_group("FullAttentionManager", {"full": AttentionSpec(4, 16)})
+    draft = _release_group("DFlashSlidingWindowManager", {"draft": AttentionSpec(4, 16)})
+    full.block_size = draft.block_size = 4
+    draft.sliding_window_reach = 7
+    layout = build_layout(_Config([full, draft], hash_block_size=4), Parallel(), {})
+    hashes = _hashes(prompt // 4)
+    full_ns, draft_ns = layout.namespaces
+    rpc = FakeRpc(
+        {(full_ns.namespace, key) for key in hashes[:3]}
+        | {(draft_ns.namespace, hashes[i]) for i in stored_draft}
+    )
+    s = Scheduler(layout, rpc, "i")
+    req = Req("r", prompt, hashes)
+    try:
+        assert s.get_num_new_matched_tokens(req, 0) == (expected_hit, True)
+        draft_blocks = [0, 0, 3]  # vLLM leaves the earlier draft positions null.
+        s.update_state_after_alloc(req, ([1, 2, 3], draft_blocks), expected_hit)
+        (load,) = s.take_plan().loads
+        assert not load.fail
+        assert [key for i, key, _ in load.blocks if i == 1] == [hashes[i] for i in expected_draft]
+    finally:
+        s.shutdown()
+
+
+def test_mixed_pages_survive_scheduler_spec_collapse_and_round_trip():
+    mla, index = MLAAttentionSpec(4, 64), MLAAttentionSpec(4, 16)
+    group = _Group(["mla", "index"], SimpleNamespace(kv_cache_specs={"index": index, "mla": mla}))
+    cfg = _Config(
+        [group],
+        kv_cache_tensors=[
+            SimpleNamespace(layers=["mla"], layer_stride=64),
+            SimpleNamespace(layers=["index"], layer_stride=16),
+        ],
+    )
+    cfg.kv_cache_layout = "BLHNC"
+    layout = build_layout(cfg, Parallel(), {})
+    group.kv_cache_spec = index
+    assert build_layout(cfg, Parallel(), {}) == layout
+    (ns,) = layout.namespaces
+    assert ns.packed_spans == (("index", 16), ("mla", 64))
+    assert ns.role(0)["slice_bytes"] == 80
+    assert len(ns.role(0)["layer_names"]) == 1
+    rpc = _Rpc()
+    w = Worker(layout, rpc, "inst", 0, 0, lambda: _State(1), _Ready)
+    views = {"mla": Region(b"h" * 64, 4096, 320), "index": Region(b"h" * 64, 4096, 8)}
+    strides = {"mla": 256, "index": 128}
+    try:
+        with pytest.raises(Unsupported, match="layer index has no KV cache"):
+            w.register({"mla": views["mla"]}, strides, lambda t: t)
+        w.register(views, strides, lambda t: t)
+        blocks = [(0, b"k" * 32, 2)]
+        w.save(StepPlan(step=1, saves=blocks))
+        w.start(StepPlan(loads=[LoadPlan("r", [(0, b"lease")], blocks)]))
+        assert w.poll() == ({"r"}, set())
+    finally:
+        w.shutdown()
+    assert rpc.loaded_objects == rpc.saved[0]
+    assert struct.unpack("<4Q", rpc.loaded_objects[0][2]) == (264, 16, 832, 64)
+
+
+@pytest.mark.parametrize("order", ["BHLNC", "LHBNC", "BLHNC", "BLNHC", "LBHNC", "LBNHC"])
+def test_worker_round_trips_layer_views(order):
+    dims = {"B": 4, "L": 2, "H": 2, "N": 2, "C": 4}
+    raw = np.arange(128, dtype=np.uint8)
+    cache = raw.reshape([dims[d] for d in order]).transpose([order.index(d) for d in "BLHNC"])
+    views = {"a": cache[:, 0], "b": cache[:, 1]}
+
+    def share(view):
+        return Region(
+            b"h" * 64,
+            raw.nbytes,
+            view.ctypes.data - raw.ctypes.data,
+            view.shape[1],
+            view.strides[1],
+        )
+
+    layout = build_layout(_Config([_Group(["a", "b"], FullAttentionSpec(4, 16))]), Parallel(), {})
+    rpc = _Rpc()
+    w = Worker(layout, rpc, "inst", 0, 0, lambda: _State(1), _Ready)
+    key = b"k" * 32
+    try:
+        w.register(views, {name: v.strides[0] for name, v in views.items()}, share)
+        w.save(StepPlan(step=1, saves=[(0, key, 1)]))
+        w.start(StepPlan(loads=[LoadPlan("r", [(0, b"lease")], [(0, key, 2)])]))
+    finally:
+        w.shutdown()
+
+    ((_, _, saved),) = rpc.saved[0]
+    ((_, _, loaded),) = rpc.loaded_objects
+    payload = b"".join(raw[at : at + n].tobytes() for at, n in struct.iter_unpack("<QQ", saved))
+    original = cache[1].copy()
+    raw.fill(0)
+    cursor = 0
+    for at, n in struct.iter_unpack("<QQ", loaded):
+        raw[at : at + n] = np.frombuffer(payload, dtype=np.uint8, count=n, offset=cursor)
+        cursor += n
+    np.testing.assert_array_equal(cache[2], original)
+    assert not cache[[0, 1, 3]].any()
+    if order in ("BHLNC", "LHBNC"):
+        assert payload == original.tobytes()
 
 
 def test_worker_registers_one_region_and_packs_spans():
@@ -553,19 +918,19 @@ def test_worker_loads_a_step_in_one_rpc_and_fails_it_as_a_whole():
     w.register({"a": "A"}, {"a": 64}, lambda t: Region(b"h" * 64, 10_000, 0))
     step = StepPlan(
         loads=[
-            LoadPlan("r1", [b"l1"], [(0, b"x" * 32, 1)]),
-            LoadPlan("r2", [b"l2"], [(0, b"y" * 32, 2), (0, b"z" * 32, 3)]),
+            LoadPlan("r1", [(0, b"l1"), (1, b"peer")], [(0, b"x" * 32, 1)]),
+            LoadPlan("r2", [(0, b"l2")], [(0, b"y" * 32, 2), (0, b"z" * 32, 3)]),
             LoadPlan("r3", fail=True),
         ]
     )
     w.start(step)
     assert rpc.loaded == [(3, [b"l1", b"l2"])]
     assert w.poll() == ({"r1", "r2", "r3"}, {"r3"})
-    w.start(StepPlan(loads=[LoadPlan("r4", [b"l4"], [(0, b"w" * 32, 4)])]))
+    w.start(StepPlan(loads=[LoadPlan("r4", [(0, b"l4")], [(0, b"w" * 32, 4)])]))
     assert w.poll() == ({"r4"}, {"r4"})
     # A load that never completes fails once it times out.
     states.append(_State(0, ready=False))
-    w.start(StepPlan(loads=[LoadPlan("r5", [b"l5"], [(0, b"v" * 32, 5)])]))
+    w.start(StepPlan(loads=[LoadPlan("r5", [(0, b"l5")], [(0, b"v" * 32, 5)])]))
     assert w.poll() == (set(), set())
     w.LOAD_TIMEOUT_S = -1.0
     assert w.poll() == ({"r5"}, {"r5"})
@@ -583,7 +948,7 @@ def test_worker_reports_failed_loads_by_block_with_one_group():
     w.start(
         StepPlan(
             loads=[
-                LoadPlan("r1", [b"l1"], [(0, b"x" * 32, 1), (0, b"y" * 32, 2)]),
+                LoadPlan("r1", [(0, b"l1")], [(0, b"x" * 32, 1), (0, b"y" * 32, 2)]),
                 LoadPlan("r2", fail=True),  # nothing written: a failed receive
             ]
         )

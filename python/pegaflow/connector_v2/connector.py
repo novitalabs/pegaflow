@@ -27,13 +27,14 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from pegaflow.connector.common import resolve_instance_id
 from pegaflow.connector.connector_metrics import PegaKVConnectorStats, PegaPromMetrics
 
-from .layout import Parallel, Unsupported, build_layout
+from .layout import Parallel, Unsupported, build_layout, full_attention_kv_heads
 from .policy import Policy
 from .scheduler import Scheduler, StepPlan
 from .worker import Region, Worker
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -107,25 +108,53 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
             "hash_algo": getattr(cc, "prefix_caching_hash_algo", None),
         }
         extra = self._kv_transfer_config.kv_connector_extra_config or {}
-        kv_heads = mc.get_total_num_kv_heads()
-        self._layout = build_layout(kv_cache_config, par, identity, kv_heads)
+        kv_heads = full_attention_kv_heads(vllm_config)
+        nodes = getattr(pc, "nnodes_within_dp", getattr(pc, "nnodes", 1))
+        if nodes > 1:
+            identity["parallel"] = (
+                par.tp_size,
+                par.pcp_size,
+                par.dcp_size,
+                pc.cp_kv_cache_interleave_size,
+            )
+        layout = build_layout(kv_cache_config, par, identity, kv_heads)
         is_mla = getattr(mc.hf_text_config, "kv_lora_rank", None) is not None  # v1 detect_mla
-        self._policy = Policy.of(
-            self._layout.groups, is_mla, extra.get("pegaflow.transfer_backend")
-        )
+        self._policy = Policy.of(layout.groups, is_mla, extra.get("pegaflow.transfer_backend"))
+        endpoints = extra.get("pegaflow.endpoints")
+        if endpoints is None:
+            if nodes > 1:
+                raise Unsupported("multi-node TP requires pegaflow.endpoints in node-rank order")
+            host = os.environ.get("PEGAFLOW_HOST") or extra.get("pegaflow.host", "http://127.0.0.1")
+            port = os.environ.get("PEGAFLOW_PORT") or extra.get("pegaflow.port", 50055)
+            endpoints = [f"{host}:{port}"]
+        if (
+            not isinstance(endpoints, list)
+            or len(endpoints) != nodes
+            or not all(isinstance(e, str) and e for e in endpoints)
+            or len(set(endpoints)) != nodes
+            or par.world_size % nodes
+        ):
+            raise Unsupported(
+                "expected one distinct pegaflow.endpoints URL per node and equal rank counts"
+            )
+        local_size = par.world_size // nodes
+        node, local_rank = divmod(world_rank, local_size)
         if self._policy.copy_per_socket:
-            par = replace(par, sockets=_rank_sockets(par.world_size))
-            self._layout = build_layout(kv_cache_config, par, identity, kv_heads)
-        host = os.environ.get("PEGAFLOW_HOST") or extra.get("pegaflow.host", "http://127.0.0.1")
-        port = os.environ.get("PEGAFLOW_PORT") or extra.get("pegaflow.port", 50055)
-        self._rpc = EngineRpcClient(f"{host}:{port}")
+            # The scheduler sees the GPUs of its own node only, so every node
+            # is taken to place its ranks on sockets as this one does. A node
+            # that differs registers other namespaces, and the scheduler's
+            # queries to it fail as not registered.
+            par = replace(par, sockets=_rank_sockets(local_size) * nodes)
+            layout = build_layout(kv_cache_config, par, identity, kv_heads)
+        self._layout = layout.for_node(node, local_size) if nodes > 1 else layout
+        rpc = EngineRpcClient(endpoints[node])
         # As v1: vLLM already suffixes engine_id per DP rank.
         self._instance_id = resolve_instance_id(vllm_config)
         logger.info(
             "[PegaKVConnectorV2] role=%s instance=%s endpoint=%s policy=%s groups=%s",
             role.name,
             self._instance_id,
-            self._rpc.endpoint(),
+            endpoints,
             self._policy,
             [(ns.gid, ns.group, ns.num_groups, ns.roles) for ns in self._layout.namespaces],
         )
@@ -134,18 +163,23 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         self._worker: Worker | None = None
         self._pins_bound = False
         if role == KVConnectorRole.SCHEDULER:
-            self._scheduler = Scheduler(self._layout, self._rpc, self._instance_id)
-            # The server logs namespaces by their first 8 bytes in hex.
-            namespaces = ",".join(ns.namespace[:8].hex() for ns in self._layout.namespaces)
-            self._rpc.start_session_watcher(self._instance_id, namespaces)
+            peers = [
+                (layout.for_node(n, local_size), EngineRpcClient(url))
+                for n, url in enumerate(endpoints[1:], start=1)
+            ]
+            for shard, client in [(self._layout, rpc), *peers]:
+                namespaces = ",".join(ns.namespace[:8].hex() for ns in shard.namespaces)
+                client.start_session_watcher(self._instance_id, namespaces)
+            self._scheduler = Scheduler(self._layout, rpc, self._instance_id, peers)
         else:
             from pegaflow import PyLoadState
 
             self._worker = Worker(
                 self._layout,
-                self._rpc,
+                rpc,
                 self._instance_id,
-                rank=world_rank,
+                rank=local_rank,
+                node=node,
                 device_id=_server_device_id(),
                 new_load_state=PyLoadState,
                 mark_compute=_mark_compute,
@@ -153,6 +187,13 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
                 # vLLM maps failed block ids to requests with one group only.
                 block_errors=len(kv_cache_config.kv_cache_groups) == 1,
             )
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        # The server opens a legacy CUDA IPC handle for each registered region.
+        from vllm.config.kv_transfer import KVCacheAccess
+
+        return KVCacheAccess.LEGACY_IPC
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -318,7 +359,11 @@ def _share(tensor: torch.Tensor) -> Region:
     if len(handle) != 66:
         raise Unsupported(f"unexpected CUDA IPC handle of {len(handle)} bytes")
     offset = storage_offset + tensor.data_ptr() - storage.data_ptr()
-    return Region(bytes(handle[2:]), storage_offset + storage_size, offset)
+    # vLLM exposes attention pages as [block, head, state, content] views.
+    heads, head_stride = (
+        (tensor.shape[1], tensor.stride(1) * tensor.element_size()) if tensor.ndim == 4 else (1, 0)
+    )
+    return Region(bytes(handle[2:]), storage_offset + storage_size, offset, heads, head_stride)
 
 
 def _server_device_id() -> int:
@@ -335,7 +380,11 @@ def _server_device_id() -> int:
 
 def _world_rank(par: Parallel) -> int:
     """This worker's rank in its instance's TP x PCP grid."""
-    from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group, get_tp_group
+    from vllm.distributed.parallel_state import (
+        get_dcp_group,
+        get_pcp_group,
+        get_tp_group,
+    )
 
     pcp_rank = get_pcp_group().rank_in_group if par.pcp_size > 1 else 0
     rank = par.world_rank(get_tp_group().rank_in_group, pcp_rank)
@@ -347,10 +396,10 @@ def _world_rank(par: Parallel) -> int:
     return rank
 
 
-def _rank_sockets(world_size: int) -> tuple[int, ...]:
-    """CPU socket (``physical_package_id``) next to each world rank's GPU, from
-    NVML and sysfs without touching CUDA, so the scheduler and every worker
-    compute the same list. Unknown: all 0, one socket."""
+def _rank_sockets(local_size: int) -> tuple[int, ...]:
+    """CPU socket (``physical_package_id``) next to the GPU of each rank on
+    this node, from NVML and sysfs without touching CUDA, so the scheduler and
+    every worker compute the same list. Unknown: all 0, one socket."""
     from vllm.platforms import current_platform
     from vllm.third_party import pynvml
 
@@ -358,7 +407,7 @@ def _rank_sockets(world_size: int) -> tuple[int, ...]:
         pynvml.nvmlInit()
         try:
             out = []
-            for r in range(world_size):
+            for r in range(local_size):
                 gpu = current_platform.device_id_to_physical_device_id(r)
                 bus = pynvml.nvmlDeviceGetPciInfo(pynvml.nvmlDeviceGetHandleByIndex(gpu)).busId
                 out.append(_pci_socket(bus.decode() if isinstance(bus, bytes) else bus))
@@ -367,7 +416,7 @@ def _rank_sockets(world_size: int) -> tuple[int, ...]:
             pynvml.nvmlShutdown()
     except Exception:
         logger.warning("[PegaKVConnectorV2] GPU sockets unknown: one socket", exc_info=True)
-        return (0,) * world_size
+        return (0,) * local_size
 
 
 def _pci_socket(bus_id: str) -> int:

@@ -7,7 +7,8 @@ of ``block_tokens``-token blocks has one of three kinds:
   ``[0, ceil(p / bt))``.
 - ``window``: only the last ``window_tokens`` tokens are attended; it needs
   ``[(p - window_tokens) / bt, ceil(p / bt))``. For vLLM ``sliding_window = W``
-  the exact value is ``W - 1`` (plus ``extra_retained_tokens``).
+  the exact value is ``W - 1`` (plus ``extra_retained_tokens``). For DFlash draft
+  windows the lower bound is measured from the request end.
 - ``checkpoint``: block ``k - 1`` holds the state after ``k * bt`` tokens
   (Mamba ``align``); it needs ``[p / bt - 1, p / bt)``.
 
@@ -37,6 +38,7 @@ class Group:
     kind: str
     block_tokens: int
     window_tokens: int = 0  # window only
+    window_at_request_end: bool = False  # DFlash draft context KV
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -47,13 +49,15 @@ class Group:
             raise ValueError(f"window_tokens must be positive, got {self.window_tokens}")
 
 
-def needed(g: Group, p: int) -> range:
+def needed(g: Group, p: int, request_tokens: int) -> range:
     """Blocks of ``g`` a request resuming at ``p`` must hold."""
     bt = g.block_tokens
     if g.kind == FULL:
         return range(0, -(-p // bt))
     if g.kind == WINDOW:
-        return range(max(p - g.window_tokens, 0) // bt, -(-p // bt))
+        # The DFlash drafter first attends after the last target token.
+        end = request_tokens if g.window_at_request_end else p
+        return range(max(end - g.window_tokens, 0) // bt, -(-p // bt))
     n = p // bt  # checkpoint
     return range(max(n - 1, 0), n)
 
@@ -74,17 +78,20 @@ def candidates(groups: Sequence[Group], top: int, prompt_len: int) -> list[int]:
     """Resume points ``<= top`` worth trying, largest first.
 
     vLLM must compute at least the last prompt token, so ``p <= prompt_len - 1``.
-    Between two multiples of ``step_of`` an attention-only layout needs the
-    blocks of the upper one, so only the cap itself is added.
+    Checkpoints require joint boundaries. Attention alone can stop before
+    the first missing page of any group, including one with smaller pages.
     """
     step = step_of(groups)
     cap = min(top, prompt_len - 1)
     if step == 0 or cap <= 0:
         return []
-    points = list(range(cap // step * step, 0, -step))
-    if cap % step and resumable_at(groups, cap):
-        points.insert(0, cap)
-    return points
+    if any(g.kind == CHECKPOINT for g in groups):
+        return list(range(cap // step * step, 0, -step))
+    widths = {g.block_tokens for g in groups}
+    if len(widths) == 1:
+        return [cap, *range((cap - 1) // step * step, 0, -step)]
+    ends = {p for width in widths for p in range(width, cap, width)}
+    return [cap, *sorted(ends, reverse=True)]
 
 
 def resolve(
@@ -93,7 +100,7 @@ def resolve(
     """Largest legal ``p`` at which every group holds ``needed(g, p)``; 0 if none."""
     runs = [_Runs(blocks) for blocks in present]
     for p in candidates(groups, prompt_len, prompt_len):
-        if all(r.covers(needed(g, p)) for g, r in zip(groups, runs, strict=True)):
+        if all(r.covers(needed(g, p, prompt_len)) for g, r in zip(groups, runs, strict=True)):
             return p
     return 0
 
