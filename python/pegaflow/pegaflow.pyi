@@ -354,7 +354,6 @@ class EngineRpcClient:
         checkpoint_groups: list[tuple[bytes, list[bytes], int, int, int | None]],
         window_groups: list[tuple[bytes, list[bytes], int, int, int | None]],
         keep_step_tokens: int,
-        wait: bool = False,
     ) -> None:
         """RPC V2: refresh a finished request's prefix in-class from rightmost
         to leftmost and soft-demote superseded intermediate checkpoints or
@@ -364,8 +363,7 @@ class EngineRpcClient:
         with keys ordered from block 0. A draft window supplies its request-tail start block.
         Other groups leave it as None. ``keep_step_tokens=0``
         disables demotion and performs right-to-left in-class refresh only.
-        Fire-and-forget by default (``wait=False``); pass ``wait=True`` to await
-        the server response synchronously.
+        Fire-and-forget: the hint is queued and dropped if the queue is full.
         """
         ...
 

@@ -867,24 +867,16 @@ impl EngineRpcClient {
     /// RPC V2: refresh a finished request's prefix in-class from rightmost to
     /// leftmost and soft-demote superseded intermediate checkpoints / SWA blocks.
     ///
-    /// By default (`wait=False`), enqueues onto a bounded background channel and
-    /// returns immediately (fire-and-forget; drops the hint if the queue is full).
-    /// Pass `wait=True` to wait synchronously for server completion (tests/benchmarks).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "PyO3 binding mirrors the RefreshPrefix request shape"
-    )]
-    #[pyo3(signature = (instance_id, full_groups, checkpoint_groups, window_groups, keep_step_tokens, wait = false))]
+    /// Enqueues onto a bounded background channel and returns immediately
+    /// (fire-and-forget; drops the hint if the queue is full).
     fn refresh_prefix(
         &self,
-        py: Python<'_>,
         instance_id: String,
         full_groups: Vec<PyPrefixGroup>,
         checkpoint_groups: Vec<PyPrefixGroup>,
         window_groups: Vec<PyPrefixGroup>,
         keep_step_tokens: u32,
-        wait: bool,
-    ) -> PyResult<()> {
+    ) {
         let to_proto = |groups: Vec<PyPrefixGroup>| -> Vec<PrefixGroupKeys> {
             groups
                 .into_iter()
@@ -908,13 +900,6 @@ impl EngineRpcClient {
             window_groups: to_proto(window_groups),
             keep_step_tokens,
         };
-        if wait {
-            return self
-                .call(py, "refresh_prefix", |mut c| async move {
-                    Ok(c.refresh_prefix(request).await?.into_inner())
-                })
-                .and_then(|r| check_v2_status("refresh_prefix", r.status));
-        }
         if let Err(err) = self.refresh_tx.try_send(request) {
             let total_dropped = self.refresh_dropped.fetch_add(1, Ordering::Relaxed) + 1;
             let suppressed = self
@@ -932,7 +917,6 @@ impl EngineRpcClient {
                 );
             }
         }
-        Ok(())
     }
 
     /// Release a query lease.
