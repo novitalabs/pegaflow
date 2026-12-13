@@ -104,7 +104,7 @@ The external-cache replay keeps global prefix caching enabled so vLLM hashes blo
 
 Run the E2E suite with `PEGAFLOW_E2E_CONNECTOR=v2` to exercise the connector.
 
-RefreshPrefix updates cache replacement order after a request finishes its saves. Hybrid layouts retain the shallowest resident intermediate checkpoint per fixed interval, the complete tip and the SWA windows required by retained points. A regular SWA window ends at its checkpoint. A DFlash/DSpark draft window starts at the finished request’s tail and is empty for checkpoints before that tail. The byte target used to set the interval defaults to 15% (pegaflow.eviction_alpha).
+RefreshPrefix updates cache replacement order after a request finishes its saves. Hybrid layouts retain the shallowest resident intermediate checkpoint per fixed interval, the complete tip and the SWA windows required by retained points. A regular SWA window ends at its checkpoint. A DFlash/DSpark draft window starts at the finished request’s tail and is empty for checkpoints before that tail. The refresh walks retained points from right to left and, for each one, touches its SWA window, then the FULL pages back to the previous retained point, then the checkpoint, so pressure reclaim takes a checkpoint only after the FULL pages it needs. The byte target used to set the interval defaults to 15% (pegaflow.eviction_alpha).
 
 ## Known Issues and Non-goals
 

@@ -971,7 +971,7 @@ fn min_token_span(groups: &[PrefixBlockGroup]) -> Option<usize> {
         .min()
 }
 
-/// Build the interleaved right-to-left refresh sequence.
+/// Build the refresh sequence; pressure reclaim evicts in this order.
 /// Each entry is `(key, promote_if_prefix_evicted)`, where promotion is enabled
 /// only for this request's rightmost tip anchor (checkpoint and/or SWA window).
 fn build_refresh_order<'a>(
@@ -1013,7 +1013,9 @@ fn build_refresh_order<'a>(
         order.extend(fg.keys[lo..].iter().rev().map(|k| (k, false)));
     }
 
-    // Interleave right-to-left: each anchor (ckpt + SWA window) before its full segment.
+    // Right-to-left by anchor. Within one anchor the SWA window goes first, then
+    // the full segment leading to it, then the checkpoint, so a checkpoint is
+    // never evicted before the full blocks that make it usable.
     let tip_idx = keep_anchors_asc.len() - 1;
     for idx in (0..keep_anchors_asc.len()).rev() {
         let is_tip = idx == tip_idx;
@@ -1023,9 +1025,6 @@ fn build_refresh_order<'a>(
         } else {
             0
         };
-        for cg in checkpoint_groups {
-            order.push((&cg.keys[cur_t / cg.block_tokens - 1], is_tip));
-        }
         for wg in window_groups {
             let (lo, hi) = window_block_range(wg, cur_t);
             order.extend(wg.keys[lo..hi].iter().rev().map(|k| (k, is_tip)));
@@ -1038,6 +1037,9 @@ fn build_refresh_order<'a>(
                 prev_t.div_ceil(fg.block_tokens).min(hi)
             };
             order.extend(fg.keys[lo..hi].iter().rev().map(|k| (k, false)));
+        }
+        for cg in checkpoint_groups {
+            order.push((&cg.keys[cur_t / cg.block_tokens - 1], is_tip));
         }
     }
     order
@@ -1855,8 +1857,9 @@ mod tests {
             .collect();
         assert_eq!(rec, vec![full[0].clone(), ckpt[1].clone(), ckpt[3].clone()]);
 
-        // Retained order: trailing full[11], full[10], then interleaved right->left:
-        // c4(1280) -> f9..f6 -> c2(768) -> f5..f2 -> c0(256) -> f1 (f0 already evicted from reclaimable).
+        // Retained order: trailing full[11], full[10], then per anchor right->left, each
+        // full segment before its checkpoint:
+        // f9..f6 -> c4(1280) -> f5..f2 -> c2(768) -> f1 -> c0(256) (f0 already evicted from reclaimable).
         let ret: Vec<BlockKey> = cache
             .remove_lru_batch(20)
             .into_iter()
@@ -1867,18 +1870,18 @@ mod tests {
             vec![
                 full[11].clone(),
                 full[10].clone(),
-                ckpt[4].clone(),
                 full[9].clone(),
                 full[8].clone(),
                 full[7].clone(),
                 full[6].clone(),
-                ckpt[2].clone(),
+                ckpt[4].clone(),
                 full[5].clone(),
                 full[4].clone(),
                 full[3].clone(),
                 full[2].clone(),
-                ckpt[0].clone(),
+                ckpt[2].clone(),
                 full[1].clone(),
+                ckpt[0].clone(),
             ]
         );
     }
@@ -1993,6 +1996,34 @@ mod tests {
         for &b in &[1usize, 2, 3, 5, 6] {
             assert_class(&cache, &win[b], ResidentClass::Reclaimable);
         }
+
+        // Retained order per anchor, right->left: SWA window, full segment, checkpoint.
+        drop(cache.remove_lru_batch(7));
+        let ret: Vec<BlockKey> = cache
+            .remove_lru_batch(14)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let expected = [
+            (&win, 7),
+            (&full, 7),
+            (&full, 6),
+            (&full, 5),
+            (&ckpt, 7),
+            (&win, 4),
+            (&full, 4),
+            (&full, 3),
+            (&full, 2),
+            (&full, 1),
+            (&ckpt, 4),
+            (&win, 0),
+            (&full, 0),
+            (&ckpt, 0),
+        ];
+        assert_eq!(
+            ret,
+            expected.map(|(group, b): (&Vec<BlockKey>, usize)| group[b].clone())
+        );
     }
 
     #[test]
