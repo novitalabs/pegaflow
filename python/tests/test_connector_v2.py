@@ -23,6 +23,7 @@ from pegaflow.connector_v2.layout import (
 )
 from pegaflow.connector_v2.policy import Policy
 from pegaflow.connector_v2.scheduler import LoadPlan, Scheduler, StepPlan
+from pegaflow.connector_v2.tp_shards import require_registered
 from pegaflow.connector_v2.worker import Region, Worker
 
 FULL4 = sem.Group(sem.FULL, 4)
@@ -618,6 +619,22 @@ def test_failed_exact_prefix_query_releases_all_leases(monkeypatch, loading):
         assert not any(server.leases for server in (first, second, shortest))
     finally:
         scheduler.shutdown()
+
+
+def test_scheduler_start_requires_every_namespace_on_a_node():
+    layout = _layout(FULL4, CKPT4)
+    rpc = FakeRpc(set())
+    rpc.loading = 1
+    require_registered(0, layout, rpc, "inst")
+    # A probe the server answers Loading is polled to its end by its query id.
+    assert rpc.query_ids == ["", "q1", ""]
+
+    class OtherSockets:
+        def query_object(self, instance_id, keys, prefix, query_id):
+            raise ValueError("namespace 4242424242424242 is not registered")
+
+    with pytest.raises(Unsupported, match="node 1 does not serve .* cache group 0"):
+        require_registered(1, layout, OtherSockets(), "inst")
 
 
 def test_checkpoint_saves_only_at_joint_resume_boundaries():

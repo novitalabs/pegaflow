@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Container, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
 
-from .layout import Layout
+from .layout import Layout, Unsupported
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,31 @@ class QueryPass:
     def wait(self) -> None:
         if self.loading:
             raise QueryLoading
+
+
+def require_registered(node: int, layout: Layout, rpc: Any, instance_id: str) -> None:
+    """Fail unless the server of ``node`` holds every namespace of ``layout``.
+
+    The ranks of a node derive their namespaces from the CPU sockets its GPUs
+    sit on. A node unlike the scheduler's registers other namespaces, and
+    every lookup on it would fail. Asks each namespace for a key no request
+    has; a server that looks it up on SSD or peers is polled to the end (a
+    second at most), so no query is left behind."""
+    for ns in layout.namespaces:
+        query_id = ""
+        for _ in range(100):
+            try:
+                query_id, answer = rpc.query_object(
+                    instance_id, [(ns.namespace, bytes(32))], True, query_id
+                )
+            except ValueError as e:
+                raise Unsupported(
+                    f"node {node} does not serve the namespace of cache group {ns.gid}; "
+                    f"its GPUs may sit on other CPU sockets than the scheduler's node: {e}"
+                ) from e
+            if hasattr(answer, "num_hit_blocks"):
+                break
+            time.sleep(0.01)
 
 
 class TpShardQueries:

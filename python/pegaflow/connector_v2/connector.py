@@ -30,6 +30,7 @@ from pegaflow.connector.connector_metrics import PegaKVConnectorStats, PegaPromM
 from .layout import Parallel, Unsupported, build_layout, full_attention_kv_heads
 from .policy import Policy
 from .scheduler import Scheduler, StepPlan
+from .tp_shards import require_registered
 from .worker import Region, Worker
 
 if TYPE_CHECKING:
@@ -142,8 +143,8 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         if self._policy.copy_per_socket:
             # The scheduler sees the GPUs of its own node only, so every node
             # is taken to place its ranks on sockets as this one does. A node
-            # that differs registers other namespaces, and the scheduler's
-            # queries to it fail as not registered.
+            # that differs registers other namespaces: the scheduler refuses
+            # to start (``require_registered``).
             par = replace(par, sockets=_rank_sockets(local_size) * nodes)
             layout = build_layout(kv_cache_config, par, identity, kv_heads)
         self._layout = layout.for_node(node, local_size) if nodes > 1 else layout
@@ -167,7 +168,9 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
                 (layout.for_node(n, local_size), EngineRpcClient(url))
                 for n, url in enumerate(endpoints[1:], start=1)
             ]
-            for shard, client in [(self._layout, rpc), *peers]:
+            # vLLM builds the scheduler once every worker has registered.
+            for n, (shard, client) in enumerate([(self._layout, rpc), *peers]):
+                require_registered(n, shard, client, self._instance_id)
                 namespaces = ",".join(ns.namespace[:8].hex() for ns in shard.namespaces)
                 client.start_session_watcher(self._instance_id, namespaces)
             self._scheduler = Scheduler(self._layout, rpc, self._instance_id, peers)
