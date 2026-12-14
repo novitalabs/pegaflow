@@ -30,7 +30,6 @@ from pegaflow.connector.connector_metrics import PegaKVConnectorStats, PegaPromM
 from .layout import Parallel, Unsupported, build_layout, full_attention_kv_heads
 from .policy import Policy
 from .scheduler import Scheduler, StepPlan
-from .tp_shards import require_registered
 from .worker import Region, Worker
 
 if TYPE_CHECKING:
@@ -111,13 +110,6 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         extra = self._kv_transfer_config.kv_connector_extra_config or {}
         kv_heads = full_attention_kv_heads(vllm_config)
         nodes = getattr(pc, "nnodes_within_dp", getattr(pc, "nnodes", 1))
-        if nodes > 1:
-            identity["parallel"] = (
-                par.tp_size,
-                par.pcp_size,
-                par.dcp_size,
-                pc.cp_kv_cache_interleave_size,
-            )
         layout = build_layout(kv_cache_config, par, identity, kv_heads)
         is_mla = getattr(mc.hf_text_config, "kv_lora_rank", None) is not None  # v1 detect_mla
         self._policy = Policy.of(layout.groups, is_mla, extra.get("pegaflow.transfer_backend"))
@@ -141,10 +133,9 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
         local_size = par.world_size // nodes
         node, local_rank = divmod(world_rank, local_size)
         if self._policy.copy_per_socket:
-            # The scheduler sees the GPUs of its own node only, so every node
-            # is taken to place its ranks on sockets as this one does. A node
-            # that differs registers other namespaces: the scheduler refuses
-            # to start (``require_registered``).
+            # Each process reads the sockets of its own node. The scheduler
+            # takes the other nodes to place their ranks alike, which only
+            # their workers need to know: namespaces do not depend on it.
             par = replace(par, sockets=_rank_sockets(local_size) * nodes)
             layout = build_layout(kv_cache_config, par, identity, kv_heads)
         self._layout = layout.for_node(node, local_size) if nodes > 1 else layout
@@ -168,9 +159,7 @@ class PegaKVConnectorV2(KVConnectorBase_V1, SupportsHMA):
                 (layout.for_node(n, local_size), EngineRpcClient(url))
                 for n, url in enumerate(endpoints[1:], start=1)
             ]
-            # vLLM builds the scheduler once every worker has registered.
-            for n, (shard, client) in enumerate([(self._layout, rpc), *peers]):
-                require_registered(n, shard, client, self._instance_id)
+            for shard, client in [(self._layout, rpc), *peers]:
                 namespaces = ",".join(ns.namespace[:8].hex() for ns in shard.namespaces)
                 client.start_session_watcher(self._instance_id, namespaces)
             self._scheduler = Scheduler(self._layout, rpc, self._instance_id, peers)

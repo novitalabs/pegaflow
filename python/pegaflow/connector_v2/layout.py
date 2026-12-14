@@ -97,19 +97,24 @@ class Layout:
         return [ns.group for ns in self.namespaces]
 
     def for_node(self, node: int, ranks_per_node: int) -> Layout:
-        """Register just the slots held by this node, in local CUDA rank order."""
+        """Register just the slots held by this node, in local CUDA rank order.
+
+        As v1, a node's namespace is the instance's plus its place among the
+        nodes (``tp-shard-<node>-of-<nodes>``). Like the single-node digest it
+        leaves out the parallel layout and where the copies sit, so the
+        scheduler, which sees the GPUs of its own node only, names every
+        node's namespaces as their workers do."""
         start = node * ranks_per_node
         namespaces = []
         for ns in self.namespaces:
             groups = [g for g, _ in ns.roles[start : start + ranks_per_node]]
-            roles = _roles(groups, (0,) * ranks_per_node)
-            segment = json.dumps([len(ns.roles), start, groups, ns.page_bytes]).encode()
+            shard = f":tp-shard-{node}-of-{len(ns.roles) // ranks_per_node}".encode()
             namespaces.append(
                 dataclasses.replace(
                     ns,
-                    namespace=hashlib.sha256(ns.namespace + segment).digest(),
+                    namespace=hashlib.sha256(ns.namespace + shard).digest(),
                     num_groups=len(set(groups)),
-                    roles=roles,
+                    roles=_roles(groups, (0,) * ranks_per_node),
                 )
             )
         return Layout(tuple(namespaces))

@@ -23,7 +23,6 @@ from pegaflow.connector_v2.layout import (
 )
 from pegaflow.connector_v2.policy import Policy
 from pegaflow.connector_v2.scheduler import LoadPlan, Scheduler, StepPlan
-from pegaflow.connector_v2.tp_shards import require_registered
 from pegaflow.connector_v2.worker import Region, Worker
 
 FULL4 = sem.Group(sem.FULL, 4)
@@ -621,22 +620,6 @@ def test_failed_exact_prefix_query_releases_all_leases(monkeypatch, loading):
         scheduler.shutdown()
 
 
-def test_scheduler_start_requires_every_namespace_on_a_node():
-    layout = _layout(FULL4, CKPT4)
-    rpc = FakeRpc(set())
-    rpc.loading = 1
-    require_registered(0, layout, rpc, "inst")
-    # A probe the server answers Loading is polled to its end by its query id.
-    assert rpc.query_ids == ["", "q1", ""]
-
-    class OtherSockets:
-        def query_object(self, instance_id, keys, prefix, query_id):
-            raise ValueError("namespace 4242424242424242 is not registered")
-
-    with pytest.raises(Unsupported, match="node 1 does not serve .* cache group 0"):
-        require_registered(1, layout, OtherSockets(), "inst")
-
-
 def test_checkpoint_saves_only_at_joint_resume_boundaries():
     # A KDA checkpoint is offered on every fine page, while DCP shards MLA
     # across eight ranks. Only every eighth checkpoint can resume a request.
@@ -767,9 +750,13 @@ def test_release_gqa_saves_each_distinct_part_per_node(policy, max_shards, socke
     target = _release_group(policy, {"target": spec}, sharded=True)
     layout = build_layout(_Config([full, target]), Parallel(8, sockets=sockets), {}, kv_heads=2)
     assert layout.namespaces[1].num_groups == 2 * sum(save for _, save in local_roles)
+    one_socket = build_layout(_Config([full, target]), Parallel(8), {}, kv_heads=2)
     for node in range(2):
         ns = layout.for_node(node, 4).namespaces[1]
         assert ns.roles == local_roles
+        # The scheduler sees its own node's sockets only: a node's namespace
+        # must not depend on where that node keeps its copies.
+        assert ns.namespace == one_socket.for_node(node, 4).namespaces[1].namespace
 
 
 def test_release_manager_policy_sets_group_resume_geometry():
