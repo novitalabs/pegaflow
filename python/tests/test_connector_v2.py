@@ -254,8 +254,9 @@ class Ready:
     hit_positions: list[int] = field(default_factory=list)
 
 
+@dataclass
 class Loading:
-    pass
+    planned_hit_blocks: int | None = None
 
 
 class FakeRpc:
@@ -264,31 +265,40 @@ class FakeRpc:
     def __init__(self, stored: set[tuple[bytes, bytes]]):
         self.stored = stored
         self.loading = 0  # answer Loading this many times first
+        self.planned: int | None = None  # hits a Loading prefix query plans
         self.members_loading = 0  # same, for membership queries only
         self.leases: dict[bytes, list[tuple[bytes, bytes]]] = {}
         self.queries: list[tuple[bool, int]] = []
         self.query_ids: list[str] = []
 
-    def query_object(self, instance_id, keys, prefix, query_id):
+    def query_object(self, instance_id, keys, prefix, query_id, candidates=None):
         self.queries.append((prefix, len(keys)))
         self.query_ids.append(query_id)
         query_id = query_id or f"q{len(self.query_ids)}"
         if self.loading:
             self.loading -= 1
-            return query_id, Loading()
+            return query_id, Loading(self.planned if prefix else None)
         if not prefix and self.members_loading:
             self.members_loading -= 1
             return query_id, Loading()
-        hits = [i for i, k in enumerate(keys) if k in self.stored]
+        held = []
+        positions = []
         if prefix:
-            n = 0
-            while n < len(keys) and keys[n] in self.stored:
-                n += 1
-            hits = list(range(n))
-        lease = f"lease{len(self.queries)}".encode() if hits else b""
+            for key in keys:
+                if key not in self.stored:
+                    break
+                held.append(key)
+        else:
+            for i, ranges in enumerate(candidates):
+                column = [k for start, end in ranges for k in keys[start:end]]
+                if all(key in self.stored for key in column):
+                    positions = [i]
+                    held = column
+                    break
+        lease = f"lease{len(self.queries)}".encode() if held else b""
         if lease:
-            self.leases[lease] = [keys[i] for i in hits]
-        return query_id, Ready(len(hits), lease, [] if prefix else hits)
+            self.leases[lease] = held
+        return query_id, Ready(len(held), lease, positions)
 
     def release(self, lease):
         self.leases.pop(lease, None)
@@ -349,7 +359,7 @@ def test_hit_loads_only_past_local_and_releases_unused_leases():
     assert loaded == [(0, 12), (0, 13), (0, 14), (1, 23), (1, 24)]
 
 
-def test_window_with_a_hole_asks_again_below_it():
+def test_window_with_a_hole_selects_a_complete_lower_window():
     layout = _layout(FULL4, WIN)
     full, win = layout.namespaces
     hashes = _hashes(6)
@@ -359,9 +369,60 @@ def test_window_with_a_hole_asks_again_below_it():
     rpc = FakeRpc(stored)
     s = Scheduler(layout, rpc, "inst")
     assert s.get_num_new_matched_tokens(Req("r", 25, hashes), 0) == (12, True)
-    # Block 3 of the top window [3, 5) misses: ask again at 12, the highest
-    # point whose window ends at or below block 3.
-    assert rpc.queries == [(True, 6), (True, 2), (True, 2)] and len(rpc.leases) == 2
+    assert rpc.queries == [(True, 6), (False, 5)] and len(rpc.leases) == 2
+
+
+def test_long_sliding_window_sends_each_page_once():
+    groups = _layout(sem.Group(sem.FULL, 16), sem.Group(sem.WINDOW, 16, 4095))
+    pages = 8192
+    hashes = [i.to_bytes(32, "big") for i in range(pages)]
+    rpc = FakeRpc({(ns.namespace, h) for ns in groups.namespaces for h in hashes})
+    scheduler = Scheduler(groups, rpc, "inst")
+    assert scheduler.get_num_new_matched_tokens(Req("long", 16 * pages + 1, hashes), 0) == (
+        16 * pages,
+        True,
+    )
+    assert rpc.queries == [(True, pages), (False, pages)]
+
+
+@pytest.mark.parametrize("peer_has_draft,outcome", [(True, "realigned_hit"), (False, "same_hit")])
+def test_cross_node_empty_draft_column_is_a_hit(peer_has_draft, outcome, caplog):
+    layout = _layout(FULL4, sem.Group(sem.WINDOW, 4, 7, window_at_request_end=True))
+    full, draft = layout.namespaces
+    hashes = _hashes(4)
+    stored = {(full.namespace, key) for key in hashes[:3]}
+    left, right = (
+        FakeRpc(stored),
+        FakeRpc(stored | ({(draft.namespace, hashes[2])} if peer_has_draft else set())),
+    )
+    scheduler = Scheduler(layout, left, "two", [(layout, right)])
+    try:
+        with caplog.at_level("INFO"):
+            # The peer's deeper point needs a draft page the first node lacks.
+            # The point both can resume from needs none.
+            assert scheduler.get_num_new_matched_tokens(Req("two", 17, hashes), 0) == (8, True)
+        assert f"outcome={outcome}" in caplog.text
+    finally:
+        scheduler.shutdown()
+
+
+def test_missing_draft_hashes_before_request_tail_do_not_cap_full_hit():
+    full, draft = _layout(FULL4, sem.Group(sem.WINDOW, 8, 7, window_at_request_end=True)).namespaces
+    hashes = _hashes(1)
+    rpc = FakeRpc({(full.namespace, hashes[0])})
+    scheduler = Scheduler(Layout((full, replace(draft, hash_scale=2))), rpc, "tail")
+    assert scheduler.get_num_new_matched_tokens(Req("tail", 33, hashes), 0) == (4, True)
+
+
+def test_window_queries_only_endpoints_with_hashes_in_every_group():
+    layout = _layout(FULL4, sem.Group(sem.WINDOW, 8, 7))
+    full, window = layout.namespaces
+    window = replace(window, hash_scale=2)
+    hashes = _hashes(3)
+    rpc = FakeRpc({(full.namespace, h) for h in hashes} | {(window.namespace, hashes[1])})
+    scheduler = Scheduler(Layout((full, window)), rpc, "inst")
+    # The partial second window page has no key. The first page can resume at 8.
+    assert scheduler.get_num_new_matched_tokens(Req("r", 12, hashes), 0) == (8, True)
 
 
 @pytest.mark.parametrize("ckpt_block,expected", [(3, 16), (0, 4)], ids=["near-top", "deep"])
@@ -392,10 +453,9 @@ def test_checkpoint_namespaces_resume_where_every_one_holds_a_state():
     rpc = FakeRpc(stored)
     s = Scheduler(layout, rpc, "inst")
     assert s.get_num_new_matched_tokens(Req("r", 25, hashes), 0) == (8, True)
-    # After the prefix (top = 20), one membership ask each over the points
-    # up to 20 only; 8 is the highest point both hold.
-    assert rpc.queries == [(True, 6), (False, 5), (False, 5)]
-    assert len(rpc.leases) == 3
+    # One joint query leases the only point held by both checkpoint namespaces.
+    assert rpc.queries == [(True, 6), (False, 10)]
+    assert len(rpc.leases) == 2
 
 
 def test_loading_polls_only_what_is_still_loading():
@@ -420,6 +480,44 @@ def test_loading_polls_only_what_is_still_loading():
     assert stats["prefetch_blocks"] == [5] and "pending_prefetches" not in stats
 
 
+@pytest.mark.parametrize(
+    "planned,full_blocks,points,expected,member_queries,requeries",
+    [
+        (5, 5, [20, 8], (20, True), 1, 0),
+        (5, 4, [8], (8, True), 1, 0),
+        (5, 4, [20, 8], (8, True), 2, 1),
+        (5, 4, [], (0, False), 1, 0),
+        (3, 5, [20], (20, True), 2, 0),
+    ],
+    ids=["as-planned", "point-in-shorter-prefix", "point-past-prefix", "no-point", "longer"],
+)
+def test_planned_prefix_asks_for_its_checkpoint_while_it_loads(
+    planned, full_blocks, points, expected, member_queries, requeries
+):
+    layout = _layout(FULL4, CKPT4)
+    full, ckpt = layout.namespaces
+    hashes = _hashes(6)
+    stored = {(full.namespace, h) for h in hashes[:full_blocks]}
+    stored |= {(ckpt.namespace, hashes[p // 4 - 1]) for p in points}
+    rpc = FakeRpc(stored)
+    rpc.loading, rpc.planned = 1, planned
+    s = Scheduler(layout, rpc, "inst")
+    req = Req("r", 25, hashes)
+    # The checkpoint is asked for at the planned end in the step that learns
+    # it, long before the fetch ends.
+    assert s.get_num_new_matched_tokens(req, 0) == (None, False)
+    assert rpc.queries[1][0] is False
+    # That answer stands when its point lies in the prefix the fetch stored.
+    # Only a point past it, or a prefix longer than planned without one, asks
+    # again; the first is the wasted query the stats count.
+    assert s.get_num_new_matched_tokens(req, 0) == expected
+    assert [prefix for prefix, _ in rpc.queries].count(False) == member_queries
+    stats = s.take_stats()
+    assert stats["early_member_query_count"] == 1
+    assert stats.get("early_member_requery_count", 0) == requeries
+    assert len(rpc.leases) == (2 if expected[1] else 0)
+
+
 def test_loading_namespaces_of_a_pass_wait_together():
     layout = _layout(FULL4, CKPT4, CKPT4, CKPT4)
     hashes = _hashes(6)
@@ -427,10 +525,10 @@ def test_loading_namespaces_of_a_pass_wait_together():
     stored = {(full.namespace, h) for h in hashes[:5]}
     stored |= {(ns.namespace, hashes[3]) for ns in layout.namespaces[1:]}
     rpc = FakeRpc(stored)
-    rpc.members_loading = 3  # each checkpoint namespace starts a fetch
+    rpc.members_loading = 1
     s = Scheduler(layout, rpc, "inst")
     req = Req("r", 25, hashes)
-    # All three fetches start in one step, so the hit comes one step later.
+    # A single member query covers all three checkpoint namespaces.
     assert s.get_num_new_matched_tokens(req, 0) == (None, False)
     assert s.get_num_new_matched_tokens(req, 0) == (16, True)
 
@@ -457,21 +555,21 @@ def test_window_fallback_cannot_return_old_pages_after_local_prefix_grows(monkey
     query = left.query_object
     pending = {}
 
-    def query_with_prefetch(instance, keys, prefix, query_id):
+    def query_with_prefetch(instance, keys, prefix, query_id, candidates=None):
         # The server returns the pages of an outstanding fetch by ID.
         if query_id in pending:
-            keys = pending.pop(query_id)
-        elif keys == window[2:4]:
+            keys, candidates = pending.pop(query_id)
+        elif not prefix and not query_id and len(keys) > 1:
             query_id = query_id or "fallback"
-            pending[query_id] = keys
+            pending[query_id] = keys, candidates
             return query_id, Loading()
-        return query(instance, keys, prefix, query_id)
+        return query(instance, keys, prefix, query_id, candidates)
 
     monkeypatch.setattr(left, "query_object", query_with_prefetch)
     scheduler = Scheduler(layout, left, "instance", [(layout, right)])
     request = Req("r", 25, hashes)
     try:
-        # Page 4 misses, so the first lookup falls back to window [2, 3].
+        # The member query remains in flight while the GPU prefix grows.
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
         # Five pages now live on the GPU. Both shards must supply page 5.
         assert scheduler.get_num_new_matched_tokens(request, 20) == (4, True)
@@ -530,7 +628,18 @@ def test_load_failure_by_block_or_receive_stops_loading(failed, bad_blocks, load
     assert s.get_num_new_matched_tokens(req, 0) == expected
 
 
-def test_cross_node_lookup_intersects_checkpoints_and_routes_leases():
+@pytest.mark.parametrize(
+    "local,peer,expected,outcome",
+    [
+        ((0, 2), (0, 2, 3), 12, "same_hit"),
+        # The nodes answer with different points: the one that answered the
+        # deeper point is asked once for the other node's point.
+        ((0, 1, 2), (0, 1, 3), 8, "realigned_hit"),
+        ((0, 2), (0, 1, 3), 0, "different_positive"),
+        ((0, 2), (), 0, "one_miss"),
+    ],
+)
+def test_cross_node_lookup_routes_only_matching_endpoints(local, peer, expected, outcome, caplog):
     full, ck = _layout(FULL4, CKPT4).namespaces
     layout = Layout(tuple(replace(ns, roles=((0, True), (0, False))) for ns in (full, ck)))
     a, b = (layout.for_node(node, 1) for node in range(2))
@@ -548,19 +657,27 @@ def test_cross_node_lookup_intersects_checkpoints_and_routes_leases():
             | {(part.namespaces[1].namespace, hashes[i]) for i in checkpoints}
         )
 
-    left, right = server(a, (0, 2)), server(b, (0, 1, 3))
+    left, right = server(a, local), server(b, peer)
     right.stored.remove((b.namespaces[0].namespace, hashes[-1]))
     right.members_loading = 1
     scheduler = Scheduler(a, left, "instance", [(b, right)])
     request = Req("r", 17, hashes)
     try:
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (4, True)
-        # The exact prefix pin survives the checkpoint Loading/retry.
-        assert left.queries == [(True, 4), (True, 3), (False, 3)]
-        scheduler.update_state_after_alloc(request, ([1, 2, 3, 4], [5, 6, 7, 8]), 4)
+        with caplog.at_level("INFO"):
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, bool(expected))
+        assert f"outcome={outcome}" in caplog.text
+        realigned = outcome in ("realigned_hit", "different_positive")
+        assert left.queries == [(True, 4), (False, 3)] + [(False, 1)] * realigned
+        if not expected:
+            assert not left.leases and not right.leases
+            return
+        scheduler.update_state_after_alloc(request, ([1, 2, 3, 4], [5, 6, 7, 8]), expected)
         (load,) = scheduler.take_plan().loads
-        assert not load.fail and load.blocks == [(0, hashes[0], 1), (1, hashes[0], 5)]
+        pages = expected // 4
+        assert not load.fail and load.blocks == [(0, hashes[i], i + 1) for i in range(pages)] + [
+            (1, hashes[pages - 1], 4 + pages)
+        ]
         assert set(load.leases) == {
             (n, lease) for n, rpc in enumerate((left, right)) for lease in rpc.leases
         }
@@ -569,7 +686,7 @@ def test_cross_node_lookup_intersects_checkpoints_and_routes_leases():
 
 
 @pytest.mark.parametrize("peer_hits", [0, 2, 4], ids=["miss", "shorter-peer", "equal"])
-def test_cross_node_prefix_leases_pin_only_the_common_blocks(peer_hits):
+def test_cross_node_load_uses_only_the_common_prefix(peer_hits):
     layout = _layout(FULL4)
     (full,) = layout.namespaces
     hashes = _hashes(4)
@@ -580,42 +697,14 @@ def test_cross_node_prefix_leases_pin_only_the_common_blocks(peer_hits):
     try:
         assert scheduler.get_num_new_matched_tokens(request, 0) == (peer_hits * 4, bool(peer_hits))
         expected_pins = [keys[:peer_hits]] if peer_hits else []
-        assert list(left.leases.values()) == list(right.leases.values()) == expected_pins
+        assert list(right.leases.values()) == expected_pins
+        assert list(left.leases.values()) == ([keys] if peer_hits else [])
         assert right.queries == [(True, 4)]
-        assert left.queries == ([(True, 4), (True, 2)] if peer_hits == 2 else [(True, 4)])
+        assert left.queries == [(True, 4)]
         if peer_hits:
             scheduler.update_state_after_alloc(request, ([1, 2, 3, 4],), peer_hits * 4)
             (load,) = scheduler.take_plan().loads
             assert load.leases == [(0, next(iter(left.leases))), (1, next(iter(right.leases)))]
-    finally:
-        scheduler.shutdown()
-
-
-@pytest.mark.parametrize("loading", [False, True], ids=["partial", "loading"])
-def test_failed_exact_prefix_query_releases_all_leases(monkeypatch, loading):
-    layout = _layout(FULL4)
-    (full,) = layout.namespaces
-    hashes = _hashes(4)
-    keys = [(full.namespace, h) for h in hashes]
-    first, second, shortest = (FakeRpc(set(keys[:n])) for n in (4, 3, 2))
-    query = second.query_object
-
-    def short_replacement(instance, requested, prefix, query_id):
-        if requested == keys[:2]:
-            assert list(first.leases.values()) == [keys[:2]]
-            assert list(second.leases.values()) == [keys[:3]] and query_id == ""
-            if loading:
-                second.loading = 1
-            else:
-                requested = requested[:1]
-        return query(instance, requested, prefix, query_id)
-
-    monkeypatch.setattr(second, "query_object", short_replacement)
-    scheduler = Scheduler(layout, first, "instance", [(layout, second), (layout, shortest)])
-    try:
-        assert scheduler.get_num_new_matched_tokens(Req("r", 17, hashes), 0) == (0, False)
-        assert second.queries == [(True, 4), (True, 2 if loading else 1)]
-        assert not any(server.leases for server in (first, second, shortest))
     finally:
         scheduler.shutdown()
 

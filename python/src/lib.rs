@@ -6,7 +6,7 @@ use pegaflow_proto::proto::engine::{
     QueryObjectRequest, QueryRequest, RegisterContextRequest, RegisterContextV2, ReleaseRequest,
     ResponseStatus, SaveLayer, SaveObjectsRequest, SaveRequest, SessionEvent, SessionRequest,
     ShutdownRequest, TransferMode, UnregisterRequest, engine_client::EngineClient,
-    load_block_target, query_object_response, query_response,
+    load_block_target, query_object_request, query_object_response, query_response,
 };
 use pyo3::{
     create_exception,
@@ -164,17 +164,26 @@ fn u64_to_usize(value: u64, field: &str) -> PyResult<usize> {
 }
 
 #[pyclass(frozen)]
-struct QueryLoading {}
+struct QueryLoading {
+    /// Object prefix queries: leading keys the running fetch should end with,
+    /// set from the poll that finds the fetch planned.
+    #[pyo3(get)]
+    planned_hit_blocks: Option<usize>,
+}
 
 #[pymethods]
 impl QueryLoading {
     #[new]
-    fn new() -> Self {
-        Self {}
+    #[pyo3(signature = (planned_hit_blocks=None))]
+    fn new(planned_hit_blocks: Option<usize>) -> Self {
+        Self { planned_hit_blocks }
     }
 
     fn __repr__(&self) -> String {
-        "QueryLoading()".to_string()
+        match self.planned_hit_blocks {
+            Some(blocks) => format!("QueryLoading(planned_hit_blocks={blocks})"),
+            None => "QueryLoading()".to_string(),
+        }
     }
 }
 
@@ -213,7 +222,8 @@ struct QueryReady {
     lease: PyQueryLease,
     /// Membership queries (group_id > 0) only: indices into the queried
     /// block_hashes whose block is cached; lease block i corresponds to
-    /// query position hit_positions[i]. Empty for prefix queries.
+    /// query position hit_positions[i]. V2 members return the selected column index.
+    /// Empty for prefix queries.
     #[pyo3(get)]
     hit_positions: Vec<u32>,
 }
@@ -592,7 +602,7 @@ impl EngineRpcClient {
 
         Python::attach(|py| match response.outcome {
             Some(query_response::Outcome::Loading(_)) => {
-                Py::new(py, QueryLoading {}).map(|obj| obj.into_any())
+                Py::new(py, QueryLoading::new(None)).map(|obj| obj.into_any())
             }
             Some(query_response::Outcome::Ready(ready)) => Py::new(
                 py,
@@ -684,26 +694,8 @@ impl EngineRpcClient {
         .and_then(|r| check_v2_status("save_objects", r.status))
     }
 
-    /// RPC V2: look up objects of one namespace.
-    ///
-    /// `prefix_search=True` counts consecutive hits from `keys[0]`;
-    /// `False` reports every hit position and fetches misses from SSD and
-    /// peers first. While fetching the answer is `QueryLoading`; poll with
-    /// the returned query id and the same keys.
-    ///
-    /// Args:
-    ///     instance_id: Model instance ID
-    ///     keys: `(namespace, prefix)` pairs, all of one namespace
-    ///     prefix_search: Leading hits (True) or every key held anywhere,
-    ///         fetching the misses first (False)
-    ///     query_id: Id of the query being polled; empty for a new one
-    ///
-    /// Returns:
-    ///     `(query_id, QueryLoading | QueryReady)`
-    ///
-    /// Raises:
-    ///     ValueError: If the server rejects the query.
-    #[pyo3(signature = (instance_id, keys, prefix_search, query_id = String::new()))]
+    /// Query a FULL prefix or the deepest complete member column.
+    #[pyo3(signature = (instance_id, keys, prefix_search, query_id = String::new(), candidates=None))]
     fn query_object(
         &self,
         py: Python<'_>,
@@ -711,10 +703,24 @@ impl EngineRpcClient {
         keys: Vec<PyObjectKey>,
         prefix_search: bool,
         query_id: String,
+        candidates: Option<Vec<Vec<(u32, u32)>>>,
     ) -> PyResult<(String, Py<PyAny>)> {
         let request = QueryObjectRequest {
             instance_id,
             keys: keys.into_iter().map(object_key).collect(),
+            candidates: candidates
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ranges| query_object_request::Candidate {
+                    ranges: ranges
+                        .into_iter()
+                        .map(|(start, end)| query_object_request::candidate::KeyRange {
+                            start,
+                            end,
+                        })
+                        .collect(),
+                })
+                .collect(),
             prefix_search,
             query_id,
         };
@@ -723,8 +729,12 @@ impl EngineRpcClient {
         })?;
         check_v2_status("query_object", resp.status)?;
         let outcome = match resp.outcome {
-            Some(query_object_response::Outcome::Loading(_)) => {
-                Py::new(py, QueryLoading {})?.into_any()
+            Some(query_object_response::Outcome::Loading(loading)) => {
+                let planned = loading
+                    .planned_hit_blocks
+                    .map(|blocks| u64_to_usize(blocks, "planned_hit_blocks"))
+                    .transpose()?;
+                Py::new(py, QueryLoading::new(planned))?.into_any()
             }
             Some(query_object_response::Outcome::Ready(ready)) => Py::new(
                 py,

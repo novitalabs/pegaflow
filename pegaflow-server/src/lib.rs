@@ -153,6 +153,10 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub blockwise_alloc: bool,
 
+    /// Maximum resident bytes evicted in one V2 pressure reclaim pass.
+    #[arg(long, default_value_t = pegaflow_core::DEFAULT_RECLAIM_BATCH_BYTES as usize, value_parser = parse_memory_size)]
+    pub max_reclaim_bytes: usize,
+
     /// RDMA NIC names for inter-node transfer (e.g. --nics mlx5_0,mlx5_1 or --nics mlx5_0 mlx5_1).
     /// When set, pinned memory is registered for RDMA access on these NICs.
     #[arg(long, value_delimiter = ',', value_parser = parse_nic_name, num_args = 1..)]
@@ -590,6 +594,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         rdma_qps_per_peer: cli.qps_per_peer,
         enable_numa_affinity: !cli.disable_numa_affinity,
         blockwise_alloc: cli.blockwise_alloc,
+        max_reclaim_bytes: cli.max_reclaim_bytes as u64,
         transfer_lock_timeout: Duration::from_secs(cli.transfer_lock_timeout_secs),
         metaserver_addr: cli.metaserver_addr.clone(),
         advertise_addr,

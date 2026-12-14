@@ -140,7 +140,11 @@ message QueryResponse {
   }
 }
 
-message QueryLoading {}
+message QueryLoading {
+  // Object prefix queries: leading keys the running fetch should end with,
+  // set from the poll that finds the fetch planned. The Ready answer can differ.
+  optional uint64 planned_hit_blocks = 1;
+}
 
 message QueryReady {
   // Prefix query (group_id = 0): number of leading hit blocks.
@@ -154,6 +158,8 @@ message QueryReady {
   // to query position hit_positions[i]. Position-aligned so hybrid callers
   // can pick e.g. the rightmost recurrent checkpoint within the attention
   // prefix without a second round trip.
+  // V2 membership returns indices into keys when candidates is empty. With
+  // candidates, it returns the index of the selected candidate, if any.
   repeated uint32 hit_positions = 3;
 }
 
@@ -351,15 +357,24 @@ message SaveObjectsResponse {
 
 message QueryObjectRequest {
   string instance_id = 1;
-  // One namespace, in order: prefix queries count from keys[0], membership
-  // queries answer indexes into this list.
   repeated ObjectKey keys = 2;
-  // True: the leading keys held. False: every key held in memory, on SSD or
-  // at a peer; the misses found elsewhere are fetched first.
+  // True: count leading keys of one namespace. False: query members.
   bool prefix_search = 3;
-  // Optional; the server generates one when empty. Poll a Loading answer
-  // with the same query_id and keys.
+  // Poll a Loading answer with the same id, keys and candidates.
   string query_id = 4;
+
+  message Candidate {
+    message KeyRange {
+      // Half-open interval in QueryObjectRequest.keys.
+      uint32 start = 1;
+      uint32 end = 2;
+    }
+    // All referenced keys are required together. Ranges are ordered and disjoint.
+    repeated KeyRange ranges = 1;
+  }
+  // Deepest recovery point first. With candidates, hit_positions identifies
+  // the selected candidate. Without candidates it identifies individual keys.
+  repeated Candidate candidates = 5;
 }
 
 message QueryObjectResponse {
