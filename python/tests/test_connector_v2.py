@@ -637,6 +637,29 @@ def test_checkpoint_saves_only_at_joint_resume_boundaries():
     assert pins == [8, 16]
 
 
+@pytest.mark.parametrize(
+    "attention_pages,stored_attention_blocks,expected",
+    [(8, 0, 16), (8, 1, 8), (1, 0, 0)],
+    ids=["dcp8-last-resume-point", "dcp8-stored-prefix-first", "dcp1-vllm-keeps-it"],
+)
+def test_coarse_resume_points_ask_vllm_for_the_last_one(
+    attention_pages, stored_attention_blocks, expected
+):
+    # vLLM keeps the state near the prompt end on a KDA page. Under DCP8 that
+    # is rarely a resume point, so the request asks for its own last one,
+    # unless a stored attention prefix without its state is there to mark.
+    page = 1408
+    layout = _layout(sem.Group(sem.FULL, page * attention_pages), sem.Group(sem.CHECKPOINT, page))
+    hashes = _hashes(17)
+    stored = {(layout.namespaces[0].namespace, h) for h in hashes[:stored_attention_blocks]}
+    request = Req("r", 17 * page + 1, hashes)
+    assert Scheduler(layout, FakeRpc(stored), "inst").get_num_new_matched_tokens(request, 0) == (
+        0,
+        False,
+    )
+    assert request.shared_prefix_boundary == expected * page
+
+
 def test_saves_pin_blocks_until_every_worker_saved():
     layout = _layout(FULL4, CKPT4)
     rpc = FakeRpc(set())

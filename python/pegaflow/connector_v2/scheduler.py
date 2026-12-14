@@ -116,6 +116,11 @@ class Scheduler:
         self._reported_pinned: int | None = None
         self._resume_step = sem.step_of(layout.groups)
         self._has_checkpoint = any(ns.group.kind == sem.CHECKPOINT for ns in layout.namespaces)
+        # Resume points coarser than a checkpoint group's pages (DCP widens
+        # the attention pages): see ``_hint_junction``.
+        self._hint_last_resume = any(
+            g.kind == sem.CHECKPOINT and g.block_tokens < self._resume_step for g in layout.groups
+        )
         self._prefetching: dict[str, float] = {}  # req id -> first Loading answer
         self._stats: dict[str, Any] = {}
 
@@ -317,10 +322,18 @@ class Scheduler:
         point, ask vLLM to end a prefill chunk at its end
         (``Request.shared_prefix_boundary``). vLLM then commits the checkpoint
         state there and offers it for saving, so the next request sharing the
-        prefix resumes from its end instead of an earlier checkpoint."""
+        prefix resumes from its end instead of an earlier checkpoint.
+
+        vLLM keeps the state near the end of a prompt on a checkpoint page of
+        its own choice. Where resume points are coarser than those pages, that
+        state is rarely on one, so a request with no stored prefix to mark asks
+        for its own last resume point: its next turn resumes there."""
         if not hasattr(request, "shared_prefix_boundary"):
             return
-        if resumable < junction < request.num_tokens and junction > request.shared_prefix_boundary:
+        n_tokens = request.num_tokens
+        if self._hint_last_resume and not resumable < junction < n_tokens:
+            junction = (n_tokens - 1) // self._resume_step * self._resume_step
+        if resumable < junction < n_tokens and junction > request.shared_prefix_boundary:
             request.shared_prefix_boundary = junction
 
     def _wanted(self, hit: _Hit, p: int) -> dict[int, list[int]] | None:
