@@ -64,13 +64,11 @@ PegaFlow exposes the following metrics for monitoring KV cache operations:
     contribution analysis
 
 - **pegaflow_cache_tier_block_requests_total** (Counter)
-  - V1 and V2 prefix queries count each requested block once when the
-    query returns `Ready`. A query abandoned during `Loading` contributes
-    no prefix counts.
+  - V1 and V2 prefix queries count each requested block once at `Ready`.
+    A query abandoned during `Loading` contributes no counts.
   - For each completed prefix query, `ram + rdma + ssd + miss` equals
     the number of requested blocks.
-  - [Tier attribution](#tier-attribution-semantics) describes how membership
-    queries contribute to the same counter.
+  - See [tier attribution](#tier-attribution-semantics) for membership queries.
 
 - **pegaflow_cache_block_insertions_total** (Counter)
   - New blocks inserted into cache
@@ -263,16 +261,13 @@ and V2 `QueryObject` (`prefix_search=true`).
 - `miss` covers every key after the returned prefix, including any resident
   blocks beyond the next gap.
 
-For example, if RAM holds blocks 1–40 and 61–100 and a peer supplies 41–60,
-a normal prefix query counts 80 RAM hits and 20 RDMA hits. V1 queries with
-`wait_for_full_prefix=true` retain their full-fetch requirement.
+V1 queries with `wait_for_full_prefix=true` keep their full-fetch requirement
+and skip the extra RAM scan. This includes group membership fetches, which
+also count the actual result at `Ready`. A short result still carries no
+membership lease. Local-only V1 membership queries add no tier counts.
+V2 membership queries count only the blocks fetched via RDMA or SSD.
 
-Membership queries have separate rules. V1 local membership queries do not
-add tier counts. V1 exact-set fetches count the tiers selected by the fetch
-decision. V2 membership queries count only the blocks brought in by RDMA or
-SSD because most requested keys are candidate checkpoints the client never uses.
-
-To correlate misses with backing failures, check the following counters.
+For backing failure correlation, use the following counters.
 
 - `pegaflow_rdma_fetch_total{status="error"}` for RDMA fetch failures
 - `pegaflow_ssd_prefetch_failures_total` for SSD prefetch failures

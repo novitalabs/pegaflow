@@ -26,7 +26,7 @@ use pegaflow_common::NumaNode;
 use prefetch::PrefetchScheduler;
 #[cfg(feature = "rdma")]
 use prefetch::RdmaFetch;
-pub(crate) use prefetch::{MembersFetched, MembersPoll, PrefetchMode};
+pub(crate) use prefetch::{MembersFetched, MembersPoll};
 pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
 use write_path::{InsertDeps, WritePipeline};
 
@@ -548,25 +548,16 @@ impl StorageEngine {
         req_id: &str,
         namespace: &str,
         hashes: &[Vec<u8>],
-        mode: PrefetchMode,
+        wait_for_full_prefix: bool,
     ) -> PrefetchStatus {
         self.prefetch
-            .check_and_prefetch(&self.read_cache, req_id, mode, || {
-                hashes
-                    .iter()
-                    .map(|hash| BlockKey::new(namespace.to_string(), hash.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .await
-    }
-
-    pub(crate) async fn check_object_prefix(
-        &self,
-        req_id: &str,
-        keys: &[BlockKey],
-    ) -> PrefetchStatus {
-        self.prefetch
-            .check_and_prefetch(&self.read_cache, req_id, PrefetchMode::Prefix, || keys)
+            .check_and_prefetch(
+                &self.read_cache,
+                req_id,
+                namespace,
+                hashes,
+                wait_for_full_prefix,
+            )
             .await
     }
 

@@ -57,8 +57,7 @@ pub(crate) struct CoreMetrics {
     pub cache_resident_bytes: UpDownCounter<i64>,
     pub cache_block_hits: Counter<u64>,
     pub cache_block_misses: Counter<u64>,
-    /// V1 and V2 prefix queries count each requested block once at Ready.
-    /// Membership queries use their own accounting rules.
+    /// Each completed prefetch query counts its blocks by tier at Ready.
     pub cache_tier_block_requests: Counter<u64>,
     pub cache_block_insertions: Counter<u64>,
     pub cache_block_admission_rejections: Counter<u64>,
@@ -304,7 +303,7 @@ pub(crate) fn core_metrics() -> &'static CoreMetrics {
             cache_tier_block_requests: meter
                 .u64_counter("pegaflow_cache_tier_block_requests")
                 .with_description(
-                    "Query blocks by tier (ram, rdma, ssd, miss). Prefix queries count the returned prefix and the remaining misses at Ready.",
+                    "Blocks by storage tier (ram, rdma, ssd, miss) at query completion.",
                 )
                 .build(),
             cache_block_insertions: meter

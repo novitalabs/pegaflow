@@ -70,7 +70,7 @@ use crate::backing::SSD_ALIGNMENT;
 use crate::gpu_worker::{HostBlock, LayerTransferData, LoadCompletion, LoadTask, TransferBlock};
 use crate::lease::QueryLeaseManager;
 use crate::metrics::core_metrics;
-use crate::storage::{PrefetchMode, StorageEngine};
+use crate::storage::StorageEngine;
 use tokio::sync::oneshot;
 
 /// Errors that can occur during engine operations.
@@ -556,14 +556,9 @@ impl PegaEngine {
         let instance = self.get_instance(instance_id)?;
         let namespace = instance.namespace();
 
-        let mode = if wait_for_full_prefix {
-            PrefetchMode::WaitForFullPrefix
-        } else {
-            PrefetchMode::Prefix
-        };
         let status = self
             .storage
-            .check_prefix_and_prefetch(req_id, namespace, block_hashes, mode)
+            .check_prefix_and_prefetch(req_id, namespace, block_hashes, wait_for_full_prefix)
             .await;
 
         match &status {
@@ -614,7 +609,7 @@ impl PegaEngine {
 
         let status = self
             .storage
-            .check_prefix_and_prefetch(req_id, namespace, &encoded, PrefetchMode::ExactSet)
+            .check_prefix_and_prefetch(req_id, namespace, &encoded, true)
             .await;
 
         if let PrefetchStatus::Ready { blocks, missing } = &status {
