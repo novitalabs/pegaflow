@@ -7,7 +7,7 @@ drive it with fakes.
 
 Spans: vLLM 0.32 puts the whole KV cache of a rank in one allocation, layer
 ``l`` of block ``b`` at ``offset_l + b * block_stride_l``. One object (one
-block of one namespace) is one ``page_bytes`` span per layer.
+block of one namespace) gathers the physical byte runs of every layer.
 
 Roles: per namespace, this rank loads slot group ``NsSpec.roles[rank]`` and
 saves it when flagged (one group per part, or per part on each CPU socket,
@@ -41,7 +41,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,14 +68,30 @@ class Region:
     handle: bytes  # 64-byte cudaIpcMemHandle of the allocation
     size: int  # bytes from the allocation base to the end of the storage
     offset: int  # tensor data_ptr - allocation base
+    heads: int = 1
+    head_stride: int = 0  # bytes between heads in the layer view
+
+    def page_runs(self, size: int, block_stride: int) -> Iterator[tuple[int, int]]:
+        """Offsets and lengths of this layer's page in block zero."""
+        runs = 1
+        if self.head_stride * self.heads > size or block_stride < size:
+            runs = self.heads
+        width, remainder = divmod(size, runs)
+        if remainder or width > block_stride or (runs > 1 and width > self.head_stride):
+            raise Unsupported(
+                f"cannot address {size}-byte page with block stride {block_stride}, "
+                f"{self.heads} heads and head stride {self.head_stride}"
+            )
+        for head in range(runs):
+            yield self.offset + head * self.head_stride, width
 
 
 @dataclass
 class _NsGeometry:
     region: int
-    offsets: np.ndarray  # per layer, bytes into the region
-    strides: np.ndarray  # per layer, bytes between blocks
-    page: int
+    offsets: np.ndarray  # per span, bytes into the region
+    strides: np.ndarray  # per span, bytes between blocks
+    sizes: np.ndarray
 
 
 @dataclass
@@ -103,6 +119,7 @@ class Worker:
         mark_compute: Callable[[], Any],
         transfer_backend: str = "direct",
         block_errors: bool = False,
+        node: int = 0,
     ):
         self._layout = layout
         # Report failed loads by GPU block (one vLLM cache group) instead of
@@ -111,6 +128,7 @@ class Worker:
         self._rpc = rpc
         self._instance_id = instance_id
         self._rank = rank
+        self._node = node
         self._device_id = device_id
         self._new_load_state = new_load_state
         self._mark_compute = mark_compute
@@ -148,10 +166,12 @@ class Worker:
         handles: dict[bytes, int] = {}
         regions: list[tuple[bytes, int, str]] = []
         metas = []
+        geometry = []
         for ns in self._layout.namespaces:
             region = None
-            offsets, strides = [], []
-            for name in ns.layers:
+            offsets, strides, sizes = [], [], []
+            spans = ns.packed_spans or tuple((name, ns.page_bytes) for name in ns.layers)
+            for name, size in spans:
                 if name not in kv_caches:
                     raise Unsupported(f"layer {name} has no KV cache on this rank")
                 r = share(kv_caches[name])
@@ -166,23 +186,24 @@ class Worker:
                 elif region != idx:
                     raise Unsupported(f"namespace of group {ns.gid} spans several allocations")
                 stride = block_strides[name]
-                if stride < ns.page_bytes:
-                    raise Unsupported(f"layer {name}: block stride {stride} < page {ns.page_bytes}")
-                offsets.append(r.offset)
-                strides.append(stride)
+                for offset, width in r.page_runs(size, stride):
+                    offsets.append(offset)
+                    strides.append(stride)
+                    sizes.append(width)
             assert region is not None
-            self._geo.append(
+            geometry.append(
                 _NsGeometry(
                     region,
                     np.array(offsets, dtype=np.uint64),
                     np.array(strides, dtype=np.uint64),
-                    ns.page_bytes,
+                    np.array(sizes, dtype=np.uint64),
                 )
             )
             metas.append(ns.role(self._rank))
         self._rpc.register_context_v2(
             self._instance_id, self._device_id, metas, regions, self._transfer_backend
         )
+        self._geo = geometry
         logger.info(
             "[PegaKVConnectorV2] registered instance=%s rank=%d device=%d namespaces=%d regions=%d",
             self._instance_id,
@@ -198,7 +219,7 @@ class Worker:
         ids = np.array(block_ids, dtype=np.uint64)
         out = np.empty((len(block_ids), len(g.offsets), 2), dtype="<u8")
         out[:, :, 0] = g.offsets[None, :] + ids[:, None] * g.strides[None, :]
-        out[:, :, 1] = g.page
+        out[:, :, 1] = g.sizes
         return g.region, [row.tobytes() for row in out]
 
     def _objects(self, items: list[tuple[int, bytes, int]]) -> list[tuple[Any, int, bytes]]:
@@ -227,7 +248,7 @@ class Worker:
                 continue
             req_ids.append(lp.req_id)
             blocks.extend(lp.blocks)
-            leases.extend(lp.leases)
+            leases.extend(lease for node, lease in lp.leases if node == self._node)
         if not req_ids:
             return
         start = time.perf_counter()

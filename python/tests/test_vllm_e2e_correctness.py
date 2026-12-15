@@ -21,9 +21,11 @@ Usage:
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
+import requests
 
 from .vllm_helpers import (
     PegaFlowServer,
@@ -163,11 +165,11 @@ EXECUTION_PLAN: list[tuple[str, str, str]] = [
     # Round 1: cold saves — fill the cache
     ("short_cold", SHORT_PROMPT, "cold"),
     ("long_cold", LONG_PROMPT, "cold"),
+    # Read the saved prompt before unrelated cold requests can evict it.
+    ("long_same_process", LONG_PROMPT, "warm-same-process"),
     ("prefix_base", PREFIX_BASE, "cold"),
     ("rollback_long", ROLLBACK_LONG, "cold"),
     ("multi_r1", MULTI_ROUND[0], "cold"),
-    # Same-process warm hit proves vLLM's local HMA cache cannot mask PegaFlow.
-    ("short_same_process", SHORT_PROMPT, "warm-same-process"),
     # Round 2: warm hits — exact same prompts
     ("short_warm", SHORT_PROMPT, "warm"),
     ("long_warm", LONG_PROMPT, "warm"),
@@ -199,7 +201,7 @@ _LABEL_TO_BASELINE: dict[str, str] = {
     "prefix_base": "prefix_base",
     "rollback_long": "rollback_long",
     "multi_r1": "multi_r1",
-    "short_same_process": "short",
+    "long_same_process": "long",
     "short_warm": "short",
     "long_warm": "long",
     "prefix_extend": "prefix_extend",
@@ -318,10 +320,29 @@ class TestE2ECorrectness:
             pipeline_parallel_size=pipeline_parallel_size,
             max_model_len=max_model_len,
             transfer_backend=pegaflow_transfer_backend,
+            env_overrides={"VLLM_SERVER_DEV_MODE": "1"},
+            extra_args=["--host", "127.0.0.1"],
         ):
             for label, prompt, expectation in EXECUTION_PLAN:
                 if expectation not in {"cold", "warm-same-process"}:
                     continue
+                if expectation == "warm-same-process":
+                    # Keep the external store warm. Async saves may briefly
+                    # pin GPU blocks after the previous completion.
+                    deadline = time.monotonic() + 30
+                    while True:
+                        reply = requests.post(
+                            f"http://127.0.0.1:{pega_port}/reset_prefix_cache",
+                            params={"reset_external": "false"},
+                            timeout=5,
+                        )
+                        reply.raise_for_status()
+                        if reply.json()["success"]:
+                            break
+                        if time.monotonic() >= deadline:
+                            pytest.fail("GPU prefix cache stayed pinned before the external load")
+                        time.sleep(0.1)
+                    metrics_before_same_process = fetch_pegaflow_metrics(metrics_port)
                 result = call_openai_api(
                     pega_port,
                     model,
@@ -330,8 +351,8 @@ class TestE2ECorrectness:
                 )
                 outputs[label] = result["text"]
                 print(f"  [{label}] ({expectation}) {len(result['text'])} chars")
-
-            metrics_same_process = fetch_pegaflow_metrics(metrics_port)
+                if expectation == "warm-same-process":
+                    metrics_same_process = fetch_pegaflow_metrics(metrics_port)
 
         with VLLMServer(
             model,
@@ -363,6 +384,7 @@ class TestE2ECorrectness:
         return {
             "outputs": outputs,
             "metrics_start": metrics_start,
+            "metrics_before_same_process": metrics_before_same_process,
             "metrics_same_process": metrics_same_process,
             "metrics_end": metrics_end,
         }
@@ -408,18 +430,12 @@ class TestE2ECorrectness:
 
     def test_same_process_hma_load_uses_pegaflow(self, pegaflow_results):
         """The warm request in the first vLLM process must load from PegaFlow."""
-        m_start = pegaflow_results["metrics_start"]
+        m_start = pegaflow_results["metrics_before_same_process"]
         m_end = pegaflow_results["metrics_same_process"]
-        hit_delta = m_end.get("pegaflow_cache_block_hits_total", 0) - m_start.get(
-            "pegaflow_cache_block_hits_total", 0
-        )
         load_delta = m_end.get("pegaflow_load_bytes_total", 0) - m_start.get(
             "pegaflow_load_bytes_total", 0
         )
-        assert hit_delta > 0 or load_delta > 0, (
-            "same-process warm HMA request bypassed PegaFlow: "
-            f"hit_delta={hit_delta}, load_delta={load_delta}"
-        )
+        assert load_delta > 0, f"Same-process warm request loaded {load_delta} external bytes"
 
     def test_no_data_path_rpc_failures(self, pegaflow_results, pegaflow_server: PegaFlowServer):
         """Every connector<->server RPC must return ok during a correct run.
