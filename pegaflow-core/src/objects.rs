@@ -698,9 +698,9 @@ impl PegaEngine {
 
     /// Answer a query over `keys` of one namespace of `instance_id`.
     ///
-    /// With `prefix_search` it is v1 `QueryPrefetch` without
-    /// `wait_for_full_prefix`: the leading keys in memory, or `Loading` while
-    /// SSD and peers bring more in. Otherwise every key stands on its own:
+    /// Prefix queries return the leading keys in memory, or `Loading` while
+    /// SSD and peers fill a gap. The result includes the consecutive resident
+    /// keys after the fetched run. Otherwise every key stands on its own:
     /// keys not in memory are fetched from peers and SSD, and the answer is
     /// `Loading` until that ends. Poll with the same `query_id` and keys; a
     /// `None` id gets a fresh one. Returns the id and the answer.
@@ -749,11 +749,7 @@ impl PegaEngine {
         keys: &[BlockKey],
         consumers: usize,
     ) -> ObjectQueryStatus {
-        let hashes: Vec<Vec<u8>> = keys.iter().map(|k| k.hash.clone()).collect();
-        let status = self
-            .storage
-            .check_prefix_and_prefetch(tag, &keys[0].namespace, &hashes, false)
-            .await;
+        let status = self.storage.check_object_prefix(tag, keys).await;
         let PrefetchStatus::Ready { blocks, missing } = status else {
             return ObjectQueryStatus::Loading;
         };

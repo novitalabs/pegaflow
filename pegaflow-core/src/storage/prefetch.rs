@@ -139,18 +139,22 @@ struct PrefetchEntry {
 
 struct PrefetchTaskResult {
     source: Option<PrefetchSource>,
+    /// Blocks the backing tier planned to supply.
     found: usize,
     cache_inserts: PrefetchResult,
     ready_blocks: Vec<Arc<SealedBlock>>,
+    /// Consecutive blocks the backing tier contributed to `ready_blocks`.
+    fetched: usize,
     missing: usize,
 }
 
-struct PrefixScan<'a> {
-    req_id: &'a str,
-    namespace: &'a str,
-    hashes: &'a [Vec<u8>],
-    emit_tier_metrics: bool,
-    wait_for_full_prefix: bool,
+pub(super) enum PrefixQuery<'a> {
+    Blocks {
+        namespace: &'a str,
+        hashes: &'a [Vec<u8>],
+        wait_for_full_prefix: bool,
+    },
+    Objects(&'a [BlockKey]),
 }
 
 struct PrefetchStart<'a> {
@@ -370,33 +374,21 @@ impl PrefetchScheduler {
         &self,
         read_cache: &ReadCache,
         req_id: &str,
-        namespace: &str,
-        hashes: &[Vec<u8>],
-        wait_for_full_prefix: bool,
+        query: PrefixQuery<'_>,
     ) -> PrefetchStatus {
-        // Default: this call may be the first decision and should attribute.
-        match self.poll_existing(read_cache, req_id).await {
-            PollResult::NoActivePrefetch => {}
-            PollResult::StillLoading => {
-                return PrefetchStatus::Loading;
-            }
-            PollResult::Ready(status) => return status,
+        match self.poll_existing(read_cache, req_id, &query).await {
+            PollResult::NoActivePrefetch => self.full_prefix_scan(read_cache, req_id, query),
+            PollResult::StillLoading => PrefetchStatus::Loading,
+            PollResult::Ready(status) => status,
         }
-
-        self.full_prefix_scan(
-            read_cache,
-            PrefixScan {
-                req_id,
-                namespace,
-                hashes,
-                emit_tier_metrics: true,
-                wait_for_full_prefix,
-            },
-        )
-        .await
     }
 
-    async fn poll_existing(&self, read_cache: &ReadCache, req_id: &str) -> PollResult {
+    async fn poll_existing(
+        &self,
+        read_cache: &ReadCache,
+        req_id: &str,
+        query: &PrefixQuery<'_>,
+    ) -> PollResult {
         let entry = {
             let mut state = self.state.lock();
             let Some(entry) = state.active.get(req_id) else {
@@ -419,6 +411,7 @@ impl PrefetchScheduler {
                     found: 0,
                     cache_inserts: Vec::new(),
                     ready_blocks: Vec::new(),
+                    fetched: 0,
                     missing: 0,
                 }
             }
@@ -463,50 +456,78 @@ impl PrefetchScheduler {
             client.try_register_namespace_without_reclaim_hint(namespace, hashes);
         }
 
-        PollResult::Ready(PrefetchStatus::Ready {
-            blocks: result.ready_blocks,
-            missing: result.missing,
-        })
+        let mut blocks = result.ready_blocks;
+        let mut missing = result.missing;
+        if let PrefixQuery::Objects(keys) = query {
+            // A peer or SSD can fill a gap without holding the resident run after it.
+            let total = blocks.len() + missing;
+            if missing > 0 && keys.len() == total {
+                let (hits, tail) = read_cache.get_prefix_blocks(&keys[blocks.len()..]);
+                blocks.extend(tail);
+                missing -= hits;
+            }
+            record_tier_attribution(
+                total,
+                blocks.len() - result.fetched,
+                result.fetched,
+                result.source.map(PrefetchSource::as_attribution),
+                true,
+            );
+        }
+
+        PollResult::Ready(PrefetchStatus::Ready { blocks, missing })
     }
 
-    async fn full_prefix_scan(
+    fn full_prefix_scan(
         &self,
         read_cache: &ReadCache,
-        scan: PrefixScan<'_>,
+        req_id: &str,
+        query: PrefixQuery<'_>,
     ) -> PrefetchStatus {
         let total_start = Instant::now();
 
         let key_build_start = Instant::now();
-        let keys: Vec<BlockKey> = scan
-            .hashes
-            .iter()
-            .map(|hash| BlockKey::new(scan.namespace.to_string(), hash.clone()))
-            .collect();
+        let block_keys;
+        let (namespace, keys, wait_for_full_prefix) = match query {
+            PrefixQuery::Blocks {
+                namespace,
+                hashes,
+                wait_for_full_prefix,
+            } => {
+                block_keys = hashes
+                    .iter()
+                    .map(|hash| BlockKey::new(namespace.to_string(), hash.clone()))
+                    .collect::<Vec<_>>();
+                (namespace, block_keys.as_slice(), wait_for_full_prefix)
+            }
+            PrefixQuery::Objects(keys) => (keys[0].namespace.as_str(), keys, false),
+        };
         let key_build = key_build_start.elapsed();
 
         let cache_scan_start = Instant::now();
-        let (hit, prefix_blocks) = read_cache.get_prefix_blocks(&keys);
+        let (hit, prefix_blocks) = read_cache.get_prefix_blocks(keys);
         let cache_scan = cache_scan_start.elapsed();
         let remaining = &keys[hit..];
 
         let task_start = Instant::now();
         let task_started = !remaining.is_empty()
             && self.start_prefetch_task(PrefetchStart {
-                req_id: scan.req_id,
-                namespace: scan.namespace,
+                req_id,
+                namespace,
                 remaining,
                 prefix_blocks: prefix_blocks.clone(),
                 total: keys.len(),
                 hit,
-                emit_tier_metrics: scan.emit_tier_metrics,
-                wait_for_full_prefix: scan.wait_for_full_prefix,
+                // Object queries attribute the returned prefix when polled.
+                emit_tier_metrics: matches!(query, PrefixQuery::Blocks { .. }),
+                wait_for_full_prefix,
             });
         let task_schedule = task_start.elapsed();
 
         if task_started {
             info!(
                 "Prefetch scheduling timing: req_id={} total_keys={} hit={} remaining={} key_build={:?} cache_scan={:?} task_schedule={:?} total={:?}",
-                scan.req_id,
+                req_id,
                 keys.len(),
                 hit,
                 remaining.len(),
@@ -523,12 +544,12 @@ impl PrefetchScheduler {
                 hit,
                 /* loading = */ 0,
                 /* loading_source = */ None,
-                scan.emit_tier_metrics,
+                true,
             );
 
             info!(
                 "Prefetch local-hit timing: req_id={} total_keys={} hit={} missing={} key_build={:?} cache_scan={:?} task_schedule={:?} total={:?}",
-                scan.req_id,
+                req_id,
                 keys.len(),
                 hit,
                 missing,
@@ -622,9 +643,7 @@ impl PrefetchScheduler {
     }
 }
 
-/// Attribute this `query_prefetch` decision. Skips attribution when:
-/// * `emit_tier_metrics == false` (e.g. post-completion fall-through);
-/// * `total` is zero (no decision to attribute).
+/// V1 attributes the backing decision. V2 waits for the returned prefix.
 fn record_tier_attribution(
     total: usize,
     hit: usize,
@@ -687,6 +706,7 @@ fn build_ready_result(
     requested_keys: &[BlockKey],
     cache_inserts: PrefetchResult,
 ) -> PrefetchTaskResult {
+    let hit = prefix_blocks.len();
     let mut ready_blocks = prefix_blocks;
     let inserts_by_key: HashMap<_, _> = cache_inserts
         .iter()
@@ -702,6 +722,7 @@ fn build_ready_result(
         source,
         found,
         cache_inserts,
+        fetched: ready_blocks.len() - hit,
         ready_blocks,
         missing,
     }
@@ -902,6 +923,7 @@ mod tests {
         );
 
         assert_eq!(result.ready_blocks.len(), 4);
+        assert_eq!(result.fetched, 3);
         assert!(Arc::ptr_eq(&result.ready_blocks[0], &local));
         assert!(Arc::ptr_eq(&result.ready_blocks[1], &b1));
         assert!(Arc::ptr_eq(&result.ready_blocks[2], &b2));
@@ -928,6 +950,7 @@ mod tests {
         );
 
         assert_eq!(result.ready_blocks.len(), 1);
+        assert_eq!(result.fetched, 1);
         assert!(Arc::ptr_eq(&result.ready_blocks[0], &b1));
         assert_eq!(result.missing, 2);
         assert_eq!(result.cache_inserts.len(), 2);
@@ -955,6 +978,64 @@ mod tests {
         assert!(rdma_registration_from_resident_keys(None, &[]).is_none());
     }
 
+    async fn finish_prefetch(scheduler: &PrefetchScheduler, result: PrefetchTaskResult) {
+        let handle = tokio::spawn(async move { result });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        scheduler.state.lock().active.insert(
+            "req".to_string(),
+            PrefetchEntry {
+                handle,
+                started_at: Instant::now(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn only_object_queries_extend_a_fetch_up_to_the_next_gap() {
+        let keys = [key(0), key(1), key(2), key(3), key(4)];
+        let hashes = keys.each_ref().map(|key| key.hash.clone());
+        for (source, query, expected) in [
+            (PrefetchSource::Rdma, PrefixQuery::Objects(&keys), 3),
+            (PrefetchSource::Ssd, PrefixQuery::Objects(&keys), 3),
+            (
+                PrefetchSource::Rdma,
+                PrefixQuery::Blocks {
+                    namespace: "ns",
+                    hashes: &hashes,
+                    wait_for_full_prefix: false,
+                },
+                2,
+            ),
+        ] {
+            let scheduler = PrefetchScheduler::new(None, None, None, 16);
+            let read_cache = ReadCache::new(1 << 20, false, None);
+            let tail = block();
+            read_cache.batch_insert(vec![(key(2), Arc::clone(&tail)), (key(4), block())]);
+            let result = build_ready_result(
+                vec![block()],
+                keys.len(),
+                Some(source),
+                1,
+                &keys[1..2],
+                vec![(key(1), block())],
+            );
+            finish_prefetch(&scheduler, result).await;
+            let PrefetchStatus::Ready { blocks, missing } = scheduler
+                .check_and_prefetch(&read_cache, "req", query)
+                .await
+            else {
+                panic!("expected a completed prefix fetch");
+            };
+            assert_eq!(blocks.len(), expected);
+            assert_eq!(missing, keys.len() - expected);
+            if expected == 3 {
+                assert!(Arc::ptr_eq(&blocks[2], &tail));
+            }
+        }
+    }
+
     /// Feed a finished prefetch task with the given outcome through
     /// `poll_existing` and report whether the request got blacklisted.
     async fn poll_outcome_blacklists_req(
@@ -969,21 +1050,21 @@ mod tests {
             found,
             cache_inserts: (0..inserts).map(|i| (key(i as u8), block())).collect(),
             ready_blocks: Vec::new(),
+            fetched: 0,
             missing: 0,
         };
-        let handle = tokio::spawn(async move { result });
-        while !handle.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        scheduler.state.lock().active.insert(
-            "req".to_string(),
-            PrefetchEntry {
-                handle,
-                started_at: Instant::now(),
-            },
-        );
-
-        let _ = scheduler.poll_existing(&read_cache, "req").await;
+        finish_prefetch(&scheduler, result).await;
+        let _ = scheduler
+            .poll_existing(
+                &read_cache,
+                "req",
+                &PrefixQuery::Blocks {
+                    namespace: "ns",
+                    hashes: &[],
+                    wait_for_full_prefix: false,
+                },
+            )
+            .await;
 
         scheduler.state.lock().failed_remote.contains_key("req")
     }

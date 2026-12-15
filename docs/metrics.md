@@ -70,11 +70,13 @@ PegaFlow exposes the following metrics for monitoring KV cache operations:
     from one consistent denominator
   - Invariant: for each attributed decision,
     `ram + rdma + ssd + miss == block_hashes.len()`
-  - Semantics: this is decision attribution. `tier="rdma"` and `tier="ssd"`
-    mean the block was selected to be satisfied by that backing tier; they do
-    not guarantee the later backing operation succeeded.
-  - RPC V2 `QueryObject` prefix queries attribute the same way. Membership
-    queries (`prefix_search=false`) add only the blocks their fetch brought
+  - V1 counts the tier selected for each block when it makes the prefetch
+    decision. A later failure does not change that selection.
+  - RPC V2 `QueryObject` prefix queries attribute the prefix returned by
+    `Ready`. Both the initial local run and the resident tail count as RAM.
+    RDMA and SSD count only the blocks they contributed to that prefix.
+    An abandoned `Loading` query contributes no tier counts.
+  - RPC V2 membership queries (`prefix_search=false`) add only the blocks their fetch brought
     in, to `rdma` or `ssd`. Their resident hits and misses are not counted:
     most of their keys are candidate checkpoints the client never uses.
 
@@ -270,7 +272,8 @@ Tier values:
 - `miss`: blocks no tier selected for that decision, including SSD prefetch
   backpressure and residual blocks after RDMA partial availability
 
-This metric intentionally records decisions, not completed service outcomes.
+These selection rules apply to v1. RPC V2 prefix queries count the actual
+returned prefix by tier and the remaining keys as misses.
 For backing failure correlation, use:
 
 - `pegaflow_rdma_fetch_total{status="error"}` for RDMA fetch failures
