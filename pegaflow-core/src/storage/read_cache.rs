@@ -127,21 +127,29 @@ impl ReadCache {
 
     /// Scan cache for a prefix of `keys`, stopping at the first miss.
     pub(super) fn get_prefix_blocks(&self, keys: &[BlockKey]) -> (usize, Vec<Arc<SealedBlock>>) {
-        let mut hit = 0usize;
         let mut blocks = Vec::with_capacity(keys.len());
-        {
-            let mut inner = self.inner.lock();
-            for key in keys {
-                if let Some(block) = inner.cache.get(key) {
-                    refresh_recency(&mut inner, key);
-                    hit += 1;
-                    blocks.push(block);
-                } else {
-                    break;
-                }
+        self.extend_prefix(keys, &mut blocks, |_| None);
+        (blocks.len(), blocks)
+    }
+
+    /// Fill a local gap from a successful read in the same prefetch batch.
+    pub(super) fn extend_prefix(
+        &self,
+        keys: &[BlockKey],
+        blocks: &mut Vec<Arc<SealedBlock>>,
+        mut fallback: impl FnMut(&BlockKey) -> Option<Arc<SealedBlock>>,
+    ) {
+        let mut inner = self.inner.lock();
+        for key in keys {
+            if let Some(block) = inner.cache.get(key) {
+                refresh_recency(&mut inner, key);
+                blocks.push(block);
+            } else if let Some(block) = fallback(key) {
+                blocks.push(block);
+            } else {
+                break;
             }
         }
-        (hit, blocks)
     }
 
     pub(super) fn batch_insert(&self, blocks: Vec<(BlockKey, Arc<SealedBlock>)>) {

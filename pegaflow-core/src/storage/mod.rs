@@ -23,10 +23,10 @@ use crate::metrics::{SERVED_ROLE_BACKUP_TARGET, SERVED_ROLE_SOURCE, core_metrics
 use crate::pinned_pool::{PinnedAllocation, PinnedAllocator};
 use pegaflow_common::NumaNode;
 
+use prefetch::PrefetchScheduler;
 #[cfg(feature = "rdma")]
 use prefetch::RdmaFetch;
-pub(crate) use prefetch::{MembersFetched, MembersPoll};
-use prefetch::{PrefetchScheduler, PrefixQuery};
+pub(crate) use prefetch::{MembersFetched, MembersPoll, PrefetchMode};
 pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
 use write_path::{InsertDeps, WritePipeline};
 
@@ -548,18 +548,15 @@ impl StorageEngine {
         req_id: &str,
         namespace: &str,
         hashes: &[Vec<u8>],
-        wait_for_full_prefix: bool,
+        mode: PrefetchMode,
     ) -> PrefetchStatus {
         self.prefetch
-            .check_and_prefetch(
-                &self.read_cache,
-                req_id,
-                PrefixQuery::Blocks {
-                    namespace,
-                    hashes,
-                    wait_for_full_prefix,
-                },
-            )
+            .check_and_prefetch(&self.read_cache, req_id, mode, || {
+                hashes
+                    .iter()
+                    .map(|hash| BlockKey::new(namespace.to_string(), hash.clone()))
+                    .collect::<Vec<_>>()
+            })
             .await
     }
 
@@ -569,7 +566,7 @@ impl StorageEngine {
         keys: &[BlockKey],
     ) -> PrefetchStatus {
         self.prefetch
-            .check_and_prefetch(&self.read_cache, req_id, PrefixQuery::Objects(keys))
+            .check_and_prefetch(&self.read_cache, req_id, PrefetchMode::Prefix, || keys)
             .await
     }
 

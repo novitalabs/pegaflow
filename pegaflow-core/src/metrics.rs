@@ -57,10 +57,8 @@ pub(crate) struct CoreMetrics {
     pub cache_resident_bytes: UpDownCounter<i64>,
     pub cache_block_hits: Counter<u64>,
     pub cache_block_misses: Counter<u64>,
-    /// Per-decision block attribution for `query_prefetch`. Labelled by `tier`
-    /// (`ram` | `rdma` | `ssd` | `miss`). Each `query_prefetch` decision adds
-    /// at most four times (one per non-zero tier) and the sum across tiers
-    /// equals the request's `block_hashes.len()`.
+    /// V1 and V2 prefix queries count each requested block once at Ready.
+    /// Membership queries use their own accounting rules.
     pub cache_tier_block_requests: Counter<u64>,
     pub cache_block_insertions: Counter<u64>,
     pub cache_block_admission_rejections: Counter<u64>,
@@ -306,12 +304,7 @@ pub(crate) fn core_metrics() -> &'static CoreMetrics {
             cache_tier_block_requests: meter
                 .u64_counter("pegaflow_cache_tier_block_requests")
                 .with_description(
-                    "Per-decision query_prefetch block attribution by storage tier \
-                     (tier=ram|rdma|ssd|miss). The sum across tiers equals the \
-                     request's block count for that decision. This is decision \
-                     attribution, not service attribution; backing failures must be \
-                     inspected via pegaflow_rdma_fetch_total{status=\"error\"} \
-                     and pegaflow_ssd_prefetch_failures_total.",
+                    "Query blocks by tier (ram, rdma, ssd, miss). Prefix queries count the returned prefix and the remaining misses at Ready.",
                 )
                 .build(),
             cache_block_insertions: meter

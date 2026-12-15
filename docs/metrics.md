@@ -64,21 +64,13 @@ PegaFlow exposes the following metrics for monitoring KV cache operations:
     contribution analysis
 
 - **pegaflow_cache_tier_block_requests_total** (Counter)
-  - Per-decision `query_prefetch` block attribution by `tier`
-    (`ram`, `rdma`, `ssd`, or `miss`)
-  - Use case: Calculate overall hit ratio and each cache tier's contribution
-    from one consistent denominator
-  - Invariant: for each attributed decision,
-    `ram + rdma + ssd + miss == block_hashes.len()`
-  - V1 counts the tier selected for each block when it makes the prefetch
-    decision. A later failure does not change that selection.
-  - RPC V2 `QueryObject` prefix queries attribute the prefix returned by
-    `Ready`. Both the initial local run and the resident tail count as RAM.
-    RDMA and SSD count only the blocks they contributed to that prefix.
-    An abandoned `Loading` query contributes no tier counts.
-  - RPC V2 membership queries (`prefix_search=false`) add only the blocks their fetch brought
-    in, to `rdma` or `ssd`. Their resident hits and misses are not counted:
-    most of their keys are candidate checkpoints the client never uses.
+  - V1 and V2 prefix queries count each requested block once when the
+    query returns `Ready`. A query abandoned during `Loading` contributes
+    no prefix counts.
+  - For each completed prefix query, `ram + rdma + ssd + miss` equals
+    the number of requested blocks.
+  - [Tier attribution](#tier-attribution-semantics) describes how membership
+    queries contribute to the same counter.
 
 - **pegaflow_cache_block_insertions_total** (Counter)
   - New blocks inserted into cache
@@ -259,30 +251,35 @@ The setting remains configurable with `--metric-hll-bucket-bits`.
 
 ### Tier Attribution Semantics
 
-`pegaflow_cache_tier_block_requests_total{tier}` is the canonical metric for
-explaining how each cache tier contributes to prefix-query hit ratio. It is
-emitted once for each `query_prefetch` decision and uses exactly one label:
-`tier`.
+`pegaflow_cache_tier_block_requests_total{tier}` measures the contribution of
+each storage tier to the prefix returned by V1 `QueryPrefetch` (group 0)
+and V2 `QueryObject` (`prefix_search=true`).
 
-Tier values:
+- `ram` includes the initial local prefix and any consecutive local blocks
+  found after a peer or SSD fills a gap.
+- `rdma` and `ssd` count only the blocks each tier supplied to the returned
+  prefix. If RAM fills a hole in a short read, later blocks from the same
+  fetch still count toward their backing tier.
+- `miss` covers every key after the returned prefix, including any resident
+  blocks beyond the next gap.
 
-- `ram`: blocks already present in the resident RAM cache at the decision point
-- `rdma`: blocks selected to be satisfied by RDMA remote fetch
-- `ssd`: blocks selected to be satisfied by SSD prefetch
-- `miss`: blocks no tier selected for that decision, including SSD prefetch
-  backpressure and residual blocks after RDMA partial availability
+For example, if RAM holds blocks 1–40 and 61–100 and a peer supplies 41–60,
+a normal prefix query counts 80 RAM hits and 20 RDMA hits. V1 queries with
+`wait_for_full_prefix=true` retain their full-fetch requirement.
 
-These selection rules apply to v1. RPC V2 prefix queries count the actual
-returned prefix by tier and the remaining keys as misses.
-For backing failure correlation, use:
+Membership queries have separate rules. V1 local membership queries do not
+add tier counts. V1 exact-set fetches count the tiers selected by the fetch
+decision. V2 membership queries count only the blocks brought in by RDMA or
+SSD because most requested keys are candidate checkpoints the client never uses.
+
+To correlate misses with backing failures, check the following counters.
 
 - `pegaflow_rdma_fetch_total{status="error"}` for RDMA fetch failures
 - `pegaflow_ssd_prefetch_failures_total` for SSD prefetch failures
 
 The legacy `pegaflow_cache_block_hits_total` and
 `pegaflow_cache_block_misses_total` counters are retained for compatibility.
-Their `Loading { hit, loading }` path only increments hits by `hit`; `loading`
-does not enter the legacy denominator. New dashboards should use
+New dashboards should use
 `pegaflow_cache_tier_block_requests_total{tier}` instead of mixing legacy and
 tier counters.
 
@@ -505,7 +502,7 @@ Same as above: http://localhost:3000
 ## PromQL Query Examples
 
 ```promql
-# Overall cache hit ratio from decision attribution (last 5 minutes)
+# Overall cache hit ratio from tier attribution (last 5 minutes)
 sum(rate(pegaflow_cache_tier_block_requests_total{tier!="miss"}[5m])) /
 sum(rate(pegaflow_cache_tier_block_requests_total[5m]))
 
