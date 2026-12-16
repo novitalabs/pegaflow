@@ -42,6 +42,7 @@ struct ClassBytes {
 pub(crate) struct ReadCache {
     inner: Mutex<ReadCacheInner>,
     capacity_bytes: u64,
+    max_reclaim_bytes: u64,
     /// Reclaimable share of capacity that decode backups keep ready.
     backup_reclaimable_percent: u64,
 }
@@ -104,8 +105,14 @@ impl ReadCache {
                 pressured: false,
             }),
             capacity_bytes: capacity_bytes as u64,
+            max_reclaim_bytes: super::DEFAULT_MAX_RECLAIM_BYTES,
             backup_reclaimable_percent: DEFAULT_BACKUP_RECLAIMABLE_PERCENT,
         }
+    }
+
+    pub(super) fn with_max_reclaim_bytes(mut self, bytes: u64) -> Self {
+        self.max_reclaim_bytes = bytes;
+        self
     }
 
     pub(crate) fn with_backup_reclaimable_percent(mut self, percent: u64) -> Self {
@@ -249,21 +256,7 @@ impl ReadCache {
     pub(super) fn remove_lru_batch(&self, batch_size: usize) -> Vec<(BlockKey, Arc<SealedBlock>)> {
         let removed = {
             let mut inner = self.inner.lock();
-            let mut removed = Vec::with_capacity(batch_size);
-            remove_lru_batch_from_class(
-                &mut inner,
-                ResidentClass::Reclaimable,
-                batch_size,
-                &mut removed,
-            );
-            if removed.len() < batch_size {
-                remove_lru_batch_from_class(
-                    &mut inner,
-                    ResidentClass::Retained,
-                    batch_size,
-                    &mut removed,
-                );
-            }
+            let removed = remove_pressure_victims(&mut inner, batch_size, self.max_reclaim_bytes);
             inner.pressured |= !removed.is_empty();
             removed
         };
@@ -637,33 +630,41 @@ fn remove_lru(inner: &mut ReadCacheInner, class: ResidentClass) -> Option<Remove
     None
 }
 
-fn remove_lru_batch_from_class(
+fn remove_pressure_victims(
     inner: &mut ReadCacheInner,
-    class: ResidentClass,
     batch_size: usize,
-    removed: &mut Vec<RemovedResident>,
-) {
-    let candidates = class_lru(inner, class).len();
-    for _ in 0..candidates {
-        if removed.len() == batch_size {
-            break;
-        }
-
-        let Some(key) = class_lru(inner, class)
-            .iter()
-            .next()
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        if inner.cache.is_cache_owned_only(&key) {
+    mut remaining_bytes: u64,
+) -> Vec<RemovedResident> {
+    let mut removed = Vec::with_capacity(batch_size);
+    for class in [ResidentClass::Reclaimable, ResidentClass::Retained] {
+        // Visit each candidate at most once, rotating pinned blocks to the back.
+        for _ in 0..class_lru(inner, class).len() {
+            if removed.len() == batch_size || remaining_bytes == 0 {
+                return removed;
+            }
+            let Some((key, bytes)) = class_lru(inner, class)
+                .iter()
+                .next()
+                .map(|(key, metadata)| (key.clone(), metadata.bytes))
+            else {
+                break;
+            };
+            if !inner.cache.is_cache_owned_only(&key) {
+                class_lru(inner, class).get(&key);
+                continue;
+            }
+            // Never skip the next victim to fit a smaller block. Allow one
+            // oversized block so that every pass can make progress.
+            if !removed.is_empty() && bytes > remaining_bytes {
+                return removed;
+            }
+            remaining_bytes = remaining_bytes.saturating_sub(bytes);
             let block = remove_lru(inner, class)
                 .expect("cache-owned LRU candidate must remain resident while locked");
             removed.push(block);
-        } else {
-            class_lru(inner, class).get(&key);
         }
     }
+    removed
 }
 
 fn record_residence_durations(
@@ -692,9 +693,12 @@ fn residence_duration_seconds(inserted_at: Instant, removed_at: Instant) -> f64 
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::time::Duration;
 
     use super::*;
+    use crate::block::{RawBlock, Segment};
+    use crate::storage::{RECLAIM_BATCH_SIZE, StorageConfig, StorageEngine};
 
     fn make_cache() -> ReadCache {
         ReadCache::new(1 << 20, false, None)
@@ -741,36 +745,62 @@ mod tests {
         inserted_at
     }
 
+    fn sized_block(engine: &StorageEngine, bytes: u64) -> Arc<SealedBlock> {
+        let alloc = engine
+            .allocate(NonZeroU64::new(bytes).unwrap(), None)
+            .unwrap();
+        let segment = Segment::new(alloc.as_non_null(), bytes as usize, alloc);
+        Arc::new(SealedBlock::from_slots(vec![(
+            RawBlock::single_segment(segment),
+            pegaflow_common::NumaNode::UNKNOWN,
+        )]))
+    }
+
+    #[tokio::test]
+    async fn pressure_reclaim_shares_one_byte_budget_across_lru_classes() {
+        let config = StorageConfig {
+            max_reclaim_bytes: 100,
+            ..StorageConfig::default()
+        };
+        let engine = StorageEngine::new_with_config(1 << 20, false, config, &[]).unwrap();
+        let cache = &engine.read_cache;
+        let key = |i| BlockKey::new("ns".into(), vec![i]);
+        for (id, bytes) in [(1, 40), (2, 60), (3, 60), (4, 10), (5, 120), (6, 10)] {
+            cache.insert_retained_for_test(key(id), sized_block(&engine, bytes));
+        }
+        cache.mark_reclaimable_keys(&[key(2), key(3)], DemotionReason::TransferRelease);
+
+        let evict = || {
+            cache
+                .remove_lru_batch(RECLAIM_BATCH_SIZE)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        // The retained block fits, but cannot jump ahead of the next reclaimable block.
+        assert_eq!(evict(), [key(2)]);
+        assert_eq!(evict(), [key(3), key(1)]); // Exact fit across classes.
+        assert_eq!(evict(), [key(4)]);
+        assert_eq!(evict(), [key(5)]); // Oversized first victim.
+        assert_eq!(evict(), [key(6)]);
+    }
+
     #[tokio::test]
     async fn backup_candidates_follow_retained_tail_and_watermark() {
-        use crate::block::{RawBlock, Segment};
-        use crate::storage::{StorageConfig, StorageEngine};
-        use std::num::NonZeroU64;
-
         const BLOCK: u64 = 100;
         let engine =
             StorageEngine::new_with_config(1 << 20, false, StorageConfig::default(), &[]).unwrap();
-        let sized_block = || {
-            let alloc = engine
-                .allocate(NonZeroU64::new(BLOCK).unwrap(), None)
-                .expect("test pool should have space");
-            let ptr = alloc.as_non_null();
-            Arc::new(SealedBlock::from_slots(vec![(
-                RawBlock::new(vec![Segment::new(ptr, BLOCK as usize, alloc)]),
-                pegaflow_common::NumaNode::UNKNOWN,
-            )]))
-        };
         // Ten 100-byte blocks fill a 1000-byte cache.
         let cache = ReadCache::new(1000, false, None);
         let keys: Vec<BlockKey> = (0..10u8)
             .map(|i| BlockKey::new("ns".into(), vec![i]))
             .collect();
-        let pinned = sized_block();
+        let pinned = sized_block(&engine, BLOCK);
         for (i, key) in keys.iter().enumerate() {
             let block = if i == 1 {
                 Arc::clone(&pinned)
             } else {
-                sized_block()
+                sized_block(&engine, BLOCK)
             };
             cache.insert_retained_for_test(key.clone(), block);
         }
