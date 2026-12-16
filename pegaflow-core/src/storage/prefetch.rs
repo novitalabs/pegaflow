@@ -625,16 +625,10 @@ impl PrefetchTaskResult {
 
         // Compare positions, since one read may serve repeated keys.
         // Only short reads can have fetched blocks beyond a gap filled by RAM.
-        let later: HashMap<_, _> = if self.fetched < self.found {
-            self.cache_inserts.iter().map(|(k, b)| (k, b)).collect()
-        } else {
-            HashMap::new()
-        };
-        read_cache.extend_prefix(&self.tail_keys, &mut self.ready_blocks, |key| {
-            let block = later.get(key)?;
-            self.fetched += 1;
-            Some(Arc::clone(*block))
-        });
+        let later = (self.fetched < self.found)
+            .then(|| self.cache_inserts.iter().map(|(k, b)| (k, b)).collect());
+        self.fetched +=
+            read_cache.extend_prefix(&self.tail_keys, &mut self.ready_blocks, later.as_ref());
     }
 }
 
@@ -653,7 +647,10 @@ fn rdma_registration_from_resident_keys(
 
 async fn run_prefetch_task(deps: PrefetchTaskDeps, input: PrefetchTaskInput) -> PrefetchTaskResult {
     let remaining_keys = &input.remaining_keys;
-    let namespace = &remaining_keys[0].namespace;
+    let Some(first) = remaining_keys.first() else {
+        return input.finish(None, 0, Vec::new());
+    };
+    let namespace = &first.namespace;
     let wait_for_full_prefix = input.wait_for_full_prefix;
     let remaining_hashes: Vec<_> = if deps.rdma_fetch.is_some() {
         remaining_keys.iter().map(|k| k.hash.clone()).collect()
