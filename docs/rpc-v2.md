@@ -37,7 +37,7 @@ A lease is consumed once per `LoadObjects` call that carries it and is released 
 
 ## Queries
 
-- `prefix_search = true` works like v1 `QueryPrefetch` without `wait_for_full_prefix`. It counts consecutive hits from `keys[0]` and prefetches misses from SSD or peers.
+- `prefix_search = true` counts consecutive hits from `keys[0]`. If a peer or SSD fills a gap, the completing poll checks RAM once more from the end of the fetched run. The lease includes every consecutive resident object up to the next gap.
 - `prefix_search = false` is a membership query. Unlike v1, it fetches every local miss it can find on SSD or on peers (MetaServer `members` lookup, then RDMA). It answers `Ready` only after those fetches finish; without a peer to ask, it checks SSD at once and answers `Ready` when SSD holds none. `hit_positions` lists the hit indices into `keys`. Checkpoint groups use it: the scheduler picks the highest point every checkpoint group holds and loads only that state of each.
 
 Poll a `Loading` answer with the returned `query_id` and the same keys.

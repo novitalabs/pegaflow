@@ -127,21 +127,32 @@ impl ReadCache {
 
     /// Scan cache for a prefix of `keys`, stopping at the first miss.
     pub(super) fn get_prefix_blocks(&self, keys: &[BlockKey]) -> (usize, Vec<Arc<SealedBlock>>) {
-        let mut hit = 0usize;
         let mut blocks = Vec::with_capacity(keys.len());
-        {
-            let mut inner = self.inner.lock();
-            for key in keys {
-                if let Some(block) = inner.cache.get(key) {
-                    refresh_recency(&mut inner, key);
-                    hit += 1;
-                    blocks.push(block);
-                } else {
-                    break;
-                }
+        self.extend_prefix(keys, &mut blocks, None);
+        (blocks.len(), blocks)
+    }
+
+    /// Extend the prefix and return the number of blocks supplied by the fetch.
+    pub(super) fn extend_prefix(
+        &self,
+        keys: &[BlockKey],
+        blocks: &mut Vec<Arc<SealedBlock>>,
+        fetched: Option<&HashMap<&BlockKey, &Arc<SealedBlock>>>,
+    ) -> usize {
+        let mut fetched_count = 0;
+        let mut inner = self.inner.lock();
+        for key in keys {
+            if let Some(block) = inner.cache.get(key) {
+                refresh_recency(&mut inner, key);
+                blocks.push(block);
+            } else if let Some(block) = fetched.and_then(|by_key| by_key.get(key)) {
+                blocks.push(Arc::clone(block));
+                fetched_count += 1;
+            } else {
+                break;
             }
         }
-        (hit, blocks)
+        fetched_count
     }
 
     pub(super) fn batch_insert(&self, blocks: Vec<(BlockKey, Arc<SealedBlock>)>) {
