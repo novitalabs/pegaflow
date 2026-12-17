@@ -569,7 +569,12 @@ impl ObjectStore {
             .ok_or_else(|| EngineError::InstanceMissing(format!("{instance} (device {device_id})")))
     }
 
-    fn query_consumers(&self, instance: &str, keys: &[ObjectKey]) -> Result<usize, EngineError> {
+    fn query_consumers(
+        &self,
+        instance: &str,
+        keys: &[ObjectKey],
+        prefix: bool,
+    ) -> Result<usize, EngineError> {
         let instances = self.instances.lock();
         let inst = instances
             .get(instance)
@@ -582,6 +587,11 @@ impl ObjectStore {
         for key in &keys[1..] {
             if key.namespace == first.namespace || !checked.insert(key.namespace) {
                 continue;
+            }
+            if prefix {
+                return Err(EngineError::InvalidArgument(
+                    "prefix queries require one namespace".into(),
+                ));
             }
             if inst.shape(&key.namespace)?.world_size != consumers
                 || inst.devices.values().any(|dev| {
@@ -734,11 +744,6 @@ impl PegaEngine {
                 "candidates are required only for membership queries".into(),
             ));
         }
-        if prefix_search && keys.windows(2).any(|w| w[0].namespace != w[1].namespace) {
-            return Err(EngineError::InvalidArgument(
-                "prefix queries require one namespace".into(),
-            ));
-        }
         for ranges in &columns {
             if ranges
                 .iter()
@@ -750,7 +755,9 @@ impl PegaEngine {
                 ));
             }
         }
-        let consumers = self.objects.query_consumers(instance_id, keys)?;
+        let consumers = self
+            .objects
+            .query_consumers(instance_id, keys, prefix_search)?;
         let keys: Vec<_> = keys.iter().map(ObjectKey::block_key).collect();
         let tag = format!("objects:{instance_id}:{query_id}");
         let status = if prefix_search && keys.is_empty() {
@@ -834,10 +841,9 @@ impl PegaEngine {
         let best = column_counts(&columns, found.iter().map(Option::is_none))
             .iter()
             .position(|&missing| missing == 0);
-        let selected: Vec<_> = best
-            .into_iter()
-            .flat_map(|i| columns[i].iter().cloned().flatten())
-            .collect();
+        let selected = best
+            .map(|i| std::mem::take(&mut columns[i]))
+            .unwrap_or_default();
         if !polled && best != Some(0) {
             // Only a deeper point can improve on the best local answer.
             columns.truncate(best.unwrap_or(columns.len()));
@@ -853,15 +859,14 @@ impl PegaEngine {
                 return ObjectQueryStatus::Loading { planned: None };
             }
         }
-        let selected_keys: Vec<_> = selected.iter().map(|&i| keys[i].clone()).collect();
-        let mut held = HashMap::new();
-        for ((i, key), resident) in selected
-            .into_iter()
-            .zip(&selected_keys)
-            .zip(self.storage.get_blocks_aligned(&selected_keys))
-        {
-            if let Some(block) = resident.or_else(|| found[i].clone()) {
-                held.insert(key.clone(), block);
+        let indices = selected.iter().cloned().flatten();
+        let selected_keys: Vec<_> = indices.clone().map(|i| keys[i].clone()).collect();
+        let resident = self.storage.get_blocks_aligned(&selected_keys);
+        let selected_count = selected_keys.len();
+        let mut held = HashMap::with_capacity(selected_count);
+        for ((i, key), block) in indices.zip(selected_keys).zip(resident) {
+            if let Some(block) = block.or_else(|| found[i].clone()) {
+                held.insert(key, block);
             }
         }
         // Unchosen columns can be resident too. These counters describe the
@@ -873,7 +878,7 @@ impl PegaEngine {
             .cache_block_misses
             .add((keys.len() - hits) as u64, &[]);
         ObjectQueryStatus::Ready {
-            hits: selected_keys.len(),
+            hits: selected_count,
             lease: (!held.is_empty()).then(|| {
                 self.query_leases
                     .create_objects(instance_id, held, consumers)

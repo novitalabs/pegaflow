@@ -485,7 +485,7 @@ def test_loading_polls_only_what_is_still_loading():
     [
         (5, 5, [20, 8], (20, True), 1, 0),
         (5, 4, [8], (8, True), 1, 0),
-        (5, 4, [20, 8], (8, True), 2, 1),
+        (5, 4, [20, 8], (8, True), 3, 1),
         (5, 4, [], (0, False), 1, 0),
         (3, 5, [20], (20, True), 2, 0),
     ],
@@ -507,33 +507,18 @@ def test_planned_prefix_asks_for_its_checkpoint_while_it_loads(
     # it, long before the fetch ends.
     assert s.get_num_new_matched_tokens(req, 0) == (None, False)
     assert rpc.queries[1][0] is False
-    # That answer stands when its point lies in the prefix the fetch stored.
-    # Only a point past it, or a prefix longer than planned without one, asks
-    # again; the first is the wasted query the stats count.
+    if requeries:
+        # A replacement that returns Loading must be polled under its own id.
+        rpc.members_loading = 1
+        assert s.get_num_new_matched_tokens(req, 0) == (None, False)
     assert s.get_num_new_matched_tokens(req, 0) == expected
-    assert [prefix for prefix, _ in rpc.queries].count(False) == member_queries
+    if requeries:
+        assert rpc.query_ids == ["", "", "q1", "", "q4"]
+    assert sum(not prefix for prefix, _ in rpc.queries) == member_queries
     stats = s.take_stats()
     assert stats["early_member_query_count"] == 1
     assert stats.get("early_member_requery_count", 0) == requeries
     assert len(rpc.leases) == (2 if expected[1] else 0)
-
-
-def test_shorter_prefix_polls_the_replacement_member_query_once():
-    layout = _layout(FULL4, CKPT4)
-    hashes = _hashes(5)
-    full, ckpt = layout.namespaces
-    stored = {(full.namespace, h) for h in hashes[:3]}
-    rpc = FakeRpc(stored | {(ckpt.namespace, hashes[i]) for i in (2, 4)})
-    rpc.loading, rpc.planned = 1, 5
-    scheduler = Scheduler(layout, rpc, "inst")
-    req = Req("short", 21, hashes)
-    assert scheduler.get_num_new_matched_tokens(req, 0) == (None, False)
-    rpc.members_loading = 1
-    assert scheduler.get_num_new_matched_tokens(req, 0) == (None, False)
-    assert scheduler.get_num_new_matched_tokens(req, 0) == (12, True)
-    assert rpc.query_ids == ["", "", "q1", "", "q4"]
-    assert scheduler.take_stats()["early_member_requery_count"] == 1
-    assert len(rpc.leases) == 2
 
 
 def test_early_member_query_uses_the_shortest_shard_plan():

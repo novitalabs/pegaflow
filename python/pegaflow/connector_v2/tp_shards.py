@@ -87,7 +87,7 @@ class TpShardQueries:
             rec.member_outcome = "one_miss"
             common = []
         else:
-            answers, common = self._realign(rec, keys, candidates, answers)
+            common = self._realign(rec, keys, candidates, answers)
             rec.member_outcome = "realigned_hit" if common else "different_positive"
         leases = tuple(lease for _, lease in answers if lease and common)
         return common, leases
@@ -131,15 +131,17 @@ class TpShardQueries:
         # Every node is asked before the pass waits. A prefix ends where the
         # shortest node does, by its answer or its plan.
         answers = []
-        plans: list[int | None] = []
+        planned: int | None = len(keys)
         for future in futures:
             try:
-                answers.append(future.result())
-                plans.append(len(answers[-1][0]))
+                answer = future.result()
+                answers.append(answer)
+                blocks = len(answer[0])
             except QueryLoading as fetch:
-                plans.append(fetch.planned)
-        if len(answers) < len(plans):
-            planned = None if None in plans else min(p for p in plans if p is not None)
+                blocks = fetch.planned
+            if planned is not None:
+                planned = None if blocks is None else min(planned, blocks)
+        if len(answers) < len(futures):
             raise QueryLoading(planned)
         return answers
 
@@ -149,7 +151,7 @@ class TpShardQueries:
         keys: QueryKeys,
         candidates: Candidates,
         answers: list[tuple[list[int], Lease | None]],
-    ) -> tuple[list[tuple[list[int], Lease | None]], list[int]]:
+    ) -> list[int]:
         """Ask the nodes that answered with other points for the leftmost one, once.
 
         Every node answers with its rightmost complete point, so no point right
@@ -169,7 +171,7 @@ class TpShardQueries:
                 self.release([first.lease])
                 first.lease = None
             answers[node] = answer
-        return answers, [column] if all(positions for positions, _ in again) else []
+        return [column] if all(positions for positions, _ in again) else []
 
     def _query_node(
         self,
@@ -179,13 +181,11 @@ class TpShardQueries:
         candidates: Candidates | None,
         realign: bool = False,
     ) -> tuple[list[int], Lease | None]:
-        slot = node, keys[0][0] if candidates is None else -1 - realign
+        slot = node, keys[0][0] if candidates is None else (-2 if realign else -1)
         ask = rec.asks.get(slot)
-        if ask and ask.hits is not None and (ask.keys, ask.candidates) != (keys, candidates):
-            self.release([ask.lease] if ask.lease else [])
-            ask = None
         if ask is None:
             ask = rec.asks[slot] = _Ask(keys, candidates)
+        same_request = (ask.keys, ask.candidates) == (keys, candidates)
         if ask.hits is None:
             layout, rpc = self._servers[node]
             node_keys = [(layout.namespaces[i].namespace, page) for i, page in ask.keys]
@@ -193,7 +193,6 @@ class TpShardQueries:
                 self._instance_id, node_keys, ask.candidates is None, ask.query_id, ask.candidates
             )
             if not hasattr(answer, "num_hit_blocks"):
-                same_request = (ask.keys, ask.candidates) == (keys, candidates)
                 raise QueryLoading(answer.planned_hit_blocks if same_request else None)
             hits = (
                 list(range(answer.num_hit_blocks))
@@ -203,7 +202,11 @@ class TpShardQueries:
             if answer.num_hit_blocks and not answer.lease:
                 raise RuntimeError(f"TP shard {node} returned hits without a lease")
             ask.hits, ask.lease = hits, ((node, answer.lease) if answer.lease else None)
-        if (ask.keys, ask.candidates) != (keys, candidates):
+        if not same_request:
+            # Finish the original fetch before replacing its query and lease.
+            del rec.asks[slot]
+            if ask.lease:
+                self.release([ask.lease])
             return self._query_node(rec, node, keys, candidates, realign)
         return ask.hits, ask.lease
 

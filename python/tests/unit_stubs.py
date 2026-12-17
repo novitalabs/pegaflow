@@ -215,8 +215,7 @@ def _install_native_extension_stub() -> None:
             return 0
 
     class _QueryLoading:
-        def __init__(self, planned_hit_blocks: int | None = None) -> None:
-            self.planned_hit_blocks = planned_hit_blocks
+        pass
 
     class _QueryReady:
         def __init__(self, num_hit_blocks: int = 0, lease: bytes = b"") -> None:

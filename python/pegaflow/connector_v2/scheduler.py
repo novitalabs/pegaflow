@@ -148,10 +148,6 @@ class Scheduler:
         rec.hit = hit
         return hit.p - local, True
 
-    def _on_gpu(self, i: int, keys: list[bytes], local: int) -> frozenset[int]:
-        bt = self._layout.namespaces[i].group.block_tokens
-        return frozenset(range(min(local // bt, len(keys))))
-
     def _lookup(self, rec: _Req, local: int) -> _Hit | None:
         request = rec.request
         layout = self._layout
@@ -184,40 +180,32 @@ class Scheduler:
         leases: dict[int, tuple[Lease, ...]] = {}
         present: list[frozenset[int]] = [frozenset()] * len(nss)
         members = [i for i, ns in enumerate(nss) if ns.group.kind != sem.FULL]
-        # Every full namespace is asked before the pass waits. `planned` is
-        # where the prefix ends if the running fetches deliver their plans.
+        # The shortest FULL result or plan bounds the recovery point. A
+        # pending fetch without a plan cannot yet promise any external pages.
         loading = False
-        planned: int | None = top
-        for i, ns in enumerate(nss):
-            if ns.group.kind != sem.FULL:
+        queries = rec.queries
+        for i, group in enumerate(groups):
+            if group.kind != sem.FULL:
                 continue
-            start = local // ns.group.block_tokens
-            hits, lease = [], None
-            blocks: int | None = 0
+            start = local // group.block_tokens
+            blocks = 0
             if start < len(keys[i]):
                 try:
-                    hits, lease = self._shards.query(rec.queries, [(i, k) for k in keys[i][start:]])
+                    hits, lease = self._shards.query(queries, [(i, k) for k in keys[i][start:]])
                     blocks = len(hits)
+                    if lease:
+                        leases[i] = lease
                 except QueryLoading as fetch:
-                    loading, blocks = True, fetch.planned
-            if lease:
-                leases[i] = lease
-            present[i] = frozenset(range(start + len(hits)))
-            top = min(top, (start + len(hits)) * ns.group.block_tokens)
-            if planned is not None and blocks is not None:
-                planned = min(planned, (start + blocks) * ns.group.block_tokens)
-            else:
-                planned = None
-        queries = rec.queries
+                    loading = True
+                    blocks = fetch.planned or 0
+            top = min(top, (start + blocks) * group.block_tokens)
+            if not loading:
+                present[i] = frozenset(range(start + blocks))
         if loading:
-            # A prefix fetch can take seconds, and nothing holds the recovery
-            # point it leads to meanwhile. Once the fetch is planned, ask for
-            # the point at its planned end: the server leases it, or fetches
-            # it from a peer, before pressure evicts it.
-            if self._has_checkpoint and planned is not None:
-                planned -= planned % self._resume_step
-            if members and queries.early_top is None and planned is not None and planned > local:
-                queries.early_top = planned
+            if self._has_checkpoint:
+                top -= top % self._resume_step
+            if members and queries.early_top is None and top > local:
+                queries.early_top = top
                 self._count("early_member_query_count")
             if queries.early_top is not None and not queries.early_done:
                 with suppress(QueryLoading):
@@ -254,11 +242,11 @@ class Scheduler:
                 return None
             p, lease = point
             for i in members:
-                present[i] = self._on_gpu(i, keys[i], local)
+                on_gpu = local // groups[i].block_tokens
                 need = sem.needed(groups[i], p, n_tokens)
-                if any(b not in present[i] for b in need):
+                if need and need.stop > on_gpu:
                     leases[i] = lease
-                present[i] = present[i].union(need)
+                present[i] = frozenset(range(on_gpu)).union(need)
 
         hit = _Hit(p, local, present, keys, leases, n_tokens)
         if not self._wanted(hit, p):
@@ -282,7 +270,7 @@ class Scheduler:
         for i, group in enumerate(groups):
             if group.kind == sem.FULL:
                 continue
-            on_gpu = len(self._on_gpu(i, keys[i], local))
+            on_gpu = local // group.block_tokens
             through = on_gpu
             for column in reversed(range(len(points))):
                 need = sem.needed(group, points[column], n_tokens)

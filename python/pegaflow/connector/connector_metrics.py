@@ -386,21 +386,15 @@ class PegaPromMetrics(KVConnectorPromMetrics):
         )
         self.counter_load_failure = _bind_metric_per_engine(self, counter_load_failure)
 
-        counter_early_member_query = self._counter_cls(
-            name="vllm:pega_early_member_query_total",
-            documentation="Lookups that asked for the recovery point while the prefix fetch ran.",
-            labelnames=labelnames,
-        )
-        self.counter_early_member_query = _bind_metric_per_engine(self, counter_early_member_query)
-
-        counter_early_member_requery = self._counter_cls(
-            name="vllm:pega_early_member_requery_total",
-            documentation="Early recovery point queries asked again for a shorter prefix.",
-            labelnames=labelnames,
-        )
-        self.counter_early_member_requery = _bind_metric_per_engine(
-            self, counter_early_member_requery
-        )
+        self.early_member_counters = {}
+        for name, description in (
+            ("early_member_query", "Recovery point queries started while the prefix loaded."),
+            ("early_member_requery", "Early queries repeated for a shorter prefix."),
+        ):
+            counter = self._counter_cls(
+                name=f"vllm:pega_{name}_total", documentation=description, labelnames=labelnames
+            )
+            self.early_member_counters[f"{name}_count"] = _bind_metric_per_engine(self, counter)
 
         # Histogram for save operations
         histogram_save_duration = self._histogram_cls(
@@ -455,13 +449,9 @@ class PegaPromMetrics(KVConnectorPromMetrics):
         for blocks in transfer_stats_data.get("prefetch_blocks", []):
             self.histogram_prefetch_blocks[engine_idx].observe(blocks)
 
-        # Counter: recovery point queries sent ahead of the prefix fetch
-        early_queries = transfer_stats_data.get("early_member_query_count", 0)
-        if early_queries > 0:
-            self.counter_early_member_query[engine_idx].inc(early_queries)
-        early_requeries = transfer_stats_data.get("early_member_requery_count", 0)
-        if early_requeries > 0:
-            self.counter_early_member_requery[engine_idx].inc(early_requeries)
+        for key, counter in self.early_member_counters.items():
+            if count := transfer_stats_data.get(key, 0):
+                counter[engine_idx].inc(count)
 
         # Histogram: load duration (worker-side)
         for duration in transfer_stats_data.get("load_duration", []):
