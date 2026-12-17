@@ -16,8 +16,12 @@ pegaflow-server
 - `--enable-lfu-admission`: Enable TinyLFU cache admission policy (default: plain LRU)
 - `--disable-numa-affinity`: Disable NUMA-aware memory allocation (default: enabled)
 - `--blockwise-alloc`: Allocate each block separately instead of contiguous batch allocation. Reduces memory fragmentation when blocks are freed in different order (default: `false`)
-- `--max-reclaim-bytes` limits each pressure eviction pass to 512 blocks and a positive resident byte budget (default `4gb`, 4 GiB). V1 blocks and V2 objects use the same rule. An oversized first eligible block is evicted alone. The allocator checks for contiguous space between passes.
 - `--log-level`: Log level: `trace`, `debug`, `info`, `warn`, `error` (default: `info`)
+
+Under memory pressure, V1 blocks and V2 objects share the same eviction limits.
+Each pass removes up to 512 blocks or 4 GiB of resident data, whichever comes first.
+If the first eligible block exceeds 4 GiB, it is evicted alone.
+The allocator checks for contiguous space after each pass.
 
 ### HTTP & Metrics
 

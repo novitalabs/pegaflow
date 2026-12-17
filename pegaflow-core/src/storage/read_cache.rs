@@ -42,7 +42,6 @@ struct ClassBytes {
 pub(crate) struct ReadCache {
     inner: Mutex<ReadCacheInner>,
     capacity_bytes: u64,
-    max_reclaim_bytes: u64,
     /// Reclaimable share of capacity that decode backups keep ready.
     backup_reclaimable_percent: u64,
 }
@@ -105,14 +104,8 @@ impl ReadCache {
                 pressured: false,
             }),
             capacity_bytes: capacity_bytes as u64,
-            max_reclaim_bytes: super::DEFAULT_MAX_RECLAIM_BYTES,
             backup_reclaimable_percent: DEFAULT_BACKUP_RECLAIMABLE_PERCENT,
         }
-    }
-
-    pub(super) fn with_max_reclaim_bytes(mut self, bytes: u64) -> Self {
-        self.max_reclaim_bytes = bytes;
-        self
     }
 
     pub(crate) fn with_backup_reclaimable_percent(mut self, percent: u64) -> Self {
@@ -256,7 +249,8 @@ impl ReadCache {
     pub(super) fn remove_lru_batch(&self, batch_size: usize) -> Vec<(BlockKey, Arc<SealedBlock>)> {
         let removed = {
             let mut inner = self.inner.lock();
-            let removed = remove_pressure_victims(&mut inner, batch_size, self.max_reclaim_bytes);
+            let removed =
+                remove_pressure_victims(&mut inner, batch_size, super::RECLAIM_BATCH_BYTES);
             inner.pressured |= !removed.is_empty();
             removed
         };
@@ -758,28 +752,29 @@ mod tests {
 
     #[tokio::test]
     async fn pressure_reclaim_shares_one_byte_budget_across_lru_classes() {
-        let config = StorageConfig {
-            max_reclaim_bytes: 100,
-            ..StorageConfig::default()
-        };
-        let engine = StorageEngine::new_with_config(1 << 20, false, config, &[]).unwrap();
+        let engine =
+            StorageEngine::new_with_config(1 << 20, false, StorageConfig::default(), &[]).unwrap();
         let cache = &engine.read_cache;
         let key = |i| BlockKey::new("ns".into(), vec![i]);
+        let pinned = sized_block(&engine, 100);
+        cache.insert_retained_for_test(key(0), Arc::clone(&pinned));
         for (id, bytes) in [(1, 40), (2, 60), (3, 60), (4, 10), (5, 120), (6, 10)] {
             cache.insert_retained_for_test(key(id), sized_block(&engine, bytes));
         }
-        cache.mark_reclaimable_keys(&[key(2), key(3)], DemotionReason::TransferRelease);
+        cache.mark_reclaimable_keys(&[key(0), key(2), key(3)], DemotionReason::TransferRelease);
 
         let evict = || {
-            cache
-                .remove_lru_batch(RECLAIM_BATCH_SIZE)
+            let removed = remove_pressure_victims(&mut cache.inner.lock(), RECLAIM_BATCH_SIZE, 100);
+            removed
                 .into_iter()
-                .map(|(k, _)| k)
+                .map(|victim| victim.key)
                 .collect::<Vec<_>>()
         };
         // The retained block fits, but cannot jump ahead of the next reclaimable block.
         assert_eq!(evict(), [key(2)]);
         assert_eq!(evict(), [key(3), key(1)]); // Exact fit across classes.
+        drop(pinned);
+        assert_eq!(evict(), [key(0)]); // Eligible again after release.
         assert_eq!(evict(), [key(4)]);
         assert_eq!(evict(), [key(5)]); // Oversized first victim.
         assert_eq!(evict(), [key(6)]);

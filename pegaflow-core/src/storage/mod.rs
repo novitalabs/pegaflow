@@ -30,10 +30,10 @@ pub(crate) use prefetch::{MembersFetched, MembersPoll};
 pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
 use write_path::{InsertDeps, WritePipeline};
 
-// Each reclaim iteration emits one MetaServer removal command; a small batch
-// turns an eviction burst into a command flood that overflows the removal queue.
+// Batch small blocks to limit MetaServer removal traffic. Cap resident bytes
+// so large blocks do not drain the pool before the next allocation check.
 const RECLAIM_BATCH_SIZE: usize = 512;
-const DEFAULT_MAX_RECLAIM_BYTES: u64 = 4 << 30;
+const RECLAIM_BATCH_BYTES: u64 = 4 << 30;
 pub const DEFAULT_RDMA_QPS_PER_PEER: usize = 2;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +62,6 @@ pub struct StorageConfig {
     /// Allocate each block separately instead of contiguous batch allocation.
     /// Reduces fragmentation when blocks are freed in different order.
     pub blockwise_alloc: bool,
-    /// Resident byte budget per pressure eviction pass. The first block may exceed it.
-    pub max_reclaim_bytes: u64,
     /// Transfer lock timeout for cross-node RDMA transfers.
     pub transfer_lock_timeout: Duration,
     /// MetaServer address for p2p block discovery + registration (None = disabled).
@@ -103,7 +101,6 @@ impl Default for StorageConfig {
             rdma_qps_per_peer: DEFAULT_RDMA_QPS_PER_PEER,
             enable_numa_affinity: true,
             blockwise_alloc: false,
-            max_reclaim_bytes: DEFAULT_MAX_RECLAIM_BYTES,
             transfer_lock_timeout: Duration::from_secs(120),
             metaserver_addr: None,
             advertise_addr: None,
@@ -137,9 +134,6 @@ impl StorageEngine {
         config: StorageConfig,
         numa_nodes: &[NumaNode],
     ) -> Result<Arc<Self>, String> {
-        if config.max_reclaim_bytes == 0 {
-            return Err("max_reclaim_bytes must be greater than zero".into());
-        }
         let value_size_hint = config.hint_value_size_bytes.filter(|size| *size > 0);
         let unit_hint = value_size_hint.and_then(|size| NonZeroU64::new(size as u64));
         let max_prefetch_blocks = config.max_prefetch_blocks;
@@ -185,7 +179,6 @@ impl StorageEngine {
         // Sub-components
         let read_cache = Arc::new(
             ReadCache::new(capacity_bytes, config.enable_lfu_admission, value_size_hint)
-                .with_max_reclaim_bytes(config.max_reclaim_bytes)
                 .with_backup_reclaimable_percent(config.backup_reclaimable_percent),
         );
 

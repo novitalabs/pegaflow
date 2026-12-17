@@ -153,11 +153,6 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub blockwise_alloc: bool,
 
-    /// Resident byte limit per pressure eviction pass (up to 512 blocks).
-    /// A single oversized block can be evicted on its own.
-    #[arg(long, default_value = "4gb", value_parser = parse_nonzero_memory_size)]
-    pub max_reclaim_bytes: usize,
-
     /// RDMA NIC names for inter-node transfer (e.g. --nics mlx5_0,mlx5_1 or --nics mlx5_0 mlx5_1).
     /// When set, pinned memory is registered for RDMA access on these NICs.
     #[arg(long, value_delimiter = ',', value_parser = parse_nic_name, num_args = 1..)]
@@ -208,7 +203,7 @@ pub struct Cli {
     /// Decode backup: most bytes one pulled plan copies on a backup target
     /// (e.g. 256mb). Smaller plans hold the NICs for shorter bursts, leaving
     /// room for KV transfers between them.
-    #[arg(long, default_value = "256mb", value_parser = parse_nonzero_memory_size)]
+    #[arg(long, default_value = "256mb", value_parser = parse_backup_pull_max_bytes)]
     pub backup_pull_max_bytes: usize,
 
     /// Decode backup: copy bandwidth limit per second on a backup target
@@ -218,7 +213,7 @@ pub struct Cli {
     pub backup_max_bandwidth: usize,
 }
 
-fn parse_nonzero_memory_size(s: &str) -> Result<usize, String> {
+fn parse_backup_pull_max_bytes(s: &str) -> Result<usize, String> {
     let v = parse_memory_size(s)?;
     if v == 0 {
         return Err("must be greater than 0".to_string());
@@ -595,7 +590,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         rdma_qps_per_peer: cli.qps_per_peer,
         enable_numa_affinity: !cli.disable_numa_affinity,
         blockwise_alloc: cli.blockwise_alloc,
-        max_reclaim_bytes: cli.max_reclaim_bytes as u64,
         transfer_lock_timeout: Duration::from_secs(cli.transfer_lock_timeout_secs),
         metaserver_addr: cli.metaserver_addr.clone(),
         advertise_addr,
@@ -785,16 +779,6 @@ mod tests {
             expected_hll_windows()
         );
         assert_eq!(cli.metric_hll_bucket_bits, 16);
-    }
-
-    #[test]
-    fn cli_reclaim_budget() {
-        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
-        assert_eq!(
-            cli.max_reclaim_bytes as u64,
-            pegaflow_core::StorageConfig::default().max_reclaim_bytes
-        );
-        assert!(Cli::try_parse_from(["pegaflow-server", "--max-reclaim-bytes", "0"]).is_err());
     }
 
     #[test]
