@@ -7,9 +7,12 @@ use crate::block::{BlockKey, SealedBlock};
 use crate::cache::{CacheInsertOutcome, TinyLfuCache};
 use crate::metrics::{
     CACHE_CLASS_RECLAIMABLE, CACHE_CLASS_RETAINED, CACHE_RESIDENCE_REASON_CLEANUP,
-    CACHE_RESIDENCE_REASON_PRESSURE, DEMOTION_BACKUP_HINT, DEMOTION_RECLAIM_HINT,
-    DEMOTION_TRANSFER, core_metrics,
+    CACHE_RESIDENCE_REASON_PRESSURE, DEMOTION_BACKUP_HINT, DEMOTION_PREFIX_EVICTION,
+    DEMOTION_RECLAIM_HINT, DEMOTION_TRANSFER, core_metrics,
 };
+
+mod refresh;
+pub(crate) use refresh::PrefixBlockGroup;
 
 /// Why resident blocks moved from retained to reclaimable.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -20,6 +23,8 @@ pub(crate) enum DemotionReason {
     ReclaimHint,
     /// The MetaServer reported a live decode backup for reported candidates.
     BackupHint,
+    /// Prefix refresh soft-demoted superseded intermediate checkpoints or SWA blocks.
+    PrefixEviction,
 }
 
 impl DemotionReason {
@@ -28,6 +33,7 @@ impl DemotionReason {
             Self::TransferRelease => &*DEMOTION_TRANSFER,
             Self::ReclaimHint => &*DEMOTION_RECLAIM_HINT,
             Self::BackupHint => &*DEMOTION_BACKUP_HINT,
+            Self::PrefixEviction => &*DEMOTION_PREFIX_EVICTION,
         }
     }
 }
@@ -71,6 +77,8 @@ struct ResidentMetadata {
     generation: u64,
     /// Footprint at insertion, used for per-class byte accounting.
     bytes: u64,
+    /// Reason this block entered `reclaimable`; `None` while `retained`.
+    demotion_reason: Option<DemotionReason>,
 }
 
 struct RemovedResident {
@@ -350,7 +358,7 @@ impl ReadCache {
         }
 
         let mut inner = self.inner.lock();
-        let mut moved = Demoted::default();
+        let mut moved = ClassMovement::default();
         for hash in hashes {
             let key = BlockKey::new(namespace.to_string(), hash.clone());
             if let Some(&generation) = generations.get(hash) {
@@ -358,29 +366,32 @@ impl ReadCache {
                     &mut inner,
                     &key,
                     Some(generation),
+                    DemotionReason::ReclaimHint,
                 ));
             }
         }
-        moved.record(DemotionReason::ReclaimHint);
+        moved.record_demotion(DemotionReason::ReclaimHint);
     }
 
     /// Move resident blocks to the reclaimable replacement class.
     ///
     /// The caller supplies complete keys so serving-side paths can classify
     /// the exact blocks they exposed without reconstructing namespace/hash
-    /// pairs. Missing blocks and blocks already in the reclaimable class are
-    /// ignored. Returns the number of blocks moved.
+    /// pairs. A peer hint supersedes a local prefix demotion even if the
+    /// block is already reclaimable. Returns the number of blocks moved.
     pub(crate) fn mark_reclaimable_keys(&self, keys: &[BlockKey], reason: DemotionReason) -> usize {
         if keys.is_empty() {
             return 0;
         }
 
         let mut inner = self.inner.lock();
-        let mut moved = Demoted::default();
+        let mut moved = ClassMovement::default();
         for key in keys {
-            moved.add(mark_reclaimable_with_generation(&mut inner, key, None));
+            moved.add(mark_reclaimable_with_generation(
+                &mut inner, key, None, reason,
+            ));
         }
-        moved.record(reason)
+        moved.record_demotion(reason)
     }
 
     /// Bytes of retained blocks to offer for decode backup right now.
@@ -483,6 +494,7 @@ fn insert_block(
                     inserted_at: Instant::now(),
                     generation,
                     bytes: footprint_bytes,
+                    demotion_reason: None,
                 },
             );
             *class_bytes(inner, class) += footprint_bytes;
@@ -541,14 +553,14 @@ fn refresh_recency(inner: &mut ReadCacheInner, key: &BlockKey) {
     );
 }
 
-/// Blocks and bytes moved from retained to reclaimable in one batch.
+/// Blocks and bytes moved between replacement classes in one batch.
 #[derive(Default)]
-struct Demoted {
+struct ClassMovement {
     blocks: i64,
     bytes: i64,
 }
 
-impl Demoted {
+impl ClassMovement {
     fn add(&mut self, bytes: Option<u64>) {
         if let Some(bytes) = bytes {
             self.blocks += 1;
@@ -556,22 +568,27 @@ impl Demoted {
         }
     }
 
-    /// Update the class metrics once per batch; returns the block count.
-    fn record(self, reason: DemotionReason) -> usize {
+    fn record_demotion(self, reason: DemotionReason) -> usize {
         if self.blocks > 0 {
-            let m = core_metrics();
-            m.cache_class_demotions
+            core_metrics()
+                .cache_class_demotions
                 .add(self.blocks as u64, reason.attributes());
-            m.cache_resident_blocks
-                .add(-self.blocks, &*CACHE_CLASS_RETAINED);
-            m.cache_resident_blocks
-                .add(self.blocks, &*CACHE_CLASS_RECLAIMABLE);
-            m.cache_resident_bytes_by_class
-                .add(-self.bytes, &*CACHE_CLASS_RETAINED);
-            m.cache_resident_bytes_by_class
-                .add(self.bytes, &*CACHE_CLASS_RECLAIMABLE);
+            self.record(ResidentClass::Retained, ResidentClass::Reclaimable);
         }
         self.blocks as usize
+    }
+
+    fn record(&self, from: ResidentClass, to: ResidentClass) {
+        if self.blocks == 0 {
+            return;
+        }
+        let m = core_metrics();
+        m.cache_resident_blocks.add(-self.blocks, from.attributes());
+        m.cache_resident_blocks.add(self.blocks, to.attributes());
+        m.cache_resident_bytes_by_class
+            .add(-self.bytes, from.attributes());
+        m.cache_resident_bytes_by_class
+            .add(self.bytes, to.attributes());
     }
 }
 
@@ -580,8 +597,18 @@ fn mark_reclaimable_with_generation(
     inner: &mut ReadCacheInner,
     key: &BlockKey,
     expected_generation: Option<u64>,
+    reason: DemotionReason,
 ) -> Option<u64> {
     if !inner.cache.contains_key(key) {
+        return None;
+    }
+    if let Some(metadata) = inner.reclaimable.peek_mut(key) {
+        if metadata.demotion_reason == Some(DemotionReason::PrefixEviction)
+            && reason != DemotionReason::PrefixEviction
+            && expected_generation.is_none_or(|generation| metadata.generation == generation)
+        {
+            metadata.demotion_reason = Some(reason);
+        }
         return None;
     }
     if let Some(expected_generation) = expected_generation {
@@ -590,7 +617,8 @@ fn mark_reclaimable_with_generation(
             _ => return None,
         }
     }
-    if let Some(metadata) = inner.retained.remove(key) {
+    if let Some(mut metadata) = inner.retained.remove(key) {
+        metadata.demotion_reason = Some(reason);
         inner.class_bytes.retained -= metadata.bytes;
         inner.class_bytes.reclaimable += metadata.bytes;
         inner.reclaimable.insert(key.clone(), metadata);
@@ -1281,5 +1309,193 @@ mod tests {
             cache.batch_insert_resident_keys(vec![(key.clone(), make_block())]),
             vec![key]
         );
+    }
+
+    fn prefix_group(
+        ns: &str,
+        pages: u8,
+        block_tokens: usize,
+        window_tokens: usize,
+    ) -> PrefixBlockGroup {
+        PrefixBlockGroup {
+            keys: (0..pages)
+                .map(|i| BlockKey::new(ns.into(), vec![i]))
+                .collect(),
+            block_tokens,
+            window_tokens,
+            window_start_block: None,
+        }
+    }
+
+    fn insert_pages(cache: &ReadCache, keys: &[BlockKey]) {
+        cache.batch_insert(keys.iter().map(|k| (k.clone(), make_block())).collect());
+    }
+
+    fn evict(cache: &ReadCache, count: usize) -> Vec<BlockKey> {
+        cache
+            .remove_lru_batch(count)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    #[test]
+    fn refresh_full_and_window_without_demotion_interleaves_by_token_end() {
+        let full = prefix_group("f", 4, 128, 0);
+        let window = prefix_group("w", 4, 128, 255);
+        for windows in [&[][..], std::slice::from_ref(&window)] {
+            let cache = make_cache();
+            insert_pages(&cache, &full.keys);
+            for w in windows {
+                insert_pages(&cache, &w.keys);
+            }
+            cache.mark_reclaimable_keys(&full.keys[..1], DemotionReason::TransferRelease);
+            assert_eq!(
+                cache.refresh_prefix(std::slice::from_ref(&full), &[], windows, 0),
+                0
+            );
+            assert_class(&cache, &full.keys[0], ResidentClass::Reclaimable);
+            assert_eq!(evict(&cache, 1), full.keys[..1]);
+            let mut expected = Vec::new();
+            for i in (0..4).rev() {
+                expected.extend(windows.iter().map(|w| w.keys[i].clone()));
+                if i > 0 {
+                    expected.push(full.keys[i].clone());
+                }
+            }
+            assert_eq!(evict(&cache, 8), expected);
+        }
+    }
+
+    #[test]
+    fn refresh_keeps_first_checkpoint_per_interval_and_last_resident_tip() {
+        let cache = make_cache();
+        let full = prefix_group("f", 12, 128, 0);
+        let ckpt = prefix_group("c", 6, 256, 0);
+        insert_pages(&cache, &full.keys);
+        insert_pages(&cache, &ckpt.keys[..5]);
+        let f = full.keys.clone();
+        let c = ckpt.keys.clone();
+        // 256 and 768 are the first checkpoints in their bins. 1280 is the tip.
+        assert_eq!(cache.refresh_prefix(&[full], &[ckpt], &[], 512), 2);
+        assert_eq!(evict(&cache, 2), [c[1].clone(), c[3].clone()]);
+        let expected = [
+            &f[11], &f[10], &f[9], &f[8], &f[7], &f[6], &c[4], &f[5], &f[4], &f[3], &f[2], &c[2],
+            &f[1], &f[0], &c[0],
+        ];
+        assert_eq!(evict(&cache, 15), expected.map(Clone::clone));
+    }
+
+    #[test]
+    fn refresh_swa_preserves_windows_including_the_tip_of_an_aborted_save() {
+        for (resident, interval, dropped) in [(10, 640, vec![2, 5, 6, 7]), (6, 1024, vec![2, 3])] {
+            let cache = make_cache();
+            let full = prefix_group("f", 10, 128, 0);
+            let window = prefix_group("w", 10, 128, 255);
+            insert_pages(&cache, &full.keys[..resident]);
+            insert_pages(&cache, &window.keys[..resident]);
+            let expected: Vec<_> = dropped
+                .into_iter()
+                .map(|i| window.keys[i].clone())
+                .collect();
+            assert_eq!(
+                cache.refresh_prefix(&[full], &[], &[window], interval),
+                expected.len()
+            );
+            assert_eq!(evict(&cache, expected.len()), expected);
+        }
+    }
+
+    #[test]
+    fn refresh_interleaves_retained_points_and_demotes_uncovered_windows() {
+        let cache = make_cache();
+        let full = prefix_group("f", 8, 128, 0);
+        let ckpt = prefix_group("c", 8, 128, 0);
+        let win = prefix_group("w", 8, 128, 127);
+        insert_pages(&cache, &full.keys);
+        insert_pages(&cache, &win.keys);
+        for i in [0, 2, 4, 5, 7] {
+            insert_pages(&cache, &ckpt.keys[i..=i]);
+        }
+        let (f, c, w) = (full.keys.clone(), ckpt.keys.clone(), win.keys.clone());
+        assert_eq!(cache.refresh_prefix(&[full], &[ckpt], &[win], 512), 7);
+        let demoted = [&w[1], &c[2], &w[2], &w[3], &c[5], &w[5], &w[6]];
+        assert_eq!(evict(&cache, 7), demoted.map(Clone::clone));
+        let retained = [
+            &w[7], &f[7], &f[6], &f[5], &c[7], &w[4], &f[4], &f[3], &f[2], &f[1], &c[4], &w[0],
+            &f[0], &c[0],
+        ];
+        assert_eq!(evict(&cache, 14), retained.map(Clone::clone));
+    }
+
+    #[test]
+    fn refresh_promotes_a_shared_tip_unless_a_peer_has_copied_it() {
+        let cache = make_cache();
+        let full = prefix_group("f", 6, 128, 0);
+        let ckpt = prefix_group("c", 6, 128, 0);
+        insert_pages(&cache, &full.keys);
+        insert_pages(&cache, &ckpt.keys);
+        let refresh = |pages| {
+            cache.refresh_prefix(
+                &[prefix_group("f", pages, 128, 0)],
+                &[prefix_group("c", pages, 128, 0)],
+                &[],
+                768,
+            )
+        };
+        assert_eq!(refresh(6), 4);
+        assert_class(&cache, &ckpt.keys[1], ResidentClass::Reclaimable);
+        assert_eq!(refresh(2), 0);
+        assert_class(&cache, &ckpt.keys[1], ResidentClass::Retained);
+        // A peer copied one retained page and one previously demoted page.
+        assert_eq!(
+            cache.mark_reclaimable_keys(&ckpt.keys[1..3], DemotionReason::TransferRelease),
+            1
+        );
+        for pages in [2, 3] {
+            refresh(pages);
+            assert_class(
+                &cache,
+                &ckpt.keys[pages as usize - 1],
+                ResidentClass::Reclaimable,
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_keeps_the_last_checkpoint_with_a_complete_swa_window() {
+        let page = 1408;
+        let full = prefix_group("f", 4, page, 0);
+        let checkpoints = ["k0", "k1", "k2"].map(|ns| prefix_group(ns, 4, page, 0));
+        for (start, resident, remaining) in [
+            (None, &[0, 1, 2][..], [true, true, true, false]),
+            (Some(2), &[0, 2][..], [false, false, true, false]),
+        ] {
+            let cache = make_cache();
+            let mut window = prefix_group("w", 4, page, 2047);
+            window.window_start_block = start;
+            // Ordinary SWA needs pages 1 and 2 at the third checkpoint.
+            // The drafter reads from page 2 onward, so sparse page 1 is immaterial.
+            for k in full
+                .keys
+                .iter()
+                .chain(checkpoints.iter().flat_map(|g| &g.keys))
+                .chain(resident.iter().map(|&b| &window.keys[b]))
+            {
+                cache.batch_insert(vec![(k.clone(), make_block())]);
+            }
+            let demoted = cache.refresh_prefix(
+                std::slice::from_ref(&full),
+                &checkpoints,
+                std::slice::from_ref(&window),
+                86 * page,
+            );
+            drop(cache.remove_lru_batch(demoted));
+            // The shallowest checkpoint and the deepest complete tip at 4224 survive.
+            for g in &checkpoints {
+                assert_eq!(cache.contains_keys(&g.keys[..3]), [true, false, true]);
+            }
+            assert_eq!(cache.contains_keys(&window.keys), remaining);
+        }
     }
 }

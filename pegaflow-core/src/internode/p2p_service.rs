@@ -314,4 +314,11 @@ impl Engine for P2pTransferService {
     ) -> Result<Response<pb::LoadObjectsResponse>, Status> {
         Self::not_served("load_objects")
     }
+
+    async fn refresh_prefix(
+        &self,
+        _request: Request<pb::RefreshPrefixRequest>,
+    ) -> Result<Response<pb::RefreshPrefixResponse>, Status> {
+        Self::not_served("refresh_prefix")
+    }
 }

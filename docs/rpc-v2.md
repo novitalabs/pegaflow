@@ -12,6 +12,7 @@ V2 sits next to the v1 KV block RPCs in the same `Engine` service. A deployment 
 | `SaveObjects` | Devices that save | Copies each object's spans of every layer into its group's slots in pinned memory; returns after the copy |
 | `QueryObject` | Scheduler | Look up a prefix or one complete recovery point. Returns `Loading` during a fetch and `Ready` on completion. |
 | `LoadObjects` | Every device | Copies its group's slots of leased objects into the device's HBM; completion lands in a `LoadState` |
+| `RefreshPrefix` | Scheduler | Updates the eviction order of a finished request's resident pages |
 | `Release`, `Session` | Scheduler | Same as v1. The server only logs `SessionRequest.namespace` |
 
 Business errors come back in `ResponseStatus status` (`ok = false`). The gRPC status is only for transport errors.
@@ -113,6 +114,31 @@ The two-node GPU replay used TP8/DCP1. For TP8/DCP8, DCP reuses the eight TP ran
 The external-cache replay keeps global prefix caching enabled so vLLM hashes blocks and offers boundary states. Its vLLM 0.35 benchmark subclass overrides the bound cache manager's `prefix_cache_lookup_enabled(request)` to return false for measured requests and calls the original method for controls. This lets the scheduler ask PegaFlow with zero locally computed tokens. Setting `skip_reading_prefix_cache` also prevents the external hit. Verify the replay with `vllm:prompt_tokens_by_source_total` and the change in `pegaflow_load_bytes_total` on each server.
 
 Run the E2E suite with `PEGAFLOW_E2E_CONNECTOR=v2` to exercise the connector.
+
+## Prefix eviction order
+
+After a request finishes and its last save completes, the scheduler sends a
+best-effort `RefreshPrefix` hint to each TP shard. A full queue drops the hint.
+The server drains pending writes before updating local replacement order.
+
+For FULL-only layouts the server touches pages from right to left so the
+beginning of the prefix stays recent. For hybrid layouts it selects the first
+complete checkpoint in each interval and the deepest complete checkpoint.
+Each needs its sliding-window pages. A DFlash/DSpark draft window starts at
+the request tail, so earlier checkpoints can have an empty draft window.
+Without checkpoints the server selects complete windows at interval boundaries,
+the first full window and the deepest complete boundary.
+
+The server visits selected points from right to left. Within each replacement
+class it touches the window, the preceding FULL segment and then the checkpoint.
+Other intermediate checkpoints and uncovered window pages become `reclaimable`.
+A later request can promote these pages at its deepest point. Pages marked
+reclaimable by a peer transfer or MetaServer hint stay reclaimable.
+
+`pegaflow.eviction_alpha` defaults to 0.15. The connector estimates an interval
+that targets this ratio of intermediate checkpoint and window bytes to FULL
+bytes, rounded to a joint block boundary. Set it to 0 to disable demotion
+while keeping the recency refresh. `PEGAFLOW_EVICT_ALPHA` overrides the setting.
 
 ## Known Issues and Non-goals
 

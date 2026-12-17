@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import semantics as sem
 from .layout import Layout
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,33 @@ class TpShardQueries:
     def shutdown(self) -> None:
         if self._pool is not None:
             self._pool.shutdown()
+
+    def refresh_prefix(
+        self, keys: list[list[bytes]], request_tokens: int, keep_step_tokens: int
+    ) -> None:
+        """Send the same prefix with each shard's local namespace digests."""
+        for layout, rpc in self._servers:
+            groups: dict[str, list] = {kind: [] for kind in sem.KINDS}
+            for ns, pages in zip(layout.namespaces, keys, strict=True):
+                group = ns.group
+                start = (
+                    sem.needed(group, request_tokens, request_tokens).start
+                    if group.window_at_request_end
+                    else None
+                )
+                groups[group.kind].append(
+                    (ns.namespace, pages, group.block_tokens, group.window_tokens, start)
+                )
+            try:
+                rpc.refresh_prefix(
+                    self._instance_id,
+                    groups[sem.FULL],
+                    groups[sem.CHECKPOINT],
+                    groups[sem.WINDOW],
+                    keep_step_tokens,
+                )
+            except Exception:
+                logger.warning("[PegaKVConnectorV2] refresh_prefix failed", exc_info=True)
 
     def query(
         self, rec: QueryState, keys: QueryKeys, candidates: Candidates | None = None

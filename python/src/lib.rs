@@ -3,10 +3,11 @@ use pegaflow_core::LoadState;
 use pegaflow_proto::proto::engine::{
     DeviceRegion, HealthRequest, LeaseLoad, LoadBlockIds, LoadBlockTarget, LoadGroup,
     LoadObjectsRequest, LoadRequest, NamespaceMeta, NamespaceRole, ObjectKey, ObjectSpans,
-    QueryObjectRequest, QueryRequest, RegisterContextRequest, RegisterContextV2, ReleaseRequest,
-    ResponseStatus, SaveLayer, SaveObjectsRequest, SaveRequest, SessionEvent, SessionRequest,
-    ShutdownRequest, TransferMode, UnregisterRequest, engine_client::EngineClient,
-    load_block_target, query_object_request, query_object_response, query_response,
+    PrefixGroupKeys, QueryObjectRequest, QueryRequest, RefreshPrefixRequest,
+    RegisterContextRequest, RegisterContextV2, ReleaseRequest, ResponseStatus, SaveLayer,
+    SaveObjectsRequest, SaveRequest, SessionEvent, SessionRequest, ShutdownRequest, TransferMode,
+    UnregisterRequest, engine_client::EngineClient, load_block_target, query_object_request,
+    query_object_response, query_response,
 };
 use pyo3::{
     create_exception,
@@ -16,9 +17,16 @@ use pyo3::{
 };
 use std::{
     future::Future,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
-use tokio::runtime::{Handle, Runtime};
+use tokio::{
+    runtime::{Handle, Runtime},
+    sync::mpsc,
+};
 use tonic::{
     Code, Status as GrpcStatus, Streaming,
     transport::{Channel, Endpoint},
@@ -39,6 +47,10 @@ type PyLeaseLoad = (Vec<u8>, Vec<Vec<Option<u32>>>);
 /// `(offset, len)` pairs back to back.
 type PyObjectSpans = (PyObjectKey, u32, Vec<u8>);
 type PyObjectKey = (Vec<u8>, Vec<u8>);
+/// `(namespace, keys, block_tokens, window_tokens, window_start_block)` for `refresh_prefix`.
+type PyPrefixGroup = (Vec<u8>, Vec<Vec<u8>>, u32, u32, Option<u32>);
+const REFRESH_PREFIX_QUEUE_DEPTH: usize = 128;
+const REFRESH_PREFIX_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Get or create the global Tokio runtime (shared across all RPC calls)
 fn get_runtime() -> PyResult<&'static Runtime> {
@@ -258,6 +270,9 @@ struct EngineRpcClient {
     endpoint: String,
     client: EngineClient<Channel>,
     rt_handle: Handle,
+    // Only the V2 scheduler sends refresh hints. Workers and V1 never start this task.
+    refresh_tx: OnceLock<mpsc::Sender<RefreshPrefixRequest>>,
+    refresh_dropped: AtomicU64,
     /// Holds the server-streaming Session response if `start_session_watcher`
     /// was called. We never poll it — the hyper connection driver keeps the
     /// underlying HTTP/2 connection alive on its own. Keeping the Streaming
@@ -268,6 +283,31 @@ struct EngineRpcClient {
 }
 
 impl EngineRpcClient {
+    fn start_refresh_queue(&self) -> mpsc::Sender<RefreshPrefixRequest> {
+        let (tx, mut rx) = mpsc::channel::<RefreshPrefixRequest>(REFRESH_PREFIX_QUEUE_DEPTH);
+        let mut client = self.client.clone();
+        self.rt_handle.spawn(async move {
+            let mut failures = 0u64;
+            while let Some(req) = rx.recv().await {
+                let rpc = client.refresh_prefix(req);
+                let failure = match tokio::time::timeout(REFRESH_PREFIX_TIMEOUT, rpc).await {
+                    Ok(Ok(resp)) => match resp.into_inner().status {
+                        Some(status) if status.ok => continue,
+                        Some(status) => status.message,
+                        None => "missing response status".to_owned(),
+                    },
+                    Ok(Err(err)) => err.to_string(),
+                    Err(_) => "timeout".to_owned(),
+                };
+                failures += 1;
+                if failures.is_power_of_two() {
+                    log::warn!("refresh_prefix failed ({failures} total): {failure}");
+                }
+            }
+        });
+        tx
+    }
+
     /// Execute an RPC call with shared boilerplate:
     /// - get global runtime
     /// - clone channel
@@ -312,12 +352,12 @@ impl EngineRpcClient {
         let client = EngineClient::new(channel)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-        let rt_handle = rt.handle().clone();
-
         Ok(Self {
             endpoint,
             client,
-            rt_handle,
+            rt_handle: rt.handle().clone(),
+            refresh_tx: OnceLock::new(),
+            refresh_dropped: AtomicU64::new(0),
             session_stream: Mutex::new(None),
         })
     }
@@ -788,6 +828,51 @@ impl EngineRpcClient {
             Ok(c.load_objects(request).await?.into_inner())
         })
         .and_then(|r| check_v2_status("load_objects", r.status))
+    }
+
+    /// RPC V2: refresh a finished request's prefix in-class from rightmost to
+    /// leftmost and soft-demote superseded intermediate checkpoints / SWA blocks.
+    ///
+    /// Enqueues onto a bounded background channel and returns immediately
+    /// (fire-and-forget; drops the hint if the queue is full).
+    fn refresh_prefix(
+        &self,
+        instance_id: String,
+        full_groups: Vec<PyPrefixGroup>,
+        checkpoint_groups: Vec<PyPrefixGroup>,
+        window_groups: Vec<PyPrefixGroup>,
+        keep_step_tokens: u32,
+    ) {
+        let to_proto = |groups: Vec<PyPrefixGroup>| -> Vec<PrefixGroupKeys> {
+            groups
+                .into_iter()
+                .map(
+                    |(namespace, keys, block_tokens, window_tokens, window_start_block)| {
+                        PrefixGroupKeys {
+                            namespace,
+                            keys,
+                            block_tokens,
+                            window_tokens,
+                            window_start_block,
+                        }
+                    },
+                )
+                .collect()
+        };
+        let request = RefreshPrefixRequest {
+            instance_id,
+            full_groups: to_proto(full_groups),
+            checkpoint_groups: to_proto(checkpoint_groups),
+            window_groups: to_proto(window_groups),
+            keep_step_tokens,
+        };
+        let tx = self.refresh_tx.get_or_init(|| self.start_refresh_queue());
+        if let Err(err) = tx.try_send(request) {
+            let dropped = self.refresh_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped.is_power_of_two() {
+                log::warn!("dropped refresh_prefix hint ({dropped} total): {err}");
+            }
+        }
     }
 
     /// Release a query lease.

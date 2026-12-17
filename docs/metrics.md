@@ -104,7 +104,11 @@ PegaFlow exposes the following metrics for monitoring KV cache operations:
 
 - **pegaflow_cache_class_demotions_total** (Counter)
   - Blocks moved from retained to reclaimable
-  - Labels: `reason` (`transfer_release`: a peer finished copying it; `reclaim_hint`: the MetaServer reported enough owners at registration; `backup_hint`: the MetaServer reported a live decode backup)
+  - The `reason` label records why the block moved.
+    - `transfer_release` means a peer finished copying it.
+    - `reclaim_hint` means the MetaServer reported enough owners at registration.
+    - `backup_hint` means the MetaServer reported a live decode backup.
+    - `prefix_eviction` means a V2 prefix refresh lowered the priority of a checkpoint or sliding-window page. The block remains resident until eviction.
 
 - **pegaflow_cache_residence_duration_seconds** (Histogram)
   - RAM resident block lifetime from its first successful cache insertion to
