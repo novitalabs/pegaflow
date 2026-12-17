@@ -26,7 +26,7 @@ use pegaflow_common::NumaNode;
 use prefetch::PrefetchScheduler;
 #[cfg(feature = "rdma")]
 use prefetch::RdmaFetch;
-pub(crate) use prefetch::{MemberCandidates, MembersFetched, MembersPoll, column_counts};
+pub(crate) use prefetch::{MemberCandidates, MembersPoll, column_counts};
 pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
 use write_path::{InsertDeps, WritePipeline};
 

@@ -37,7 +37,7 @@ use crate::gpu_worker::{LoadCompletion, build_backend, spawn_pinned_worker, wait
 use crate::metrics::{core_metrics, record_cache_tier_block_requests};
 use crate::offload::{RawSaveBatch, RawSaveLayer};
 use crate::pinned_pool::{MappedPinnedPtr, PinnedAllocation};
-use crate::storage::{MemberCandidates, MembersFetched, MembersPoll, column_counts};
+use crate::storage::{MemberCandidates, MembersPoll, column_counts};
 use crate::transfer::{CopyDesc, TransferBackend, TransferMode};
 use crate::{EngineError, NumaNode, PegaEngine, QueryLeaseId};
 
@@ -770,7 +770,7 @@ impl PegaEngine {
             self.query_object_prefix(instance_id, &tag, &keys, consumers)
                 .await
         } else {
-            self.query_object_members(instance_id, &tag, &keys, columns, consumers)
+            self.query_object_members(instance_id, &tag, keys, columns, consumers)
                 .await
         };
         Ok((query_id, status))
@@ -812,7 +812,7 @@ impl PegaEngine {
         &self,
         instance_id: &str,
         tag: &str,
-        keys: &[BlockKey],
+        keys: Vec<BlockKey>,
         mut columns: Vec<Vec<Range<usize>>>,
         consumers: usize,
     ) -> ObjectQueryStatus {
@@ -821,21 +821,29 @@ impl PegaEngine {
         let (polled, fetched): (bool, HashMap<BlockKey, Arc<SealedBlock>>) =
             match self.storage.poll_members(tag).await {
                 MembersPoll::Loading => return ObjectQueryStatus::Loading { planned: None },
-                MembersPoll::Done(MembersFetched { rdma, ssd }) => {
+                MembersPoll::Done(result) => {
                     // Only the blocks a backing tier brought in: most keys are
                     // candidate checkpoints the client never uses, so their
                     // resident hits and misses would skew the tier mix.
-                    record_cache_tier_block_requests(0, rdma.len(), ssd.len(), 0);
-                    (true, rdma.into_iter().chain(ssd).collect())
+                    record_cache_tier_block_requests(0, result.rdma.len(), result.ssd.len(), 0);
+                    (
+                        true,
+                        result
+                            .rdma
+                            .into_iter()
+                            .chain(result.ssd)
+                            .chain(result.resident)
+                            .collect(),
+                    )
                 }
                 MembersPoll::Idle => (false, HashMap::new()),
             };
         // Probe without changing LRU order. Only the winning column is touched.
         let found = self
             .storage
-            .peek_blocks(keys)
+            .peek_blocks(&keys)
             .into_iter()
-            .zip(keys)
+            .zip(&keys)
             .map(|(resident, key)| resident.or_else(|| fetched.get(key).cloned()))
             .collect::<Vec<_>>();
         let best = column_counts(&columns, found.iter().map(Option::is_none))
@@ -844,23 +852,16 @@ impl PegaEngine {
         let selected = best
             .map(|i| std::mem::take(&mut columns[i]))
             .unwrap_or_default();
+        let indices = selected.iter().cloned().flatten();
+        let selected_keys: Vec<_> = indices.clone().map(|i| keys[i].clone()).collect();
         if !polled && best != Some(0) {
             // Only a deeper point can improve on the best local answer.
             columns.truncate(best.unwrap_or(columns.len()));
-            let candidates = MemberCandidates {
-                missing: keys
-                    .iter()
-                    .zip(&found)
-                    .map(|(k, hit)| hit.is_none().then(|| k.clone()))
-                    .collect(),
-                columns,
-            };
+            let candidates = MemberCandidates::new(keys, &found, columns);
             if self.storage.start_members(tag, candidates) {
                 return ObjectQueryStatus::Loading { planned: None };
             }
         }
-        let indices = selected.iter().cloned().flatten();
-        let selected_keys: Vec<_> = indices.clone().map(|i| keys[i].clone()).collect();
         let resident = self.storage.get_blocks_aligned(&selected_keys);
         let selected_count = selected_keys.len();
         let mut held = HashMap::with_capacity(selected_count);
@@ -876,7 +877,7 @@ impl PegaEngine {
         metrics.cache_block_hits.add(hits as u64, &[]);
         metrics
             .cache_block_misses
-            .add((keys.len() - hits) as u64, &[]);
+            .add((found.len() - hits) as u64, &[]);
         ObjectQueryStatus::Ready {
             hits: selected_count,
             lease: (!held.is_empty()).then(|| {
