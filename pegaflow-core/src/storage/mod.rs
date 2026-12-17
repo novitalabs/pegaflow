@@ -30,9 +30,10 @@ pub(crate) use prefetch::{MembersFetched, MembersPoll};
 pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
 use write_path::{InsertDeps, WritePipeline};
 
-// Each reclaim iteration emits one MetaServer removal command; a small batch
-// turns an eviction burst into a command flood that overflows the removal queue.
+// Batch small blocks to limit MetaServer removal traffic. Cap resident bytes
+// so large blocks do not drain the pool before the next allocation check.
 const RECLAIM_BATCH_SIZE: usize = 512;
+const RECLAIM_BATCH_BYTES: u64 = 4 << 30;
 pub const DEFAULT_RDMA_QPS_PER_PEER: usize = 2;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
