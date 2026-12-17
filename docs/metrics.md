@@ -266,6 +266,9 @@ and skip the extra RAM scan. This includes group membership fetches, which
 also count the actual result at `Ready`. A short result still carries no
 membership lease. Local-only V1 membership queries add no tier counts.
 V2 membership queries count only the blocks fetched via RDMA or SSD.
+A query can probe many candidate pages but fetch only one checkpoint and
+its window. The legacy hit and miss counters count the probed keys at
+completion. The V2 reply counts only the selected candidate's pages.
 
 For backing failure correlation, use the following counters.
 
@@ -292,6 +295,13 @@ Exported by vLLM (`vllm:pega_*`) from the connector's stats, not by the server.
     forward passes and take schedulable KV capacity.
   - Connector v2 does not report `vllm:pega_pending_save_requests`: its saves
     are tracked per step, and requests never wait on them to finish.
+- **vllm:pega_early_member_query_total** (Counter, connector v2 only)
+  - Counts lookups that start a recovery point query while the FULL prefix
+    is still loading. Polls and TP shards do not add extra counts.
+- **vllm:pega_early_member_requery_total** (Counter, connector v2 only)
+  - Counts early hits beyond the completed prefix that require a new query.
+    Divide by the early query count to see how often the first point was
+    too deep. A retry after an early miss and a longer prefix is excluded.
 
 ## Configuration
 

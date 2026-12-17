@@ -669,7 +669,9 @@ impl Engine for GrpcEngineService {
                             hit_positions: positions,
                         })
                     }
-                    PrefetchStatus::Loading => query_response::Outcome::Loading(QueryLoading {}),
+                    PrefetchStatus::Loading => {
+                        query_response::Outcome::Loading(QueryLoading::default())
+                    }
                 }
             } else if req.group_id > 0 {
                 // Membership query (hybrid-cache checkpoint groups): every
@@ -751,7 +753,9 @@ impl Engine for GrpcEngineService {
                             hit_positions: Vec::new(),
                         })
                     }
-                    PrefetchStatus::Loading => query_response::Outcome::Loading(QueryLoading {}),
+                    PrefetchStatus::Loading => {
+                        query_response::Outcome::Loading(QueryLoading::default())
+                    }
                 }
             };
 
@@ -1235,6 +1239,7 @@ impl Engine for GrpcEngineService {
             keys,
             prefix_search,
             query_id,
+            candidates,
         } = request.into_inner();
         trace_root!("rpc.query_object", root, || {
             [
@@ -1252,10 +1257,20 @@ impl Engine for GrpcEngineService {
                 .into_iter()
                 .map(|k| Self::object_key(Some(k)))
                 .collect::<Result<Vec<_>, Status>>()?;
+            let candidates = candidates
+                .into_iter()
+                .map(|candidate| {
+                    candidate
+                        .ranges
+                        .into_iter()
+                        .map(|r| r.start as usize..r.end as usize)
+                        .collect()
+                })
+                .collect();
             let query_id = (!query_id.is_empty()).then_some(query_id.as_str());
             let (query_id, answer) = self
                 .engine
-                .query_object(&instance_id, query_id, &keys, prefix_search)
+                .query_object(&instance_id, query_id, &keys, prefix_search, candidates)
                 .await
                 .map_err(Self::map_engine_error)?;
             // Reference hit rate, as v1: prefix queries only. Membership
@@ -1283,7 +1298,11 @@ impl Engine for GrpcEngineService {
             }));
         };
         let outcome = match answer {
-            ObjectQueryStatus::Loading => query_object_response::Outcome::Loading(QueryLoading {}),
+            ObjectQueryStatus::Loading { planned } => {
+                query_object_response::Outcome::Loading(QueryLoading {
+                    planned_hit_blocks: planned.map(|blocks| blocks as u64),
+                })
+            }
             ObjectQueryStatus::Ready {
                 hits,
                 lease,

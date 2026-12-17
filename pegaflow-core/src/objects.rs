@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,7 +37,7 @@ use crate::gpu_worker::{LoadCompletion, build_backend, spawn_pinned_worker, wait
 use crate::metrics::{core_metrics, record_cache_tier_block_requests};
 use crate::offload::{RawSaveBatch, RawSaveLayer};
 use crate::pinned_pool::{MappedPinnedPtr, PinnedAllocation};
-use crate::storage::{MembersFetched, MembersPoll};
+use crate::storage::{MemberCandidates, MembersPoll, column_counts};
 use crate::transfer::{CopyDesc, TransferBackend, TransferMode};
 use crate::{EngineError, NumaNode, PegaEngine, QueryLeaseId};
 
@@ -137,9 +138,10 @@ pub struct NamespaceRole {
 #[derive(Debug)]
 pub enum ObjectQueryStatus {
     /// Missing objects are being fetched; ask again with the same query id.
-    Loading,
-    /// Prefix queries: `hits` leading keys. Membership queries: the keys at
-    /// `hit_positions`. The lease holds exactly those; none on 0 hits.
+    /// A prefix query reports the leading keys its fetch should end with,
+    /// from the poll that finds the fetch planned.
+    Loading { planned: Option<usize> },
+    /// A lease covers the leading prefix or one complete recovery point.
     Ready {
         hits: usize,
         lease: Option<QueryLeaseId>,
@@ -567,12 +569,42 @@ impl ObjectStore {
             .ok_or_else(|| EngineError::InstanceMissing(format!("{instance} (device {device_id})")))
     }
 
-    fn shape(&self, instance: &str, namespace: &[u8; 32]) -> Result<Arc<Shape>, EngineError> {
-        self.instances
-            .lock()
+    fn query_consumers(
+        &self,
+        instance: &str,
+        keys: &[ObjectKey],
+        prefix: bool,
+    ) -> Result<usize, EngineError> {
+        let instances = self.instances.lock();
+        let inst = instances
             .get(instance)
-            .ok_or_else(|| EngineError::InstanceMissing(instance.to_string()))?
-            .shape(namespace)
+            .ok_or_else(|| EngineError::InstanceMissing(instance.to_string()))?;
+        let Some(first) = keys.first() else {
+            return Ok(0);
+        };
+        let consumers = inst.shape(&first.namespace)?.world_size;
+        let mut checked = HashSet::new();
+        for key in &keys[1..] {
+            if key.namespace == first.namespace || !checked.insert(key.namespace) {
+                continue;
+            }
+            if prefix {
+                return Err(EngineError::InvalidArgument(
+                    "prefix queries require one namespace".into(),
+                ));
+            }
+            if inst.shape(&key.namespace)?.world_size != consumers
+                || inst.devices.values().any(|dev| {
+                    dev.roles.contains_key(&first.namespace)
+                        != dev.roles.contains_key(&key.namespace)
+                })
+            {
+                return Err(EngineError::InvalidArgument(
+                    "member namespaces have different consumers".into(),
+                ));
+            }
+        }
+        Ok(consumers as usize)
     }
 }
 
@@ -696,47 +728,49 @@ impl PegaEngine {
         Ok(())
     }
 
-    /// Answer a query over `keys` of one namespace of `instance_id`.
-    ///
-    /// With `prefix_search` it is v1 `QueryPrefetch` without
-    /// `wait_for_full_prefix`: the leading keys in memory, or `Loading` while
-    /// SSD and peers bring more in. Otherwise every key stands on its own:
-    /// keys not in memory are fetched from peers and SSD, and the answer is
-    /// `Loading` until that ends. Poll with the same `query_id` and keys; a
-    /// `None` id gets a fresh one. Returns the id and the answer.
+    /// Query a prefix or the first complete candidate.
+    /// Poll a pending fetch with the same id, keys and candidates.
     pub async fn query_object(
         &self,
         instance_id: &str,
         query_id: Option<&str>,
         keys: &[ObjectKey],
         prefix_search: bool,
+        columns: Vec<Vec<Range<usize>>>,
     ) -> Result<(String, ObjectQueryStatus), EngineError> {
         let query_id = query_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
-        let Some(first) = keys.first() else {
-            if !self.objects.instances.lock().contains_key(instance_id) {
-                return Err(EngineError::InstanceMissing(instance_id.to_string()));
+        if prefix_search != columns.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "candidates are required only for membership queries".into(),
+            ));
+        }
+        for ranges in &columns {
+            if ranges
+                .iter()
+                .any(|r| r.start >= r.end || r.end > keys.len())
+                || ranges.windows(2).any(|w| w[0].end > w[1].start)
+            {
+                return Err(EngineError::InvalidArgument(
+                    "invalid member page range".into(),
+                ));
             }
-            let empty = ObjectQueryStatus::Ready {
+        }
+        let consumers = self
+            .objects
+            .query_consumers(instance_id, keys, prefix_search)?;
+        let keys: Vec<_> = keys.iter().map(ObjectKey::block_key).collect();
+        let tag = format!("objects:{instance_id}:{query_id}");
+        let status = if prefix_search && keys.is_empty() {
+            ObjectQueryStatus::Ready {
                 hits: 0,
                 lease: None,
                 hit_positions: Vec::new(),
-            };
-            return Ok((query_id, empty));
-        };
-        if keys.iter().any(|k| k.namespace != first.namespace) {
-            return Err(EngineError::InvalidArgument(
-                "query keys span more than one namespace".into(),
-            ));
-        }
-        let shape = self.objects.shape(instance_id, &first.namespace)?;
-        let consumers = shape.world_size as usize;
-        let tag = format!("objects:{instance_id}:{query_id}");
-        let block_keys: Vec<BlockKey> = keys.iter().map(ObjectKey::block_key).collect();
-        let status = if prefix_search {
-            self.query_object_prefix(instance_id, &tag, &block_keys, consumers)
+            }
+        } else if prefix_search {
+            self.query_object_prefix(instance_id, &tag, &keys, consumers)
                 .await
         } else {
-            self.query_object_members(instance_id, &tag, &block_keys, consumers)
+            self.query_object_members(instance_id, &tag, keys, columns, consumers)
                 .await
         };
         Ok((query_id, status))
@@ -755,7 +789,9 @@ impl PegaEngine {
             .check_prefix_and_prefetch(tag, &keys[0].namespace, &hashes, false)
             .await;
         let PrefetchStatus::Ready { blocks, missing } = status else {
-            return ObjectQueryStatus::Loading;
+            return ObjectQueryStatus::Loading {
+                planned: self.storage.planned_prefix(tag, keys),
+            };
         };
         let metrics = core_metrics();
         metrics.cache_block_hits.add(blocks.len() as u64, &[]);
@@ -776,65 +812,79 @@ impl PegaEngine {
         &self,
         instance_id: &str,
         tag: &str,
-        keys: &[BlockKey],
+        keys: Vec<BlockKey>,
+        mut columns: Vec<Vec<Range<usize>>>,
         consumers: usize,
     ) -> ObjectQueryStatus {
         // A finished fetch answers the query even when it found nothing:
         // starting another one for the same keys would loop forever.
         let (polled, fetched): (bool, HashMap<BlockKey, Arc<SealedBlock>>) =
             match self.storage.poll_members(tag).await {
-                MembersPoll::Loading => return ObjectQueryStatus::Loading,
-                MembersPoll::Done(MembersFetched { rdma, ssd }) => {
+                MembersPoll::Loading => return ObjectQueryStatus::Loading { planned: None },
+                MembersPoll::Done(result) => {
                     // Only the blocks a backing tier brought in: most keys are
                     // candidate checkpoints the client never uses, so their
                     // resident hits and misses would skew the tier mix.
-                    record_cache_tier_block_requests(0, rdma.len(), ssd.len(), 0);
-                    (true, rdma.into_iter().chain(ssd).collect())
+                    record_cache_tier_block_requests(0, result.rdma.len(), result.ssd.len(), 0);
+                    (
+                        true,
+                        result
+                            .rdma
+                            .into_iter()
+                            .chain(result.ssd)
+                            .chain(result.resident)
+                            .collect(),
+                    )
                 }
                 MembersPoll::Idle => (false, HashMap::new()),
             };
-        // Touch what is resident; fetched blocks evicted since are still held here.
-        let found: Vec<Option<Arc<SealedBlock>>> = self
+        // Probe without changing LRU order. Only the winning column is touched.
+        let found = self
             .storage
-            .get_blocks_aligned(keys)
+            .peek_blocks(&keys)
             .into_iter()
-            .zip(keys)
-            .map(|(b, k)| b.or_else(|| fetched.get(k).cloned()))
-            .collect();
-        if !polled {
-            let mut seen = HashSet::new();
-            let missing: Vec<BlockKey> = keys
-                .iter()
-                .zip(&found)
-                .filter(|(k, b)| b.is_none() && seen.insert(*k))
-                .map(|(k, _)| k.clone())
-                .collect();
-            if self.storage.start_members(tag, missing) {
-                return ObjectQueryStatus::Loading;
+            .zip(&keys)
+            .map(|(resident, key)| resident.or_else(|| fetched.get(key).cloned()))
+            .collect::<Vec<_>>();
+        let best = column_counts(&columns, found.iter().map(Option::is_none))
+            .iter()
+            .position(|&missing| missing == 0);
+        let selected = best
+            .map(|i| std::mem::take(&mut columns[i]))
+            .unwrap_or_default();
+        let indices = selected.iter().cloned().flatten();
+        let selected_keys: Vec<_> = indices.clone().map(|i| keys[i].clone()).collect();
+        if !polled && best != Some(0) {
+            // Only a deeper point can improve on the best local answer.
+            columns.truncate(best.unwrap_or(columns.len()));
+            let candidates = MemberCandidates::new(keys, &found, columns);
+            if self.storage.start_members(tag, candidates) {
+                return ObjectQueryStatus::Loading { planned: None };
             }
         }
-        let mut held = HashMap::new();
-        let mut hit_positions = Vec::new();
-        for (i, (k, b)) in keys.iter().zip(found).enumerate() {
-            if let Some(b) = b {
-                hit_positions.push(i as u32);
-                held.insert(k.clone(), b);
+        let resident = self.storage.get_blocks_aligned(&selected_keys);
+        let selected_count = selected_keys.len();
+        let mut held = HashMap::with_capacity(selected_count);
+        for ((i, key), block) in indices.zip(selected_keys).zip(resident) {
+            if let Some(block) = block.or_else(|| found[i].clone()) {
+                held.insert(key, block);
             }
         }
+        // Unchosen columns can be resident too. These counters describe the
+        // probed keys, whereas the response describes only the leased column.
+        let hits = found.iter().filter(|block| block.is_some()).count();
         let metrics = core_metrics();
-        metrics
-            .cache_block_hits
-            .add(hit_positions.len() as u64, &[]);
+        metrics.cache_block_hits.add(hits as u64, &[]);
         metrics
             .cache_block_misses
-            .add((keys.len() - hit_positions.len()) as u64, &[]);
+            .add((found.len() - hits) as u64, &[]);
         ObjectQueryStatus::Ready {
-            hits: hit_positions.len(),
+            hits: selected_count,
             lease: (!held.is_empty()).then(|| {
                 self.query_leases
                     .create_objects(instance_id, held, consumers)
             }),
-            hit_positions,
+            hit_positions: best.into_iter().map(|i| i as u32).collect(),
         }
     }
 
@@ -887,13 +937,17 @@ impl PegaEngine {
                 n
             }
         };
-        let mut by_layer: BTreeMap<([u8; 32], usize), Vec<usize>> = BTreeMap::new();
+        // TP shards use different namespace digests. Order groups by their first
+        // write in the RPC, including writes already resident on this shard.
+        let mut first_write = HashMap::new();
+        for (i, write) in writes.iter().enumerate() {
+            first_write.entry(write.key.namespace).or_insert(i);
+        }
+        let mut by_layer: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for &i in &todo {
+            let first = first_write[&writes[i].key.namespace];
             for l in 0..shapes[i].layers {
-                by_layer
-                    .entry((writes[i].key.namespace, l))
-                    .or_default()
-                    .push(i);
+                by_layer.entry((first, l)).or_default().push(i);
             }
         }
         let numa = Some(device.numa);
@@ -902,9 +956,9 @@ impl PegaEngine {
         // Pinned base and allocation of each (write, layer) slot.
         let mut slots: HashMap<(usize, usize), (MappedPinnedPtr, usize)> = HashMap::new();
         type Layers = BTreeMap<usize, RawSaveLayer>;
-        let mut batches: BTreeMap<[u8; 32], (usize, Layers)> = BTreeMap::new();
+        let mut batches: BTreeMap<usize, (usize, Layers)> = BTreeMap::new();
         let mut padded = 0u64;
-        for ((ns, layer), list) in &by_layer {
+        for ((first, layer), list) in &by_layer {
             let len = shapes[list[0]].slice_bytes;
             let slot_len = stride(len);
             let groups: Vec<&[usize]> = if blockwise {
@@ -939,7 +993,7 @@ impl PegaEngine {
                     slots.insert((i, *layer), (base, Arc::as_ptr(&alloc) as usize));
                     let shape = &shapes[i];
                     let saved = batches
-                        .entry(*ns)
+                        .entry(*first)
                         .or_insert_with(|| (shape.total_slots(), Layers::new()))
                         .1
                         .entry(*layer)
@@ -997,9 +1051,9 @@ impl PegaEngine {
             prep.as_secs_f64() * 1000.0,
             start.elapsed().as_secs_f64() * 1000.0,
         );
-        for (ns, (total_slots, layers)) in batches {
+        for (first, (total_slots, layers)) in batches {
             self.storage.send_raw_insert(RawSaveBatch {
-                namespace: hex(&ns),
+                namespace: hex(&writes[first].key.namespace),
                 total_slots,
                 numa_node: device.numa,
                 layers: layers.into_values().collect(),

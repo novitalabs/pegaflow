@@ -10,7 +10,7 @@ V2 sits next to the v1 KV block RPCs in the same `Engine` service. A deployment 
 |-----|--------|--------------|
 | `RegisterContextV2` | Each worker device, once | Registers the device's role in each namespace (`NamespaceRole`: `NamespaceMeta`, `group`, `save`) and its HBM regions (CUDA IPC handles of whole `cuMemAlloc` allocations) |
 | `SaveObjects` | Devices that save | Copies each object's spans of every layer into its group's slots in pinned memory; returns after the copy |
-| `QueryObject` | Scheduler | Prefix or membership lookup of keys of one namespace; returns `Loading` while fetching, then `Ready` with a lease |
+| `QueryObject` | Scheduler | Look up a prefix or one complete recovery point. Returns `Loading` during a fetch and `Ready` on completion. |
 | `LoadObjects` | Every device | Copies its group's slots of leased objects into the device's HBM; completion lands in a `LoadState` |
 | `Release`, `Session` | Scheduler | Same as v1. The server only logs `SessionRequest.namespace` |
 
@@ -37,10 +37,20 @@ A lease is consumed once per `LoadObjects` call that carries it and is released 
 
 ## Queries
 
-- `prefix_search = true` counts consecutive hits from `keys[0]`. If a peer or SSD fills a gap, the completing poll checks RAM once more from the end of the fetched run. The lease includes every consecutive resident object up to the next gap.
-- `prefix_search = false` is a membership query. Unlike v1, it fetches every local miss it can find on SSD or on peers (MetaServer `members` lookup, then RDMA). It answers `Ready` only after those fetches finish; without a peer to ask, it checks SSD at once and answers `Ready` when SSD holds none. `hit_positions` lists the hit indices into `keys`. Checkpoint groups use it: the scheduler picks the highest point every checkpoint group holds and loads only that state of each.
+**Prefix.** Set `prefix_search = true` and send keys from one namespace, in order, with no candidates. If a peer or SSD fills a gap, the completing poll checks RAM from the end of the fetched run. The lease covers the consecutive hits up to the next gap. While the fetch runs, `Loading.planned_hit_blocks` can estimate the prefix length, including a consecutive resident tail. Only `Ready.num_hit_blocks` confirms what can load.
 
-Poll a `Loading` answer with the returned `query_id` and the same keys.
+**Membership.** Set `prefix_search = false` and send one or more `candidates`, deepest recovery point first. Each candidate lists ordered, disjoint half-open ranges into the flat `keys` array. Keys can span namespaces with the same consuming devices and world size. Overlapping sliding windows share keys across candidates. A candidate with no ranges needs no external pages.
+
+For example, the key table `[K8, K12, W0, W1, W2]` holds two checkpoints and three window pages. The connector can send these two candidates in one query.
+
+| Candidate index | Resume after | Ranges | Required pages |
+| --- | --- | --- | --- |
+| 0 | 12 tokens | `[1,2)`, `[3,5)` | K12, W1, W2 |
+| 1 | 8 tokens | `[0,1)`, `[2,4)` | K8, W0, W1 |
+
+If W2 is missing everywhere and the other pages are available, the server selects candidate 1. It fetches only missing pages for that point, subject to the SSD prefetch budget. The reply has `hit_positions = [1]`, `num_hit_blocks = 3` and a lease for K8, W0 and W1. A miss returns no positions. A zero-page hit returns its candidate index without a lease.
+
+Poll `Loading` with the returned `query_id`, original keys and candidates. The V2 connector and server must use the same membership contract.
 
 ## vLLM Connector
 
@@ -48,7 +58,7 @@ Poll a `Loading` answer with the returned `query_id` and the same keys.
 
 - Each vLLM cache group is one namespace. The 32-byte namespace hashes the model identity, the group index, its spec without per-rank fields (block size, heads, state and page sizes) and the tokens one object covers, with an additional segment digest for multi-node deployments. The object prefix is the vLLM block hash of the group's last token block.
 - `semantics.py` says what resuming at token `p` needs from each group: every block for full attention, the last `W - 1` tokens for a window, and the one state at `p` for a checkpoint. For a DFlash/DSpark draft window, vLLM starts the window at the request end minus its configured reach. A hit ending before that window needs no draft pages. `resolve` picks the largest `p` that every group can back.
-- Full groups take a prefix query from vLLM's local hit. Once the prefix answers, checkpoint groups take a membership query over the candidate points up to the prefix bound, in the same step when the prefix was already in memory. The highest point every checkpoint group holds wins; only that state of each loads, and the rest of each lease is released. Window groups take a prefix query over the blocks that point needs; one with a hole asks again at the highest lower point whose window ends below the hole.
+- The scheduler asks every FULL group for the prefix beyond the local GPU hit. Once every group and shard has an answer or a plan, it can query checkpoint and window pages together while the prefix loads. It keeps a leased point within the final prefix, retries a point beyond it, and checks a longer prefix if the early query missed. A FULL-only model skips membership entirely.
 - Every load is asynchronous. As v1, a failed load of a single-group model reports the GPU blocks it was writing; vLLM cuts the hit at the first one and keeps the local prefix. vLLM takes block ids only with one cache group, so a hybrid model reports a failed receive and the request starts over. As v1, the connector runs under vLLM's default `kv_load_failure_policy=fail`, so a failed load fails the request. Under `recompute` the request recomputes instead and never loads again.
 - Saves follow `semantics.saveable`. Mamba states are saved from vLLM's `boundary_state_offloads` at positive multiples of the least common multiple of all transferable group block sizes. For example, 1,408-token KDA pages and 11,264-token DCP attention pages can resume together at 11,264 and 22,528 tokens. Intermediate state offers consume no external storage or GPU pins. vLLM keeps the state near the end of a prompt on a KDA page, which is rarely one of these boundaries, so in such a layout a request asks vLLM (`Request.shared_prefix_boundary`) to keep the state at its last boundary; a stored attention prefix that runs past the resume point is marked first, as in v1. A saved block stays pinned in vLLM's block pool until every rank reports the save done.
 - `policy.py` holds the per-model choices, as v1 defaults them. A pure-attention model (full and MLA groups only) saves one copy of each part. A hybrid model (any window or checkpoint group) saves one copy of each part on each CPU socket, so loads read a copy on their own socket. On a replica spanning nodes each process reads the sockets of its own node, and only the workers of a node need its placement: namespaces do not depend on it. MLA models copy with the kernel and all others with direct copies; `pegaflow.transfer_backend` overrides.
@@ -69,7 +79,11 @@ For a TP replica spanning nodes, run one server per node in the workers' CUDA IP
 }
 ```
 
-List one endpoint per node in vLLM node-rank order, with equal numbers of consecutive ranks per node. Each worker registers its local device on its node's server. On vLLM 0.35 the connector declares `KVCacheAccess.LEGACY_IPC` so each registered allocation supports CUDA IPC export. Within each node, one rank on each CPU socket saves each distinct part, and the local ranks on that socket holding the same part restore it. With TP8/DCP1 and four ranks on two sockets per node, the replicated MLA and indexer pages have two savers per node, one on each socket. TP-sharded KDA has four savers per node. As in v1, a node's namespace is the instance's plus `tp-shard-<node>-of-<nodes>`. Like the single-node digest it leaves out the parallel layout and the copies of each part. The scheduler queries all servers and intersects the available positions before choosing a restore boundary. On a prefix query, a shard with a longer hit acquires a lease for exactly the common prefix before releasing its original lease. Each worker loads from its local server using that server's leases. On BLHNC layouts a group containing MLA and indexer pages of different sizes uses one compound slot per saving rank, with one byte span for each physical layer.
+List one endpoint per node in vLLM node-rank order, with equal numbers of consecutive ranks per node. Each worker registers its local device on its node's server. On vLLM 0.35 the connector declares `KVCacheAccess.LEGACY_IPC` so each registered allocation supports CUDA IPC export. Within each node, one rank on each CPU socket saves each distinct part, and the local ranks on that socket holding the same part restore it. With TP8/DCP1 and four ranks on two sockets per node, the replicated MLA and indexer pages have two savers per node, one on each socket. TP-sharded KDA has four savers per node. As in v1, a node's namespace is the instance's plus `tp-shard-<node>-of-<nodes>`. Like the single-node digest it leaves out the parallel layout and the copies of each part. The scheduler queries all servers in parallel. A shard with a longer prefix acquires a lease for exactly the common prefix before releasing its original lease.
+
+For membership, each server chooses its deepest complete point. If the points differ, the scheduler asks the shards with deeper answers once for the shallowest answer. A successful retry is logged as `realigned_hit`. A failed retry or a shard with no point gives a miss. Mixed-group saves allocate and insert groups in order of their first write in the request so the order is independent of each shard's namespace digests.
+
+Each worker loads from its local server using that server's leases. On BLHNC layouts a group containing MLA and indexer pages of different sizes uses one compound slot per saving rank, with one byte span for each physical layer.
 
 ### Kimi K3.1 Pro on two four-GPU nodes
 

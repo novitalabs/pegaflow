@@ -123,6 +123,11 @@ class PegaKVConnectorStats(KVConnectorStats):
     - Scheduler-side (histogram):
         - prefetch_duration: prefetch operation duration in milliseconds
         - prefetch_blocks: number of blocks per prefetch operation
+    - Scheduler-side (counter, connector v2 only):
+        - early_member_query_count: lookups that asked for the recovery point
+          while their prefix fetch ran
+        - early_member_requery_count: of those, lookups that asked again
+          because the prefix ended left of the point
     - Worker-side (histogram):
         - load_duration: load operation duration in seconds
         - load_blocks: number of blocks per load operation
@@ -146,6 +151,9 @@ class PegaKVConnectorStats(KVConnectorStats):
             # Scheduler-side prefetch histogram data
             "prefetch_duration": [],  # list[float] in ms
             "prefetch_blocks": [],  # list[int]
+            # Scheduler-side counters
+            "early_member_query_count": 0,
+            "early_member_requery_count": 0,
             # Worker-side gauges
             "pending_save_requests": 0,
             # Worker-side lists (for histogram)
@@ -187,6 +195,8 @@ class PegaKVConnectorStats(KVConnectorStats):
 
         # Counter-like metrics: sum them
         for key in [
+            "early_member_query_count",
+            "early_member_requery_count",
             "load_success_count",
             "load_failure_count",
             "save_success_count",
@@ -230,6 +240,9 @@ class PegaKVConnectorStats(KVConnectorStats):
             result["avg_prefetch_duration_ms"] = round(sum(prefetch_durations) / num_prefetches, 3)
             result["total_prefetch_blocks"] = sum(prefetch_blocks)
             result["avg_prefetch_blocks"] = round(sum(prefetch_blocks) / num_prefetches, 1)
+        for key in ("early_member_query_count", "early_member_requery_count"):
+            if self.data.get(key, 0):
+                result[key] = self.data[key]
 
         # Load stats (worker-side)
         load_durations = self.data.get("load_duration", [])
@@ -263,6 +276,8 @@ class PegaKVConnectorStats(KVConnectorStats):
             and self.data.get("pending_prefetches", 0) == 0
             and self.data.get("pending_save_requests", 0) == 0
             and len(self.data.get("prefetch_duration", [])) == 0
+            and self.data.get("early_member_query_count", 0) == 0
+            and self.data.get("early_member_requery_count", 0) == 0
             and len(self.data.get("load_duration", [])) == 0
             and self.data.get("load_success_count", 0) == 0
             and self.data.get("load_failure_count", 0) == 0
@@ -371,6 +386,16 @@ class PegaPromMetrics(KVConnectorPromMetrics):
         )
         self.counter_load_failure = _bind_metric_per_engine(self, counter_load_failure)
 
+        self.early_member_counters = {}
+        for name, description in (
+            ("early_member_query", "Recovery point queries started while the prefix loaded."),
+            ("early_member_requery", "Early queries repeated for a shorter prefix."),
+        ):
+            counter = self._counter_cls(
+                name=f"vllm:pega_{name}_total", documentation=description, labelnames=labelnames
+            )
+            self.early_member_counters[f"{name}_count"] = _bind_metric_per_engine(self, counter)
+
         # Histogram for save operations
         histogram_save_duration = self._histogram_cls(
             name="vllm:pega_save_duration_seconds",
@@ -415,9 +440,7 @@ class PegaPromMetrics(KVConnectorPromMetrics):
         )
 
         if "pinned_save_blocks" in transfer_stats_data:
-            self.gauge_pinned_save_blocks[engine_idx].set(
-                transfer_stats_data["pinned_save_blocks"]
-            )
+            self.gauge_pinned_save_blocks[engine_idx].set(transfer_stats_data["pinned_save_blocks"])
 
         # Histogram: prefetch duration (scheduler-side)
         # prefetch_duration is in ms, convert to seconds for Prometheus
@@ -425,6 +448,10 @@ class PegaPromMetrics(KVConnectorPromMetrics):
             self.histogram_prefetch_duration[engine_idx].observe(duration_ms / 1000.0)
         for blocks in transfer_stats_data.get("prefetch_blocks", []):
             self.histogram_prefetch_blocks[engine_idx].observe(blocks)
+
+        for key, counter in self.early_member_counters.items():
+            if count := transfer_stats_data.get(key, 0):
+                counter[engine_idx].inc(count)
 
         # Histogram: load duration (worker-side)
         for duration in transfer_stats_data.get("load_duration", []):
