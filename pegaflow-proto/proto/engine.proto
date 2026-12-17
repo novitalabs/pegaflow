@@ -140,20 +140,20 @@ message QueryResponse {
   }
 }
 
-message QueryLoading {}
+message QueryLoading {
+  // Object prefix queries: leading keys the running fetch should end with,
+  // set from the poll that finds the fetch planned. The Ready answer can differ.
+  optional uint64 planned_hit_blocks = 1;
+}
 
 message QueryReady {
-  // Prefix query (group_id = 0): number of leading hit blocks.
-  // Membership query (group_id > 0): number of hit positions in total.
+  // Count of leading hits for a prefix or leased keys for a V2 candidate.
+  // V1 membership counts matching positions.
   uint64 num_hit_blocks = 1;
-  // Lease over the hit blocks: the prefix for group 0, or exactly the blocks
-  // at hit_positions (in that order) for membership queries. Empty on 0 hits.
   bytes lease = 2;
-  // Membership queries only: indices into QueryRequest.block_hashes whose
-  // block is cached, in ascending order. The lease's i-th block corresponds
-  // to query position hit_positions[i]. Position-aligned so hybrid callers
-  // can pick e.g. the rightmost recurrent checkpoint within the attention
-  // prefix without a second round trip.
+  // V1 membership lists individual hit indices into QueryRequest.block_hashes.
+  // V2 membership returns one index into QueryObjectRequest.candidates on a
+  // hit. The lease holds that candidate's keys. Empty on a miss or prefix query.
   repeated uint32 hit_positions = 3;
 }
 
@@ -351,15 +351,24 @@ message SaveObjectsResponse {
 
 message QueryObjectRequest {
   string instance_id = 1;
-  // One namespace, in order: prefix queries count from keys[0], membership
-  // queries answer indexes into this list.
   repeated ObjectKey keys = 2;
-  // True: the leading keys held. False: every key held in memory, on SSD or
-  // at a peer; the misses found elsewhere are fetched first.
+  // True: count leading keys of one namespace. False: query members.
   bool prefix_search = 3;
-  // Optional; the server generates one when empty. Poll a Loading answer
-  // with the same query_id and keys.
+  // Empty for a new query. Poll Loading with the returned id, same keys and candidates.
   string query_id = 4;
+
+  message Candidate {
+    message KeyRange {
+      // Half-open interval in QueryObjectRequest.keys.
+      uint32 start = 1;
+      uint32 end = 2;
+    }
+    // All referenced keys are required together. Ranges are ordered and disjoint.
+    repeated KeyRange ranges = 1;
+  }
+  // Required for membership, deepest recovery point first. A candidate with
+  // no ranges needs no external keys. Prefix queries omit candidates.
+  repeated Candidate candidates = 5;
 }
 
 message QueryObjectResponse {

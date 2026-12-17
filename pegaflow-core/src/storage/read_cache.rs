@@ -118,6 +118,14 @@ impl ReadCache {
         keys.iter().map(|k| inner.cache.contains_key(k)).collect()
     }
 
+    /// Count a possible resident tail without touching recency or pinning it.
+    pub(super) fn resident_prefix_len(&self, keys: &[BlockKey]) -> usize {
+        let inner = self.inner.lock();
+        keys.iter()
+            .take_while(|key| inner.cache.contains_key(key))
+            .count()
+    }
+
     /// Position-aligned resident blocks without touching recency. A held
     /// `Arc` keeps the block out of pressure eviction until it is dropped.
     pub(super) fn peek_blocks(&self, keys: &[BlockKey]) -> Vec<Option<Arc<SealedBlock>>> {

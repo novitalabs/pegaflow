@@ -26,7 +26,7 @@ use pegaflow_common::NumaNode;
 use prefetch::PrefetchScheduler;
 #[cfg(feature = "rdma")]
 use prefetch::RdmaFetch;
-pub(crate) use prefetch::{MembersFetched, MembersPoll};
+pub(crate) use prefetch::{MemberCandidates, MembersFetched, MembersPoll, column_counts};
 pub(crate) use read_cache::{DEFAULT_BACKUP_RECLAIMABLE_PERCENT, DemotionReason, ReadCache};
 use write_path::{InsertDeps, WritePipeline};
 
@@ -465,10 +465,9 @@ impl StorageEngine {
         self.read_cache.peek_blocks(keys)
     }
 
-    /// Start fetching `keys` of one namespace for `id`, each on its own;
-    /// see [`PrefetchScheduler::start_members`].
-    pub(crate) fn start_members(&self, id: &str, keys: Vec<BlockKey>) -> bool {
-        self.prefetch.start_members(id, keys)
+    /// Fetch missing objects of the deepest complete candidate for this query.
+    pub(crate) fn start_members(&self, id: &str, candidates: MemberCandidates) -> bool {
+        self.prefetch.start_members(id, candidates)
     }
 
     /// Poll the fetch [`Self::start_members`] started for `id`.
@@ -560,6 +559,11 @@ impl StorageEngine {
                 wait_for_full_prefix,
             )
             .await
+    }
+
+    /// Leading keys of `keys` the running prefix fetch of `req_id` should end with.
+    pub(crate) fn planned_prefix(&self, req_id: &str, keys: &[BlockKey]) -> Option<usize> {
+        self.prefetch.planned_prefix(&self.read_cache, req_id, keys)
     }
 
     fn reclaim_until_allocator_can_allocate(

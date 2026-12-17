@@ -53,7 +53,8 @@ class PegaRdmaV1Engine:
     def num_qps(self) -> int: ...
 
 class QueryLoading:
-    def __init__(self) -> None: ...
+    planned_hit_blocks: int | None
+    def __init__(self, planned_hit_blocks: int | None = None) -> None: ...
 
 class QueryReady:
     num_hit_blocks: int
@@ -307,13 +308,13 @@ class EngineRpcClient:
         keys: list[tuple[bytes, bytes]],
         prefix_search: bool,
         query_id: str = "",
+        candidates: list[list[tuple[int, int]]] | None = None,
     ) -> tuple[str, QueryLoading | QueryReady]:
-        """RPC V2: look up objects of one namespace.
+        """Query a continuous prefix or select the first complete candidate.
 
-        ``prefix_search=True`` counts consecutive hits from ``keys[0]``.
-        ``False`` reports every hit position and fetches misses from SSD
-        and peers first. While fetching, the answer is ``QueryLoading``:
-        poll again with the returned query id and the same keys.
+        Membership requires candidates, each a list of disjoint half-open ranges in keys.
+        A hit returns one candidate index in hit_positions. Poll Loading with the
+        returned query id and the original keys and candidates.
 
         Returns:
             ``(query_id, outcome)``.
