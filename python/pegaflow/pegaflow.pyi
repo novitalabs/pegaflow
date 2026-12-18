@@ -350,18 +350,17 @@ class EngineRpcClient:
     def refresh_prefix(
         self,
         instance_id: str,
-        prefix_keys: list[tuple[bytes, bytes]],
-        member_keys: list[tuple[bytes, bytes]],
-        candidates: list[tuple[list[tuple[int, int]], int, int | None, bool]],
+        prefix_groups: list[tuple[bytes, list[bytes], int]],
+        member_groups: list[tuple[bytes, list[bytes], int]],
+        candidates: list[tuple[list[tuple[int, int]], int, int | None]],
         prefix_position: int,
         demote: bool,
-        page_order: list[int],
     ) -> None:
         """Queue a V2 refresh hint. A full queue drops the hint.
 
-        Candidates contain (member ranges, prefix end, interval, intermediate_only)
-        in increasing depth. The first prefix_position ranges precede the prefix
-        segment. Optional page_order values cover prefix_keys then member_keys.
+        Groups contain (namespace, ordered prefix digests, tokens per page).
+        Candidates contain (member ranges, prefix end, keep group) in increasing
+        depth. The first prefix_position member groups precede the prefix segment.
         """
         ...
 

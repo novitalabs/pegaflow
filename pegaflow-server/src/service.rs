@@ -20,7 +20,8 @@ use crate::session::SessionRegistry;
 use log::{debug, info, warn};
 use pegaflow_core::{
     EngineError, LayerSave, NamespaceMeta, NamespaceRole, ObjectKey, ObjectQueryStatus,
-    ObjectSpans, PegaEngine, PrefetchStatus, QueryLeaseId, RefreshCandidate, RefreshPlan, Span,
+    ObjectSpans, PegaEngine, PrefetchStatus, QueryLeaseId, RefreshCandidate, RefreshKeyGroup,
+    RefreshPlan, Span,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -194,6 +195,22 @@ impl GrpcEngineService {
     fn object_keys(keys: Vec<crate::proto::engine::ObjectKey>) -> Result<Vec<ObjectKey>, Status> {
         keys.into_iter()
             .map(|k| Self::object_key(Some(k)))
+            .collect()
+    }
+
+    fn refresh_groups(
+        groups: Vec<crate::proto::engine::RefreshKeyGroup>,
+    ) -> Result<Vec<RefreshKeyGroup>, Status> {
+        groups
+            .into_iter()
+            .map(|g| {
+                RefreshKeyGroup::new(
+                    Self::digest(g.namespace, "namespace")?,
+                    g.keys,
+                    g.block_tokens,
+                )
+                .map_err(Self::map_engine_error)
+            })
             .collect()
     }
 
@@ -1414,17 +1431,16 @@ impl Engine for GrpcEngineService {
         let start = Instant::now();
         let RefreshPrefixRequest {
             instance_id,
-            prefix_keys,
-            member_keys,
+            prefix_groups,
+            member_groups,
             candidates,
             prefix_position,
             demote,
-            page_order,
         } = request.into_inner();
         let detail = format!(
-            "instance_id={instance_id} prefix={} members={} candidates={}",
-            prefix_keys.len(),
-            member_keys.len(),
+            "instance_id={instance_id} prefix_groups={} member_groups={} candidates={}",
+            prefix_groups.len(),
+            member_groups.len(),
             candidates.len()
         );
         let result = async {
@@ -1432,26 +1448,21 @@ impl Engine for GrpcEngineService {
                 return Err(Status::invalid_argument("instance_id must not be empty"));
             }
             let plan = RefreshPlan {
+                prefix_groups: Self::refresh_groups(prefix_groups)?,
+                member_groups: Self::refresh_groups(member_groups)?,
                 candidates: candidates
                     .into_iter()
                     .map(|c| RefreshCandidate {
                         ranges: Self::key_ranges(c.ranges),
                         prefix_end: c.prefix_end as usize,
-                        interval: c.interval,
-                        intermediate_only: c.intermediate_only,
+                        keep_group: c.keep_group,
                     })
                     .collect(),
                 prefix_position: prefix_position as usize,
                 demote,
-                page_order,
             };
             self.engine
-                .refresh_prefix(
-                    &instance_id,
-                    &Self::object_keys(prefix_keys)?,
-                    &Self::object_keys(member_keys)?,
-                    &plan,
-                )
+                .refresh_prefix(&instance_id, &plan)
                 .await
                 .map_err(Self::map_engine_error)
         }

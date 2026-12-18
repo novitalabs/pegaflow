@@ -518,7 +518,7 @@ class Scheduler:
 
     def _refresh(self, keys: list[list[bytes]], tokens: int) -> None:
         plan = plan_refresh(self._layout.groups, keys, tokens, self._keep_step_tokens)
-        if plan.prefix or plan.members:
+        if any(pages for _, pages, _ in plan.prefix_groups + plan.member_groups):
             self._shards.refresh_prefix(plan)
 
     def take_stats(self) -> dict[str, Any]:

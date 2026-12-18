@@ -728,7 +728,7 @@ mod tests {
     use super::*;
     use crate::block::{RawBlock, Segment};
     use crate::storage::{RECLAIM_BATCH_SIZE, StorageConfig, StorageEngine};
-    use crate::{RefreshCandidate, RefreshPlan};
+    use crate::{RefreshCandidate, RefreshKeyGroup, RefreshPlan};
 
     fn make_cache() -> ReadCache {
         ReadCache::new(1 << 20, false, None)
@@ -1311,8 +1311,9 @@ mod tests {
         );
     }
 
-    fn pages(ns: &str, n: u8) -> Vec<BlockKey> {
-        (0..n).map(|i| BlockKey::new(ns.into(), vec![i])).collect()
+    fn group(ns: u8, n: usize, block_tokens: u32) -> RefreshKeyGroup {
+        let keys = (0..n).map(|i| vec![i as u8; 32]).collect();
+        RefreshKeyGroup::new([ns; 32], keys, block_tokens).unwrap()
     }
 
     fn insert_pages(cache: &ReadCache, keys: &[BlockKey]) {
@@ -1330,46 +1331,54 @@ mod tests {
     // One sequence of overlapping pairs, followed by one point per boundary.
     fn refresh_plan(n: usize) -> RefreshPlan {
         RefreshPlan {
+            prefix_groups: vec![group(0, n, 4)],
+            member_groups: vec![group(1, n, 4), group(2, n, 4)],
             candidates: (1..=n)
                 .map(|i| RefreshCandidate {
                     ranges: vec![i.saturating_sub(2)..i, n + i - 1..n + i],
                     prefix_end: i,
-                    interval: Some(0),
-                    intermediate_only: false,
+                    keep_group: Some(0),
                 })
                 .collect(),
             prefix_position: 1,
             demote: true,
-            page_order: (0..3 * n).map(|i| (i % n) as u32).collect(),
         }
     }
 
     #[test]
-    fn refresh_rejects_ranges_that_could_cross_sequences_or_rewind() {
+    fn refresh_rejects_ranges_that_could_cross_groups_or_rewind() {
         let mut plan = refresh_plan(4);
-        assert!(plan.validate(4, 8).is_ok());
-        assert!(plan.validate(3, 8).is_err());
-        assert!(plan.validate(4, 7).is_err());
+        assert!(plan.validate().is_ok());
+        plan.candidates[3].prefix_end = 5;
+        assert!(plan.validate().is_err());
+        plan.candidates[3].prefix_end = 4;
         plan.prefix_position = 3;
-        assert!(plan.validate(4, 8).is_err());
+        assert!(plan.validate().is_err());
         plan.prefix_position = 1;
+        plan.candidates[0].keep_group = Some(1);
+        assert!(plan.validate().is_err());
+        plan.demote = false;
+        assert!(plan.validate().is_ok());
         for ranges in [vec![], vec![1..1, 6..7], vec![0..3, 3..4], vec![1..3, 5..6]] {
             plan.candidates[2].ranges = ranges;
-            assert!(plan.validate(4, 8).is_err());
+            assert!(plan.validate().is_err());
         }
     }
 
     #[test]
     fn refresh_interleaves_members_around_the_prefix_and_demotes_only_gaps() {
         let cache = make_cache();
-        let f = pages("f", 4);
-        let m = [pages("w", 4), pages("c", 4)].concat();
-        insert_pages(&cache, &f);
-        insert_pages(&cache, &m);
-        assert_eq!(cache.refresh_prefix(&f, &m, &refresh_plan(4)), 3);
-        let demoted = [&m[5], &m[1], &m[6]];
+        let plan = refresh_plan(4);
+        let f = &plan.prefix_groups[0].keys;
+        let w = &plan.member_groups[0].keys;
+        let c = &plan.member_groups[1].keys;
+        for pages in [f, w, c] {
+            insert_pages(&cache, pages);
+        }
+        assert_eq!(cache.refresh_prefix(&plan), 3);
+        let demoted = [&c[1], &w[1], &c[2]];
         let retained = [
-            &m[3], &m[2], &f[3], &f[2], &f[1], &m[7], &m[0], &f[0], &m[4],
+            &w[3], &w[2], &f[3], &f[2], &f[1], &c[3], &w[0], &f[0], &c[0],
         ];
         assert_eq!(evict(&cache, 3), demoted.map(Clone::clone));
         assert_eq!(evict(&cache, 9), retained.map(Clone::clone));
@@ -1377,46 +1386,48 @@ mod tests {
 
     #[test]
     fn refresh_selects_complete_points_and_preserves_the_unfinished_suffix() {
-        let f = pages("f", 6);
-        let m = [pages("w", 6), pages("c", 6)].concat();
         let mut plan = refresh_plan(6);
         for point in &mut plan.candidates[3..] {
-            point.interval = Some(1);
+            point.keep_group = Some(1);
         }
         let cache = make_cache();
-        insert_pages(&cache, &f);
-        // Missing C1 and W6 leave points 2, 4 and 5 as the interval winners and tip.
-        insert_pages(&cache, &m[..5]);
-        insert_pages(&cache, &m[7..]);
-        assert_eq!(cache.refresh_prefix(&f, &m, &plan), 1);
-        assert_eq!(evict(&cache, 1), m[8..9]);
-        assert_class(&cache, &m[11], ResidentClass::Retained);
+        let c = &plan.member_groups[1].keys;
+        insert_pages(&cache, &plan.prefix_groups[0].keys);
+        // Missing C1 and W6 leave points 2, 4 and 5 as the group winners and tip.
+        insert_pages(&cache, &plan.member_groups[0].keys[..5]);
+        insert_pages(&cache, &c[1..]);
+        assert_eq!(cache.refresh_prefix(&plan), 1);
+        assert_eq!(evict(&cache, 1), c[2..3]);
+        assert_class(&cache, &c[5], ResidentClass::Retained);
     }
 
     #[test]
-    fn incomplete_checkpoint_refreshes_the_window_tail_in_page_order() {
+    fn incomplete_checkpoint_refreshes_the_window_tail_by_page_end() {
         let cache = make_cache();
         // F8 precedes F4 in the layout. Their pages ending at 8 must keep that order.
-        let f = pages("f4", 3);
-        let wide = pages("f8", 1);
-        let prefix = [&f[..1], &wide, &f[1..]].concat();
-        let w = pages("w", 3);
-        let m = [&w[..2], &pages("c", 1), &w[2..]].concat();
-        let plan = RefreshPlan {
+        let mut plan = RefreshPlan {
+            prefix_groups: vec![group(0, 1, 8), group(1, 3, 4)],
+            member_groups: vec![group(2, 3, 4), group(3, 1, 8)],
             candidates: vec![RefreshCandidate {
-                ranges: vec![0..2, 2..3],
+                ranges: vec![0..2, 3..4],
                 prefix_end: 3,
-                interval: Some(0),
-                intermediate_only: false,
+                keep_group: Some(0),
             }],
             prefix_position: 1,
             demote: true,
-            page_order: vec![4, 8, 8, 12, 4, 8, 8, 12],
         };
-        insert_pages(&cache, &prefix);
-        insert_pages(&cache, &w);
-        assert!(plan.validate(prefix.len(), m.len()).is_ok());
-        assert_eq!(cache.refresh_prefix(&prefix, &m, &plan), 0);
+        // The last window page still occupies slot 2 even though no point uses it.
+        assert!(plan.validate().is_ok());
+        plan.candidates[0].ranges[1] = 2..3;
+        assert!(plan.validate().is_err());
+        plan.candidates[0].ranges[1] = 3..4;
+        let wide = &plan.prefix_groups[0].keys;
+        let f = &plan.prefix_groups[1].keys;
+        let w = &plan.member_groups[0].keys;
+        for pages in [wide, f, w] {
+            insert_pages(&cache, pages);
+        }
+        assert_eq!(cache.refresh_prefix(&plan), 0);
         assert_eq!(
             evict(&cache, 7),
             [&w[2], &f[2], &w[1], &wide[0], &f[1], &w[0], &f[0]].map(Clone::clone)
@@ -1424,74 +1435,75 @@ mod tests {
     }
 
     #[test]
-    fn an_intermediate_window_cannot_replace_the_last_joint_boundary() {
+    fn first_complete_window_can_be_the_tip_between_joint_boundaries() {
         let cache = make_cache();
-        let f = pages("f", 2);
-        let m = [pages("long", 4), pages("short", 4)].concat();
         let plan = RefreshPlan {
+            prefix_groups: vec![group(0, 2, 8)],
+            member_groups: vec![group(1, 4, 4), group(2, 4, 4)],
             candidates: [
                 (0..2, 5..6, 1, None),
                 (0..3, 6..7, 2, Some(12)),
                 (1..4, 7..8, 2, Some(16)),
             ]
             .into_iter()
-            .map(|(long, short, prefix_end, interval)| RefreshCandidate {
+            .map(|(long, short, prefix_end, keep_group)| RefreshCandidate {
                 ranges: vec![long, short],
                 prefix_end,
-                interval,
-                intermediate_only: interval == Some(12),
+                keep_group,
             })
             .collect(),
             prefix_position: 2,
             demote: true,
-            page_order: vec![8, 16, 4, 8, 12, 16, 4, 8, 12, 16],
         };
-        insert_pages(&cache, &f);
-        // Long page 4 is missing. The tip falls back to 8, skipping 12.
-        insert_pages(&cache, &m[..3]);
-        insert_pages(&cache, &m[4..]);
-        assert!(plan.validate(f.len(), m.len()).is_ok());
-        assert_eq!(cache.refresh_prefix(&f, &m, &plan), 1);
-        assert_eq!(evict(&cache, 1), m[4..5]);
-        assert_class(&cache, &m[5], ResidentClass::Retained);
+        insert_pages(&cache, &plan.prefix_groups[0].keys);
+        // With long page 4 missing, the tip is 12 and needs short page 3.
+        insert_pages(&cache, &plan.member_groups[0].keys[..3]);
+        let short = &plan.member_groups[1].keys;
+        insert_pages(&cache, short);
+        assert!(plan.validate().is_ok());
+        assert_eq!(cache.refresh_prefix(&plan), 2);
+        assert_eq!(evict(&cache, 2), short[..2]);
+        assert_class(&cache, &short[2], ResidentClass::Retained);
     }
 
     #[test]
     fn overlapping_tip_restores_only_local_demotions() {
         let cache = make_cache();
-        let f = pages("f", 6);
-        let m = [pages("w", 6), pages("c", 6)].concat();
-        insert_pages(&cache, &f);
-        insert_pages(&cache, &m);
-        assert_eq!(cache.refresh_prefix(&f, &m, &refresh_plan(6)), 7);
+        let plan = refresh_plan(6);
+        for g in plan.prefix_groups.iter().chain(&plan.member_groups) {
+            insert_pages(&cache, &g.keys);
+        }
+        let w = &plan.member_groups[0].keys;
+        let c = &plan.member_groups[1].keys;
+        assert_eq!(cache.refresh_prefix(&plan), 7);
         assert_eq!(
-            cache.mark_reclaimable_keys(&m[2..3], DemotionReason::TransferRelease),
+            cache.mark_reclaimable_keys(&w[2..3], DemotionReason::TransferRelease),
             0
         );
-        let shorter = [&m[..3], &m[6..9]].concat();
-        let mut plan = refresh_plan(3);
-        plan.demote = false;
-        assert_eq!(cache.refresh_prefix(&f[..3], &shorter, &plan), 0);
+        let mut shorter = refresh_plan(3);
+        shorter.demote = false;
+        assert_eq!(cache.refresh_prefix(&shorter), 0);
         // W2 belongs to the middle point and the tip. W3 has a peer copy.
-        assert_class(&cache, &m[1], ResidentClass::Retained);
-        assert_class(&cache, &m[2], ResidentClass::Reclaimable);
-        assert_class(&cache, &m[7], ResidentClass::Reclaimable);
-        assert_class(&cache, &m[8], ResidentClass::Retained);
+        assert_class(&cache, &w[1], ResidentClass::Retained);
+        assert_class(&cache, &w[2], ResidentClass::Reclaimable);
+        assert_class(&cache, &c[1], ResidentClass::Reclaimable);
+        assert_class(&cache, &c[2], ResidentClass::Retained);
     }
 
     #[test]
     fn refresh_without_members_reverses_prefix_within_each_class() {
         let cache = make_cache();
-        let f = pages("f", 4);
-        insert_pages(&cache, &f);
-        cache.mark_reclaimable_keys(&f[..1], DemotionReason::TransferRelease);
         let plan = RefreshPlan {
+            prefix_groups: vec![group(0, 4, 4)],
+            member_groups: vec![],
             candidates: vec![],
             prefix_position: 0,
             demote: false,
-            page_order: vec![],
         };
-        assert_eq!(cache.refresh_prefix(&f, &[], &plan), 0);
+        let f = &plan.prefix_groups[0].keys;
+        insert_pages(&cache, f);
+        cache.mark_reclaimable_keys(&f[..1], DemotionReason::TransferRelease);
+        assert_eq!(cache.refresh_prefix(&plan), 0);
         assert_eq!(
             evict(&cache, 4),
             [&f[0], &f[3], &f[2], &f[1]].map(Clone::clone)

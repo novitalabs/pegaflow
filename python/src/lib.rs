@@ -3,7 +3,7 @@ use pegaflow_core::LoadState;
 use pegaflow_proto::proto::engine::{
     DeviceRegion, HealthRequest, LeaseLoad, LoadBlockIds, LoadBlockTarget, LoadGroup,
     LoadObjectsRequest, LoadRequest, NamespaceMeta, NamespaceRole, ObjectKey, ObjectSpans,
-    QueryObjectRequest, QueryRequest, RefreshCandidate, RefreshPrefixRequest,
+    QueryObjectRequest, QueryRequest, RefreshCandidate, RefreshKeyGroup, RefreshPrefixRequest,
     RegisterContextRequest, RegisterContextV2, ReleaseRequest, ResponseStatus, SaveLayer,
     SaveObjectsRequest, SaveRequest, SessionEvent, SessionRequest, ShutdownRequest, TransferMode,
     UnregisterRequest,
@@ -50,7 +50,8 @@ type PyLeaseLoad = (Vec<u8>, Vec<Vec<Option<u32>>>);
 /// `(offset, len)` pairs back to back.
 type PyObjectSpans = (PyObjectKey, u32, Vec<u8>);
 type PyObjectKey = (Vec<u8>, Vec<u8>);
-type PyRefreshCandidate = (Vec<(u32, u32)>, u32, Option<u32>, bool);
+type PyRefreshGroup = (Vec<u8>, Vec<Vec<u8>>, u32);
+type PyRefreshCandidate = (Vec<(u32, u32)>, u32, Option<u32>);
 const REFRESH_PREFIX_QUEUE_DEPTH: usize = 128;
 const REFRESH_PREFIX_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -834,38 +835,34 @@ impl EngineRpcClient {
     }
 
     /// Queue a best-effort V2 refresh without blocking the scheduler.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "PyO3 mirrors the refresh request fields"
-    )]
     fn refresh_prefix(
         &self,
         instance_id: String,
-        prefix_keys: Vec<PyObjectKey>,
-        member_keys: Vec<PyObjectKey>,
+        prefix_groups: Vec<PyRefreshGroup>,
+        member_groups: Vec<PyRefreshGroup>,
         candidates: Vec<PyRefreshCandidate>,
         prefix_position: u32,
         demote: bool,
-        page_order: Vec<u32>,
     ) {
+        let group = |(namespace, keys, block_tokens)| RefreshKeyGroup {
+            namespace,
+            keys,
+            block_tokens,
+        };
         let request = RefreshPrefixRequest {
             instance_id,
-            prefix_keys: prefix_keys.into_iter().map(object_key).collect(),
-            member_keys: member_keys.into_iter().map(object_key).collect(),
+            prefix_groups: prefix_groups.into_iter().map(group).collect(),
+            member_groups: member_groups.into_iter().map(group).collect(),
             candidates: candidates
                 .into_iter()
-                .map(
-                    |(ranges, prefix_end, interval, intermediate_only)| RefreshCandidate {
-                        ranges: key_ranges(ranges),
-                        prefix_end,
-                        interval,
-                        intermediate_only,
-                    },
-                )
+                .map(|(ranges, prefix_end, keep_group)| RefreshCandidate {
+                    ranges: key_ranges(ranges),
+                    prefix_end,
+                    keep_group,
+                })
                 .collect(),
             prefix_position,
             demote,
-            page_order,
         };
         let tx = self.refresh_tx.get_or_init(|| self.start_refresh_queue());
         if let Err(err) = tx.try_send(request) {

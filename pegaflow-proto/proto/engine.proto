@@ -396,32 +396,43 @@ message LoadObjectsResponse {
   ResponseStatus status = 1;
 }
 
+// Pages of one namespace, starting at page 0 in order, without gaps.
+// A page need not be resident. Its key still occupies a slot.
+message RefreshKeyGroup {
+  bytes namespace = 1;      // 32-byte namespace digest.
+  repeated bytes keys = 2;  // 32-byte prefix digests.
+  uint32 block_tokens = 3;  // Effective tokens per page, including DCP. Must be positive.
+}
+
 message RefreshCandidate {
-  // One half-open range per member sequence, in the same order at each point.
-  // An empty range carries the boundary of a sequence with no required pages.
+  // One [start, end) per member group, in group order. Offsets index
+  // the concatenation of all member groups. Empty ranges are allowed.
   repeated QueryObjectRequest.Candidate.KeyRange ranges = 1;
-  // Number of entries in prefix_keys through this point.
+
+  // Count of prefix pages covered across all prefix groups. Logically
+  // merge by page start (page_index * block_tokens), then group index.
   uint32 prefix_end = 2;
-  // Keep the first complete point per interval. Omit for a tip-only candidate.
-  optional uint32 interval = 3;
-  // A useful intermediate boundary that cannot be the deepest point.
-  bool intermediate_only = 4;
+
+  // Keep the first complete candidate per group. IDs must be nondecreasing.
+  // Zero is valid. Omit for tip-only candidates. Ignored when demotion is off.
+  optional uint32 keep_group = 3;
 }
 
 message RefreshPrefixRequest {
   string instance_id = 1;
-  repeated ObjectKey prefix_keys = 2;
-  // Pages after the last range end are used only on fallback.
-  repeated ObjectKey member_keys = 3;
-  // Shallowest to deepest. Always keep the deepest eligible complete point.
+  repeated RefreshKeyGroup prefix_groups = 2;
+  repeated RefreshKeyGroup member_groups = 3;
+
+  // Shallowest to deepest. Always keep the deepest complete candidate.
   repeated RefreshCandidate candidates = 4;
-  // Touch this many leading ranges before the prefix segment, the rest after.
+
+  // Touch this many leading member groups before the prefix segment.
+  // Leading groups can share pages across candidates. Later groups
+  // provide disjoint ranges and are touched after the prefix.
   uint32 prefix_position = 5;
-  // When false, refresh all complete points without demoting any pages.
+
+  // When false, refresh every complete point without demoting pages.
   bool demote = 6;
-  // Optional relative end positions for prefix_keys followed by member_keys.
-  // Interleave sequences by these positions on fallback and gap demotion.
-  repeated uint32 page_order = 7;
 }
 
 message RefreshPrefixResponse {

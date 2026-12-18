@@ -69,12 +69,17 @@ class TpShardQueries:
             try:
                 rpc.refresh_prefix(
                     self._instance_id,
-                    [(layout.namespaces[i].namespace, k) for i, k in plan.prefix],
-                    [(layout.namespaces[i].namespace, k) for i, k in plan.members],
+                    [
+                        (layout.namespaces[i].namespace, keys, bt)
+                        for i, keys, bt in plan.prefix_groups
+                    ],
+                    [
+                        (layout.namespaces[i].namespace, keys, bt)
+                        for i, keys, bt in plan.member_groups
+                    ],
                     plan.candidates,
                     plan.prefix_position,
                     plan.demote,
-                    plan.page_order,
                 )
             except Exception:
                 logger.warning("[PegaKVConnectorV2] refresh_prefix failed", exc_info=True)

@@ -764,13 +764,8 @@ impl StorageEngine {
         self.rdma_transport.as_ref()
     }
 
-    pub(crate) fn refresh_prefix(
-        &self,
-        prefix: &[BlockKey],
-        members: &[BlockKey],
-        plan: &crate::RefreshPlan,
-    ) -> usize {
-        self.read_cache.refresh_prefix(prefix, members, plan)
+    pub(crate) fn refresh_prefix(&self, plan: &crate::RefreshPlan) -> usize {
+        self.read_cache.refresh_prefix(plan)
     }
 
     pub(crate) async fn shutdown_metaserver_client(&self) {

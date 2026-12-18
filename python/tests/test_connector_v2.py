@@ -276,7 +276,7 @@ class FakeRpc:
         self.leases: dict[bytes, list[tuple[bytes, bytes]]] = {}
         self.queries: list[tuple[bool, int]] = []
         self.query_ids: list[str] = []
-        self.refreshes: list[tuple[str, list, list, list, int, bool, list[int]]] = []
+        self.refreshes: list[tuple[str, list, list, list, int, bool]] = []
 
     def query_object(self, instance_id, keys, prefix, query_id, candidates=None):
         self.queries.append((prefix, len(keys)))
@@ -310,12 +310,8 @@ class FakeRpc:
     def release(self, lease):
         self.leases.pop(lease, None)
 
-    def refresh_prefix(
-        self, instance_id, prefix, members, candidates, position, demote, page_order
-    ):
-        self.refreshes.append(
-            (instance_id, prefix, members, candidates, position, demote, page_order)
-        )
+    def refresh_prefix(self, instance_id, prefix, members, candidates, position, demote):
+        self.refreshes.append((instance_id, prefix, members, candidates, position, demote))
 
 
 @dataclass
@@ -1259,18 +1255,15 @@ def test_cross_node_refresh_uses_each_servers_namespace_and_packed_slot_bytes():
         scheduler.get_num_new_matched_tokens(req, 0)
         scheduler.request_finished(req.request_id)
         for part, rpc in ((a, left), (b, right)):
-            ((_, prefix, members, points, split, demote, order),) = rpc.refreshes
-            assert prefix == [(part.namespaces[0].namespace, key) for key in hashes]
-            assert members == [
-                (part.namespaces[i].namespace, key) for i in (4, 1, 2, 3) for key in hashes
-            ]
+            ((_, prefix, members, points, split, demote),) = rpc.refreshes
+            assert prefix == [(part.namespaces[0].namespace, hashes, page)]
+            assert members == [(part.namespaces[i].namespace, hashes, page) for i in (4, 1, 2, 3)]
             assert split == 1 and demote
-            assert order == [page, 2 * page, 3 * page] * 5
             # The draft window starts at page 1 for every candidate.
             assert points == [
-                ([(1, 1), (3, 4), (6, 7), (9, 10)], 1, 0, False),
-                ([(1, 2), (4, 5), (7, 8), (10, 11)], 2, 0, False),
-                ([(1, 3), (5, 6), (8, 9), (11, 12)], 3, 0, False),
+                ([(1, 1), (3, 4), (6, 7), (9, 10)], 1, 0),
+                ([(1, 2), (4, 5), (7, 8), (10, 11)], 2, 0),
+                ([(1, 3), (5, 6), (8, 9), (11, 12)], 3, 0),
             ]
         assert a.namespaces[0].namespace != b.namespaces[0].namespace
     finally:
@@ -1288,16 +1281,16 @@ def test_refresh_skips_request_without_a_joint_boundary():
     assert not rpc.refreshes
 
 
-def test_refresh_merges_prefix_widths_and_maps_overlapping_windows_once():
+def test_refresh_counts_mixed_prefix_widths_and_maps_overlapping_windows_once():
     groups = [FULL4, sem.Group(sem.FULL, 8), WIN, sem.Group(sem.CHECKPOINT, 8)]
     keys = [_hashes(n) for n in (6, 3, 6, 3)]
     plan = plan_refresh(groups, keys, 24, 16)
-    assert [i for i, _ in plan.prefix] == [1, 0, 0] * 3
-    assert len(plan.members) == 9
+    assert plan.prefix_groups == [(0, keys[0], 4), (1, keys[1], 8)]
+    assert plan.member_groups == [(2, keys[2], 4), (3, keys[3], 8)]
     assert plan.candidates == [
-        ([(0, 2), (6, 7)], 3, 0, False),
-        ([(2, 4), (7, 8)], 6, 0, False),
-        ([(4, 6), (8, 9)], 9, 1, False),
+        ([(0, 2), (6, 7)], 3, 0),
+        ([(2, 4), (7, 8)], 6, 0),
+        ([(4, 6), (8, 9)], 9, 1),
     ]
 
 
@@ -1305,30 +1298,32 @@ def test_refresh_window_only_keeps_fallbacks_for_partial_saves():
     keys = [_hashes(5)] * 2
     plan = plan_refresh([FULL4, WIN], keys, 20, 16)
     assert plan.candidates == [
-        ([(0, 1)], 1, None, False),
-        ([(0, 2)], 2, 8, False),
-        ([(1, 3)], 3, None, False),
-        ([(2, 4)], 4, 16, False),
-        ([(3, 5)], 5, None, False),
+        ([(0, 1)], 1, None),
+        ([(0, 2)], 2, 8),
+        ([(1, 3)], 3, None),
+        ([(2, 4)], 4, 16),
+        ([(3, 5)], 5, None),
     ]
     disabled = plan_refresh([FULL4, WIN], keys, 20, 0)
     assert not disabled.demote and not disabled.candidates
-    assert [i for i, _ in disabled.prefix] == [0, 1] * 5
+    assert disabled.prefix_groups == [(0, keys[0], 4)]
+    assert disabled.member_groups == [(1, keys[1], 4)]
 
 
 def test_refresh_off_step_window_and_tail_beyond_last_candidate():
     groups = [sem.Group(sem.FULL, 8), sem.Group(sem.WINDOW, 4, 12), sem.Group(sem.WINDOW, 4, 4)]
     plan = plan_refresh(groups, [_hashes(2), _hashes(4), _hashes(4)], 16, 16)
     assert plan.candidates == [
-        ([(0, 2), (5, 6)], 1, None, False),
-        ([(0, 3), (6, 7)], 2, 12, True),
-        ([(1, 4), (7, 8)], 2, 16, False),
+        ([(0, 2), (5, 6)], 1, None),
+        ([(0, 3), (6, 7)], 2, 12),
+        ([(1, 4), (7, 8)], 2, 16),
     ]
-    groups = [FULL4, WIN, sem.Group(sem.CHECKPOINT, 8)]
-    plan = plan_refresh(groups, [_hashes(3), _hashes(3), _hashes(1)], 12, 16)
-    assert [i for i, _ in plan.members] == [1, 1, 2, 1]
-    assert plan.page_order == [4, 8, 12, 4, 8, 8, 12]
-    assert plan.candidates == [([(0, 2), (2, 3)], 2, 0, False)]
+    groups = [FULL4, WIN, CKPT4, sem.Group(sem.CHECKPOINT, 8)]
+    keys = [_hashes(n) for n in (3, 3, 3, 1)]
+    plan = plan_refresh(groups, keys, 12, 16)
+    # The unused tails of both the window and the first checkpoint occupy slots.
+    assert plan.member_groups == [(1, keys[1], 4), (2, keys[2], 4), (3, keys[3], 8)]
+    assert plan.candidates == [([(0, 2), (4, 5), (6, 7)], 2, 0)]
 
 
 def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
@@ -1338,8 +1333,8 @@ def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
     req = Req("r1", 12, _hashes(3))
     sched_full.get_num_new_matched_tokens(req, 0)
     sched_full.request_finished("r1")
-    prefix = [(full_layout.namespaces[0].namespace, k) for k in req.block_hashes]
-    assert rpc_full.refreshes == [("inst-full", prefix, [], [], 0, False, [])]
+    prefix = [(full_layout.namespaces[0].namespace, req.block_hashes, 4)]
+    assert rpc_full.refreshes == [("inst-full", prefix, [], [], 0, False)]
 
     # Short prompt (< 1 block) sends no refresh.
     req_short = Req("r-short", 2, _hashes(1))
@@ -1365,8 +1360,8 @@ def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
     assert len(rpc_swa.refreshes) == 1  # unrelated request with no saves fires immediately
     sched_swa.on_saved_through(0)
     assert len(rpc_swa.refreshes) == 2
-    inst, prefix, members, points, split, demote, _ = rpc_swa.refreshes[1]
-    assert (inst, len(prefix), len(members), split, demote) == ("inst-swa", 4, 4, 1, True)
+    inst, prefix, members, points, split, demote = rpc_swa.refreshes[1]
+    assert (inst, len(prefix), len(members), split, demote) == ("inst-swa", 1, 1, 1, True)
     assert points[-1][:2] == ([(2, 4)], 4)
 
     # shutdown() drops any unsent pending refreshes cleanly.

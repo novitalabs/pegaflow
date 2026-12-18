@@ -47,7 +47,7 @@ use layout::KVCacheLayout;
 pub use lease::QueryLeaseId;
 pub use objects::{
     NamespaceMeta, NamespaceRole, ObjectKey, ObjectQueryStatus, ObjectSpans, RefreshCandidate,
-    RefreshPlan, Span,
+    RefreshKeyGroup, RefreshPlan, Span,
 };
 pub use pegaflow_common::NumaNode;
 use pegaflow_common::{NumaTopology, group_hash};

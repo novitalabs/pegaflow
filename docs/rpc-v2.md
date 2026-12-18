@@ -122,46 +122,51 @@ best-effort `RefreshPrefix` hint to each TP shard. A full queue drops the hint.
 The server drains pending writes before updating local replacement order.
 Refresh probes RAM only, creates no lease and never fetches missing pages.
 
-The connector translates token boundaries into two ordered `ObjectKey` tables.
-`prefix_keys` merges the prefix sequences by page start. `member_keys` stores
-each member sequence contiguously, so overlapping candidates share pages.
-A prefix-only hint just refreshes its keys in reverse order.
+Each `RefreshKeyGroup` sends one namespace digest, its ordered prefix digests
+and the effective `block_tokens` per page including DCP. Both digests are 32
+bytes. Keys start at page zero. Keep a slot for every page even if it has
+never been saved. The server derives page ends from the page index and width.
 
-Candidates run from shallowest to deepest. Each supplies a `prefix_end` count
-and one half-open `KeyRange` per member sequence, in a fixed order. Boundaries
-within each sequence advance monotonically. The last candidate's range ends
-delimit the sequences. Empty ranges encode positions requiring no pages,
-including draft windows that start at the request tail. The first
-`prefix_position` ranges may overlap across candidates. Later ranges hold
-disjoint points. The server touches the leading ranges, then the prefix
-segment, then the remaining ranges.
+- `prefix_groups` hold FULL pages. A candidate's `prefix_end` counts all
+  covered pages across these groups, including partially covered pages.
+  Merge by page start, breaking ties by group index.
+- `member_groups` hold windows followed by checkpoints. Candidates run from
+  shallowest to deepest. Each has one half-open range per group, indexed
+  into the concatenation of the **entire** groups. Empty ranges are valid,
+  for example when a draft window starts later in the request.
+- `prefix_position` counts the leading member groups to touch before the
+  FULL segment. Their ranges may overlap across candidates. The remaining
+  groups have disjoint ranges and are touched after the FULL segment.
 
-The deepest complete point must be eligible as a tip. An `intermediate_only`
-point can protect an earlier window but cannot become the tip. With `demote`
-enabled, keep the first complete point per `interval` before the tip. Omitting
-the interval makes a point eligible only as the tip. With `demote` disabled,
-refresh all complete points through the tip without lowering priority.
+The server keeps the deepest candidate whose members are resident. With
+`demote` enabled it also keeps the first complete candidate in each
+`keep_group`. Group IDs are nondecreasing and zero is valid. Omit the group
+for candidates eligible only as the deepest point. With demotion disabled,
+refresh every complete point. A later deepest point can reverse only local
+prefix demotions. Peer transfers and MetaServer hints take precedence.
 
-If no tip is available, refresh the prefix and leading sequences, including
-any tail keys after the last range end. Optional `page_order` values give the
-relative page ends for the prefix and member tables concatenated. They order
-the fallback from deep to shallow and demotions from shallow to deep.
+Checkpoints require joint block boundaries. With attention alone, the first
+complete window can be the deepest point even between joint boundaries.
+If no complete candidate exists, refresh FULL and window pages from deepest
+to shallowest page end, including tails beyond the last candidate. At equal
+ends touch windows first. Demote gaps from shallowest to deepest page end,
+with checkpoints first at equal ends.
 
-For example, take `prefix_keys = [F1,F2,F3,F4]`, `member_keys = [W1,W2,W3,W4,C1,C2,C3,C4]`,
-`prefix_position = 1`, `demote = true` and `page_order = [1,2,3,4,1,2,3,4,1,2,3,4]`.
+For a 64-token request, take FULL pages F1…F8 of 8 tokens, window pages
+W1…W16 of 4 tokens with a 20-token reach, and checkpoints C1…C4 of 16 tokens.
+The member groups occupy slots `[0,16)` and `[16,20)`. Set `prefix_position = 1`
+and `demote = true`. A 32-token retention interval gives the following plan.
 
-| prefix_end | interval | ranges | Required members |
-|---:|---:|---|---|
-| 1 | 0 | [0,1), [4,5) | W1, C1 |
-| 2 | 0 | [0,2), [5,6) | W1, W2, C2 |
-| 3 | 0 | [1,3), [6,7) | W2, W3, C3 |
-| 4 | 0 | [2,4), [7,8) | W3, W4, C4 |
+| Tokens | prefix_end | keep_group | ranges | Required members |
+|---:|---:|---:|---|---|
+| 16 | 2 | 0 | [0,4), [16,17) | W1…W4, C1 |
+| 32 | 4 | 0 | [3,8), [17,18) | W4…W8, C2 |
+| 48 | 6 | 1 | [7,12), [18,19) | W8…W12, C3 |
+| 64 | 8 | 1 | [11,16), [19,20) | W12…W16, C4 |
 
-If all members are resident, points 1 and 4 survive. The server touches
-W4 and W3, then F4 through F2, then C4, followed by W1, F1 and C1. It moves
-C2, W2 and C3 to `reclaimable`. If C4 is missing, point 3 becomes the deepest
-complete point and W2 stays in use. A later tip refresh can reverse only
-local prefix demotions. Peer transfers and MetaServer hints take precedence.
+With all pages resident, keep 16 and 48 as group winners plus 64 as the
+deepest point. W4 and W8 are shared, so only W5, W6, W7 and C2 move to
+`reclaimable`. If C1 is missing, group 0 keeps 32 instead.
 
 `pegaflow.eviction_alpha` defaults to 0.15. The connector estimates an interval
 that targets this ratio of intermediate recovery bytes to FULL bytes, rounded
