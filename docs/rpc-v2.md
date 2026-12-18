@@ -117,28 +117,56 @@ Run the E2E suite with `PEGAFLOW_E2E_CONNECTOR=v2` to exercise the connector.
 
 ## Prefix eviction order
 
-After a request finishes and its last save completes, the scheduler sends a
+Once a request finishes and its last save completes, the scheduler sends a
 best-effort `RefreshPrefix` hint to each TP shard. A full queue drops the hint.
 The server drains pending writes before updating local replacement order.
+Refresh probes RAM only, creates no lease and never fetches missing pages.
 
-For FULL-only layouts the server touches pages from right to left so the
-beginning of the prefix stays recent. For hybrid layouts it selects the first
-complete checkpoint in each interval and the deepest complete checkpoint.
-Each needs its sliding-window pages. A DFlash/DSpark draft window starts at
-the request tail, so earlier checkpoints can have an empty draft window.
-Without checkpoints the server selects complete windows at interval boundaries,
-the first full window and the deepest complete boundary.
+The connector translates token boundaries into two ordered `ObjectKey` tables.
+`prefix_keys` merges the prefix sequences by page start. `member_keys` stores
+each member sequence contiguously, so overlapping candidates share pages.
+A prefix-only hint just refreshes its keys in reverse order.
 
-The server visits selected points from right to left. Within each replacement
-class it touches the window, the preceding FULL segment and then the checkpoint.
-Other intermediate checkpoints and uncovered window pages become `reclaimable`.
-A later request can promote these pages at its deepest point. Pages marked
-reclaimable by a peer transfer or MetaServer hint stay reclaimable.
+Candidates run from shallowest to deepest. Each supplies a `prefix_end` count
+and one half-open `KeyRange` per member sequence, in a fixed order. Boundaries
+within each sequence advance monotonically. The last candidate's range ends
+delimit the sequences. Empty ranges encode positions requiring no pages,
+including draft windows that start at the request tail. The first
+`prefix_position` ranges may overlap across candidates. Later ranges hold
+disjoint points. The server touches the leading ranges, then the prefix
+segment, then the remaining ranges.
+
+The deepest complete point must be eligible as a tip. An `intermediate_only`
+point can protect an earlier window but cannot become the tip. With `demote`
+enabled, keep the first complete point per `interval` before the tip. Omitting
+the interval makes a point eligible only as the tip. With `demote` disabled,
+refresh all complete points through the tip without lowering priority.
+
+If no tip is available, refresh the prefix and leading sequences, including
+any tail keys after the last range end. Optional `page_order` values give the
+relative page ends for the prefix and member tables concatenated. They order
+the fallback from deep to shallow and demotions from shallow to deep.
+
+For example, take `prefix_keys = [F1,F2,F3,F4]`, `member_keys = [W1,W2,W3,W4,C1,C2,C3,C4]`,
+`prefix_position = 1`, `demote = true` and `page_order = [1,2,3,4,1,2,3,4,1,2,3,4]`.
+
+| prefix_end | interval | ranges | Required members |
+|---:|---:|---|---|
+| 1 | 0 | [0,1), [4,5) | W1, C1 |
+| 2 | 0 | [0,2), [5,6) | W1, W2, C2 |
+| 3 | 0 | [1,3), [6,7) | W2, W3, C3 |
+| 4 | 0 | [2,4), [7,8) | W3, W4, C4 |
+
+If all members are resident, points 1 and 4 survive. The server touches
+W4 and W3, then F4 through F2, then C4, followed by W1, F1 and C1. It moves
+C2, W2 and C3 to `reclaimable`. If C4 is missing, point 3 becomes the deepest
+complete point and W2 stays in use. A later tip refresh can reverse only
+local prefix demotions. Peer transfers and MetaServer hints take precedence.
 
 `pegaflow.eviction_alpha` defaults to 0.15. The connector estimates an interval
-that targets this ratio of intermediate checkpoint and window bytes to FULL
-bytes, rounded to a joint block boundary. Set it to 0 to disable demotion
-while keeping the recency refresh. `PEGAFLOW_EVICT_ALPHA` overrides the setting.
+that targets this ratio of intermediate recovery bytes to FULL bytes, rounded
+to a joint block boundary. Zero disables demotion while keeping recency refresh
+enabled. `PEGAFLOW_EVICT_ALPHA` overrides the setting.
 
 ## Known Issues and Non-goals
 

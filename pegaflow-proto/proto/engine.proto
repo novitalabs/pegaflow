@@ -396,32 +396,32 @@ message LoadObjectsResponse {
   ResponseStatus status = 1;
 }
 
-// Ordered object keys of one RPC V2 namespace along a request's prefix,
-// from leftmost (block 0) to rightmost.
-message PrefixGroupKeys {
-  // 32-byte namespace digest.
-  bytes namespace = 1;
-  // 32-byte object prefixes, leftmost to rightmost.
-  repeated bytes keys = 2;
-  // Tokens covered by one block of this group.
-  uint32 block_tokens = 3;
-  // Retained sliding window in tokens (window groups only; 0 otherwise).
-  uint32 window_tokens = 4;
-  // Drafter KV is read only from this request-tail block up to the resume point.
-  // If absent, the window instead starts window_tokens before each resume point.
-  optional uint32 window_start_block = 5;
+message RefreshCandidate {
+  // One half-open range per member sequence, in the same order at each point.
+  // An empty range carries the boundary of a sequence with no required pages.
+  repeated QueryObjectRequest.Candidate.KeyRange ranges = 1;
+  // Number of entries in prefix_keys through this point.
+  uint32 prefix_end = 2;
+  // Keep the first complete point per interval. Omit for a tip-only candidate.
+  optional uint32 interval = 3;
+  // A useful intermediate boundary that cannot be the deepest point.
+  bool intermediate_only = 4;
 }
 
 message RefreshPrefixRequest {
   string instance_id = 1;
-  repeated PrefixGroupKeys full_groups = 2;
-  repeated PrefixGroupKeys checkpoint_groups = 3;
-  repeated PrefixGroupKeys window_groups = 4;
-  // Fixed token interval (from token 0) for retaining intermediate anchors
-  // (checkpoints and/or sliding windows). 0 disables demotion and performs
-  // right-to-left in-class refresh across full and window groups (and any
-  // resident checkpoints) without moving blocks to reclaimable.
-  uint32 keep_step_tokens = 5;
+  repeated ObjectKey prefix_keys = 2;
+  // Pages after the last range end are used only on fallback.
+  repeated ObjectKey member_keys = 3;
+  // Shallowest to deepest. Always keep the deepest eligible complete point.
+  repeated RefreshCandidate candidates = 4;
+  // Touch this many leading ranges before the prefix segment, the rest after.
+  uint32 prefix_position = 5;
+  // When false, refresh all complete points without demoting any pages.
+  bool demote = 6;
+  // Optional relative end positions for prefix_keys followed by member_keys.
+  // Interleave sequences by these positions on fallback and gap demotion.
+  repeated uint32 page_order = 7;
 }
 
 message RefreshPrefixResponse {

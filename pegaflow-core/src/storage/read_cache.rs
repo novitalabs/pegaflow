@@ -12,7 +12,6 @@ use crate::metrics::{
 };
 
 mod refresh;
-pub(crate) use refresh::PrefixBlockGroup;
 
 /// Why resident blocks moved from retained to reclaimable.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -23,7 +22,7 @@ pub(crate) enum DemotionReason {
     ReclaimHint,
     /// The MetaServer reported a live decode backup for reported candidates.
     BackupHint,
-    /// Prefix refresh soft-demoted superseded intermediate checkpoints or SWA blocks.
+    /// A local refresh lowered this member page's priority.
     PrefixEviction,
 }
 
@@ -729,6 +728,7 @@ mod tests {
     use super::*;
     use crate::block::{RawBlock, Segment};
     use crate::storage::{RECLAIM_BATCH_SIZE, StorageConfig, StorageEngine};
+    use crate::{RefreshCandidate, RefreshPlan};
 
     fn make_cache() -> ReadCache {
         ReadCache::new(1 << 20, false, None)
@@ -1311,20 +1311,8 @@ mod tests {
         );
     }
 
-    fn prefix_group(
-        ns: &str,
-        pages: u8,
-        block_tokens: usize,
-        window_tokens: usize,
-    ) -> PrefixBlockGroup {
-        PrefixBlockGroup {
-            keys: (0..pages)
-                .map(|i| BlockKey::new(ns.into(), vec![i]))
-                .collect(),
-            block_tokens,
-            window_tokens,
-            window_start_block: None,
-        }
+    fn pages(ns: &str, n: u8) -> Vec<BlockKey> {
+        (0..n).map(|i| BlockKey::new(ns.into(), vec![i])).collect()
     }
 
     fn insert_pages(cache: &ReadCache, keys: &[BlockKey]) {
@@ -1339,163 +1327,174 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn refresh_full_and_window_without_demotion_interleaves_by_token_end() {
-        let full = prefix_group("f", 4, 128, 0);
-        let window = prefix_group("w", 4, 128, 255);
-        for windows in [&[][..], std::slice::from_ref(&window)] {
-            let cache = make_cache();
-            insert_pages(&cache, &full.keys);
-            for w in windows {
-                insert_pages(&cache, &w.keys);
-            }
-            cache.mark_reclaimable_keys(&full.keys[..1], DemotionReason::TransferRelease);
-            assert_eq!(
-                cache.refresh_prefix(std::slice::from_ref(&full), &[], windows, 0),
-                0
-            );
-            assert_class(&cache, &full.keys[0], ResidentClass::Reclaimable);
-            assert_eq!(evict(&cache, 1), full.keys[..1]);
-            let mut expected = Vec::new();
-            for i in (0..4).rev() {
-                expected.extend(windows.iter().map(|w| w.keys[i].clone()));
-                if i > 0 {
-                    expected.push(full.keys[i].clone());
-                }
-            }
-            assert_eq!(evict(&cache, 8), expected);
+    // One sequence of overlapping pairs, followed by one point per boundary.
+    fn refresh_plan(n: usize) -> RefreshPlan {
+        RefreshPlan {
+            candidates: (1..=n)
+                .map(|i| RefreshCandidate {
+                    ranges: vec![i.saturating_sub(2)..i, n + i - 1..n + i],
+                    prefix_end: i,
+                    interval: Some(0),
+                    intermediate_only: false,
+                })
+                .collect(),
+            prefix_position: 1,
+            demote: true,
+            page_order: (0..3 * n).map(|i| (i % n) as u32).collect(),
         }
     }
 
     #[test]
-    fn refresh_keeps_first_checkpoint_per_interval_and_last_resident_tip() {
+    fn refresh_rejects_ranges_that_could_cross_sequences_or_rewind() {
+        let mut plan = refresh_plan(4);
+        assert!(plan.validate(4, 8).is_ok());
+        assert!(plan.validate(3, 8).is_err());
+        assert!(plan.validate(4, 7).is_err());
+        plan.prefix_position = 3;
+        assert!(plan.validate(4, 8).is_err());
+        plan.prefix_position = 1;
+        for ranges in [vec![], vec![1..1, 6..7], vec![0..3, 3..4], vec![1..3, 5..6]] {
+            plan.candidates[2].ranges = ranges;
+            assert!(plan.validate(4, 8).is_err());
+        }
+    }
+
+    #[test]
+    fn refresh_interleaves_members_around_the_prefix_and_demotes_only_gaps() {
         let cache = make_cache();
-        let full = prefix_group("f", 12, 128, 0);
-        let ckpt = prefix_group("c", 6, 256, 0);
-        insert_pages(&cache, &full.keys);
-        insert_pages(&cache, &ckpt.keys[..5]);
-        let f = full.keys.clone();
-        let c = ckpt.keys.clone();
-        // 256 and 768 are the first checkpoints in their bins. 1280 is the tip.
-        assert_eq!(cache.refresh_prefix(&[full], &[ckpt], &[], 512), 2);
-        assert_eq!(evict(&cache, 2), [c[1].clone(), c[3].clone()]);
-        let expected = [
-            &f[11], &f[10], &f[9], &f[8], &f[7], &f[6], &c[4], &f[5], &f[4], &f[3], &f[2], &c[2],
-            &f[1], &f[0], &c[0],
-        ];
-        assert_eq!(evict(&cache, 15), expected.map(Clone::clone));
-    }
-
-    #[test]
-    fn refresh_swa_preserves_windows_including_the_tip_of_an_aborted_save() {
-        for (resident, interval, dropped) in [(10, 640, vec![2, 5, 6, 7]), (6, 1024, vec![2, 3])] {
-            let cache = make_cache();
-            let full = prefix_group("f", 10, 128, 0);
-            let window = prefix_group("w", 10, 128, 255);
-            insert_pages(&cache, &full.keys[..resident]);
-            insert_pages(&cache, &window.keys[..resident]);
-            let expected: Vec<_> = dropped
-                .into_iter()
-                .map(|i| window.keys[i].clone())
-                .collect();
-            assert_eq!(
-                cache.refresh_prefix(&[full], &[], &[window], interval),
-                expected.len()
-            );
-            assert_eq!(evict(&cache, expected.len()), expected);
-        }
-    }
-
-    #[test]
-    fn refresh_interleaves_retained_points_and_demotes_uncovered_windows() {
-        let cache = make_cache();
-        let full = prefix_group("f", 8, 128, 0);
-        let ckpt = prefix_group("c", 8, 128, 0);
-        let win = prefix_group("w", 8, 128, 127);
-        insert_pages(&cache, &full.keys);
-        insert_pages(&cache, &win.keys);
-        for i in [0, 2, 4, 5, 7] {
-            insert_pages(&cache, &ckpt.keys[i..=i]);
-        }
-        let (f, c, w) = (full.keys.clone(), ckpt.keys.clone(), win.keys.clone());
-        assert_eq!(cache.refresh_prefix(&[full], &[ckpt], &[win], 512), 7);
-        let demoted = [&w[1], &c[2], &w[2], &w[3], &c[5], &w[5], &w[6]];
-        assert_eq!(evict(&cache, 7), demoted.map(Clone::clone));
+        let f = pages("f", 4);
+        let m = [pages("w", 4), pages("c", 4)].concat();
+        insert_pages(&cache, &f);
+        insert_pages(&cache, &m);
+        assert_eq!(cache.refresh_prefix(&f, &m, &refresh_plan(4)), 3);
+        let demoted = [&m[5], &m[1], &m[6]];
         let retained = [
-            &w[7], &f[7], &f[6], &f[5], &c[7], &w[4], &f[4], &f[3], &f[2], &f[1], &c[4], &w[0],
-            &f[0], &c[0],
+            &m[3], &m[2], &f[3], &f[2], &f[1], &m[7], &m[0], &f[0], &m[4],
         ];
-        assert_eq!(evict(&cache, 14), retained.map(Clone::clone));
+        assert_eq!(evict(&cache, 3), demoted.map(Clone::clone));
+        assert_eq!(evict(&cache, 9), retained.map(Clone::clone));
     }
 
     #[test]
-    fn refresh_promotes_a_shared_tip_unless_a_peer_has_copied_it() {
+    fn refresh_selects_complete_points_and_preserves_the_unfinished_suffix() {
+        let f = pages("f", 6);
+        let m = [pages("w", 6), pages("c", 6)].concat();
+        let mut plan = refresh_plan(6);
+        for point in &mut plan.candidates[3..] {
+            point.interval = Some(1);
+        }
         let cache = make_cache();
-        let full = prefix_group("f", 6, 128, 0);
-        let ckpt = prefix_group("c", 6, 128, 0);
-        insert_pages(&cache, &full.keys);
-        insert_pages(&cache, &ckpt.keys);
-        let refresh = |pages| {
-            cache.refresh_prefix(
-                &[prefix_group("f", pages, 128, 0)],
-                &[prefix_group("c", pages, 128, 0)],
-                &[],
-                768,
-            )
-        };
-        assert_eq!(refresh(6), 4);
-        assert_class(&cache, &ckpt.keys[1], ResidentClass::Reclaimable);
-        assert_eq!(refresh(2), 0);
-        assert_class(&cache, &ckpt.keys[1], ResidentClass::Retained);
-        // A peer copied one retained page and one previously demoted page.
-        assert_eq!(
-            cache.mark_reclaimable_keys(&ckpt.keys[1..3], DemotionReason::TransferRelease),
-            1
-        );
-        for pages in [2, 3] {
-            refresh(pages);
-            assert_class(
-                &cache,
-                &ckpt.keys[pages as usize - 1],
-                ResidentClass::Reclaimable,
-            );
-        }
+        insert_pages(&cache, &f);
+        // Missing C1 and W6 leave points 2, 4 and 5 as the interval winners and tip.
+        insert_pages(&cache, &m[..5]);
+        insert_pages(&cache, &m[7..]);
+        assert_eq!(cache.refresh_prefix(&f, &m, &plan), 1);
+        assert_eq!(evict(&cache, 1), m[8..9]);
+        assert_class(&cache, &m[11], ResidentClass::Retained);
     }
 
     #[test]
-    fn refresh_keeps_the_last_checkpoint_with_a_complete_swa_window() {
-        let page = 1408;
-        let full = prefix_group("f", 4, page, 0);
-        let checkpoints = ["k0", "k1", "k2"].map(|ns| prefix_group(ns, 4, page, 0));
-        for (start, resident, remaining) in [
-            (None, &[0, 1, 2][..], [true, true, true, false]),
-            (Some(2), &[0, 2][..], [false, false, true, false]),
-        ] {
-            let cache = make_cache();
-            let mut window = prefix_group("w", 4, page, 2047);
-            window.window_start_block = start;
-            // Ordinary SWA needs pages 1 and 2 at the third checkpoint.
-            // The drafter reads from page 2 onward, so sparse page 1 is immaterial.
-            for k in full
-                .keys
-                .iter()
-                .chain(checkpoints.iter().flat_map(|g| &g.keys))
-                .chain(resident.iter().map(|&b| &window.keys[b]))
-            {
-                cache.batch_insert(vec![(k.clone(), make_block())]);
-            }
-            let demoted = cache.refresh_prefix(
-                std::slice::from_ref(&full),
-                &checkpoints,
-                std::slice::from_ref(&window),
-                86 * page,
-            );
-            drop(cache.remove_lru_batch(demoted));
-            // The shallowest checkpoint and the deepest complete tip at 4224 survive.
-            for g in &checkpoints {
-                assert_eq!(cache.contains_keys(&g.keys[..3]), [true, false, true]);
-            }
-            assert_eq!(cache.contains_keys(&window.keys), remaining);
-        }
+    fn incomplete_checkpoint_refreshes_the_window_tail_in_page_order() {
+        let cache = make_cache();
+        // F8 precedes F4 in the layout. Their pages ending at 8 must keep that order.
+        let f = pages("f4", 3);
+        let wide = pages("f8", 1);
+        let prefix = [&f[..1], &wide, &f[1..]].concat();
+        let w = pages("w", 3);
+        let m = [&w[..2], &pages("c", 1), &w[2..]].concat();
+        let plan = RefreshPlan {
+            candidates: vec![RefreshCandidate {
+                ranges: vec![0..2, 2..3],
+                prefix_end: 3,
+                interval: Some(0),
+                intermediate_only: false,
+            }],
+            prefix_position: 1,
+            demote: true,
+            page_order: vec![4, 8, 8, 12, 4, 8, 8, 12],
+        };
+        insert_pages(&cache, &prefix);
+        insert_pages(&cache, &w);
+        assert!(plan.validate(prefix.len(), m.len()).is_ok());
+        assert_eq!(cache.refresh_prefix(&prefix, &m, &plan), 0);
+        assert_eq!(
+            evict(&cache, 7),
+            [&w[2], &f[2], &w[1], &wide[0], &f[1], &w[0], &f[0]].map(Clone::clone)
+        );
+    }
+
+    #[test]
+    fn an_intermediate_window_cannot_replace_the_last_joint_boundary() {
+        let cache = make_cache();
+        let f = pages("f", 2);
+        let m = [pages("long", 4), pages("short", 4)].concat();
+        let plan = RefreshPlan {
+            candidates: [
+                (0..2, 5..6, 1, None),
+                (0..3, 6..7, 2, Some(12)),
+                (1..4, 7..8, 2, Some(16)),
+            ]
+            .into_iter()
+            .map(|(long, short, prefix_end, interval)| RefreshCandidate {
+                ranges: vec![long, short],
+                prefix_end,
+                interval,
+                intermediate_only: interval == Some(12),
+            })
+            .collect(),
+            prefix_position: 2,
+            demote: true,
+            page_order: vec![8, 16, 4, 8, 12, 16, 4, 8, 12, 16],
+        };
+        insert_pages(&cache, &f);
+        // Long page 4 is missing. The tip falls back to 8, skipping 12.
+        insert_pages(&cache, &m[..3]);
+        insert_pages(&cache, &m[4..]);
+        assert!(plan.validate(f.len(), m.len()).is_ok());
+        assert_eq!(cache.refresh_prefix(&f, &m, &plan), 1);
+        assert_eq!(evict(&cache, 1), m[4..5]);
+        assert_class(&cache, &m[5], ResidentClass::Retained);
+    }
+
+    #[test]
+    fn overlapping_tip_restores_only_local_demotions() {
+        let cache = make_cache();
+        let f = pages("f", 6);
+        let m = [pages("w", 6), pages("c", 6)].concat();
+        insert_pages(&cache, &f);
+        insert_pages(&cache, &m);
+        assert_eq!(cache.refresh_prefix(&f, &m, &refresh_plan(6)), 7);
+        assert_eq!(
+            cache.mark_reclaimable_keys(&m[2..3], DemotionReason::TransferRelease),
+            0
+        );
+        let shorter = [&m[..3], &m[6..9]].concat();
+        let mut plan = refresh_plan(3);
+        plan.demote = false;
+        assert_eq!(cache.refresh_prefix(&f[..3], &shorter, &plan), 0);
+        // W2 belongs to the middle point and the tip. W3 has a peer copy.
+        assert_class(&cache, &m[1], ResidentClass::Retained);
+        assert_class(&cache, &m[2], ResidentClass::Reclaimable);
+        assert_class(&cache, &m[7], ResidentClass::Reclaimable);
+        assert_class(&cache, &m[8], ResidentClass::Retained);
+    }
+
+    #[test]
+    fn refresh_without_members_reverses_prefix_within_each_class() {
+        let cache = make_cache();
+        let f = pages("f", 4);
+        insert_pages(&cache, &f);
+        cache.mark_reclaimable_keys(&f[..1], DemotionReason::TransferRelease);
+        let plan = RefreshPlan {
+            candidates: vec![],
+            prefix_position: 0,
+            demote: false,
+            page_order: vec![],
+        };
+        assert_eq!(cache.refresh_prefix(&f, &[], &plan), 0);
+        assert_eq!(
+            evict(&cache, 4),
+            [&f[0], &f[3], &f[2], &f[1]].map(Clone::clone)
+        );
     }
 }

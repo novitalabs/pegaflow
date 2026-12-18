@@ -5,10 +5,9 @@ endpoints. Each server leases one complete endpoint. Only a common endpoint
 can be loaded by all tensor-parallel shards. While a FULL fetch runs, the
 second query is sent ahead, at the end the server planned for the fetch.
 
-Loads are always asynchronous. A plan that cannot load (vLLM trimmed the hit
-off a resume point or handed a null block) is a failed receive like a failed
-transfer; vLLM applies its ``kv_load_failure_policy`` (``fail`` by default, as
-v1). Under ``recompute`` the request never loads again.
+Loads are asynchronous. An invalid destination block fails the receive
+and vLLM applies its ``kv_load_failure_policy``. Under ``recompute`` the
+request never loads again.
 
 Saves: every block a step completes is pinned in vLLM's block pool from the
 step that plans it until every worker reports that step saved
@@ -33,6 +32,7 @@ from typing import Any
 from . import semantics as sem
 from .layout import Layout
 from .policy import DEFAULT_EVICTION_ALPHA, compute_keep_step_tokens
+from .refresh import plan_refresh
 from .tp_shards import Lease, QueryLoading, QueryState, TpShardQueries
 
 logger = logging.getLogger(__name__)
@@ -184,14 +184,7 @@ class Scheduler:
             bt = ns.group.block_tokens
             n = cap // bt if self._has_checkpoint else -(-cap // bt)
             keys.append(ns.keys(request.block_hashes)[:n])
-        top = cap
-        for k, group in zip(keys, groups, strict=True):
-            # A short DFlash hit needs zero draft pages until the request's
-            # draft window starts, even when no draft hash has been produced.
-            pages = len(k)
-            if group.window_at_request_end:
-                pages = max(pages, sem.needed(group, cap, n_tokens).start)
-            top = min(top, pages * group.block_tokens)
+        top = sem.prefix_bound(groups, keys, cap, n_tokens)
         if self._has_checkpoint:
             top -= top % self._resume_step
         if top <= local:
@@ -362,8 +355,9 @@ class Scheduler:
             self._shards.release(set(chain.from_iterable(hit.leases.values())))
             return
         plan = LoadPlan(request.request_id)
-        p = hit.local + num_external  # vLLM may trim the hit
-        wanted = self._wanted(hit, p) if sem.resumable_at(self._layout.groups, p) else None
+        p = hit.local + num_external
+        # A checkpoint lease covers exactly the selected boundary.
+        wanted = self._wanted(hit, p) if not self._has_checkpoint or p == hit.p else None
         if wanted is not None:
             for i, blocks in wanted.items():
                 gpu = block_ids[self._layout.namespaces[i].gid]
@@ -484,7 +478,7 @@ class Scheduler:
             self._unpin(self._pins.pop(s)[0])
             for keys, tokens in self._pending_refreshes.pop(s, ()):
                 self._pending_refresh_count -= 1
-                self._shards.refresh_prefix(keys, tokens, self._keep_step_tokens)
+                self._refresh(keys, tokens)
 
     def has_pending_saves(self) -> bool:
         return bool(self._pins)
@@ -520,7 +514,12 @@ class Scheduler:
             self._pending_refreshes.setdefault(step, []).append((keys, tokens))
             self._pending_refresh_count += 1
         else:
-            self._shards.refresh_prefix(keys, tokens, self._keep_step_tokens)
+            self._refresh(keys, tokens)
+
+    def _refresh(self, keys: list[list[bytes]], tokens: int) -> None:
+        plan = plan_refresh(self._layout.groups, keys, tokens, self._keep_step_tokens)
+        if plan.prefix or plan.members:
+            self._shards.refresh_prefix(plan)
 
     def take_stats(self) -> dict[str, Any]:
         """Stats since the last call, as ``PegaKVConnectorStats`` data."""

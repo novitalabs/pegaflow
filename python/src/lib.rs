@@ -3,10 +3,13 @@ use pegaflow_core::LoadState;
 use pegaflow_proto::proto::engine::{
     DeviceRegion, HealthRequest, LeaseLoad, LoadBlockIds, LoadBlockTarget, LoadGroup,
     LoadObjectsRequest, LoadRequest, NamespaceMeta, NamespaceRole, ObjectKey, ObjectSpans,
-    PrefixGroupKeys, QueryObjectRequest, QueryRequest, RefreshPrefixRequest,
+    QueryObjectRequest, QueryRequest, RefreshCandidate, RefreshPrefixRequest,
     RegisterContextRequest, RegisterContextV2, ReleaseRequest, ResponseStatus, SaveLayer,
     SaveObjectsRequest, SaveRequest, SessionEvent, SessionRequest, ShutdownRequest, TransferMode,
-    UnregisterRequest, engine_client::EngineClient, load_block_target, query_object_request,
+    UnregisterRequest,
+    engine_client::EngineClient,
+    load_block_target,
+    query_object_request::{Candidate, candidate::KeyRange},
     query_object_response, query_response,
 };
 use pyo3::{
@@ -47,8 +50,7 @@ type PyLeaseLoad = (Vec<u8>, Vec<Vec<Option<u32>>>);
 /// `(offset, len)` pairs back to back.
 type PyObjectSpans = (PyObjectKey, u32, Vec<u8>);
 type PyObjectKey = (Vec<u8>, Vec<u8>);
-/// `(namespace, keys, block_tokens, window_tokens, window_start_block)` for `refresh_prefix`.
-type PyPrefixGroup = (Vec<u8>, Vec<Vec<u8>>, u32, u32, Option<u32>);
+type PyRefreshCandidate = (Vec<(u32, u32)>, u32, Option<u32>, bool);
 const REFRESH_PREFIX_QUEUE_DEPTH: usize = 128;
 const REFRESH_PREFIX_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -125,6 +127,13 @@ fn check_v2_status(method: &str, status: Option<ResponseStatus>) -> PyResult<()>
 
 fn object_key((namespace, prefix): PyObjectKey) -> ObjectKey {
     ObjectKey { namespace, prefix }
+}
+
+fn key_ranges(ranges: Vec<(u32, u32)>) -> Vec<KeyRange> {
+    ranges
+        .into_iter()
+        .map(|(start, end)| KeyRange { start, end })
+        .collect()
 }
 
 fn object_spans(objects: Vec<PyObjectSpans>) -> PyResult<Vec<ObjectSpans>> {
@@ -752,14 +761,8 @@ impl EngineRpcClient {
             candidates: candidates
                 .unwrap_or_default()
                 .into_iter()
-                .map(|ranges| query_object_request::Candidate {
-                    ranges: ranges
-                        .into_iter()
-                        .map(|(start, end)| query_object_request::candidate::KeyRange {
-                            start,
-                            end,
-                        })
-                        .collect(),
+                .map(|ranges| Candidate {
+                    ranges: key_ranges(ranges),
                 })
                 .collect(),
             prefix_search,
@@ -830,41 +833,39 @@ impl EngineRpcClient {
         .and_then(|r| check_v2_status("load_objects", r.status))
     }
 
-    /// RPC V2: refresh a finished request's prefix in-class from rightmost to
-    /// leftmost and soft-demote superseded intermediate checkpoints / SWA blocks.
-    ///
-    /// Enqueues onto a bounded background channel and returns immediately
-    /// (fire-and-forget; drops the hint if the queue is full).
+    /// Queue a best-effort V2 refresh without blocking the scheduler.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 mirrors the refresh request fields"
+    )]
     fn refresh_prefix(
         &self,
         instance_id: String,
-        full_groups: Vec<PyPrefixGroup>,
-        checkpoint_groups: Vec<PyPrefixGroup>,
-        window_groups: Vec<PyPrefixGroup>,
-        keep_step_tokens: u32,
+        prefix_keys: Vec<PyObjectKey>,
+        member_keys: Vec<PyObjectKey>,
+        candidates: Vec<PyRefreshCandidate>,
+        prefix_position: u32,
+        demote: bool,
+        page_order: Vec<u32>,
     ) {
-        let to_proto = |groups: Vec<PyPrefixGroup>| -> Vec<PrefixGroupKeys> {
-            groups
-                .into_iter()
-                .map(
-                    |(namespace, keys, block_tokens, window_tokens, window_start_block)| {
-                        PrefixGroupKeys {
-                            namespace,
-                            keys,
-                            block_tokens,
-                            window_tokens,
-                            window_start_block,
-                        }
-                    },
-                )
-                .collect()
-        };
         let request = RefreshPrefixRequest {
             instance_id,
-            full_groups: to_proto(full_groups),
-            checkpoint_groups: to_proto(checkpoint_groups),
-            window_groups: to_proto(window_groups),
-            keep_step_tokens,
+            prefix_keys: prefix_keys.into_iter().map(object_key).collect(),
+            member_keys: member_keys.into_iter().map(object_key).collect(),
+            candidates: candidates
+                .into_iter()
+                .map(
+                    |(ranges, prefix_end, interval, intermediate_only)| RefreshCandidate {
+                        ranges: key_ranges(ranges),
+                        prefix_end,
+                        interval,
+                        intermediate_only,
+                    },
+                )
+                .collect(),
+            prefix_position,
+            demote,
+            page_order,
         };
         let tx = self.refresh_tx.get_or_init(|| self.start_refresh_queue());
         if let Err(err) = tx.try_send(request) {

@@ -350,20 +350,18 @@ class EngineRpcClient:
     def refresh_prefix(
         self,
         instance_id: str,
-        full_groups: list[tuple[bytes, list[bytes], int, int, int | None]],
-        checkpoint_groups: list[tuple[bytes, list[bytes], int, int, int | None]],
-        window_groups: list[tuple[bytes, list[bytes], int, int, int | None]],
-        keep_step_tokens: int,
+        prefix_keys: list[tuple[bytes, bytes]],
+        member_keys: list[tuple[bytes, bytes]],
+        candidates: list[tuple[list[tuple[int, int]], int, int | None, bool]],
+        prefix_position: int,
+        demote: bool,
+        page_order: list[int],
     ) -> None:
-        """RPC V2: refresh a finished request's prefix in-class from rightmost
-        to leftmost and soft-demote superseded intermediate checkpoints or
-        sliding-window blocks into ``reclaimable``.
+        """Queue a V2 refresh hint. A full queue drops the hint.
 
-        Each group entry is ``(namespace, keys, block_tokens, window_tokens, window_start_block)``
-        with keys ordered from block 0. A draft window supplies its request-tail start block.
-        Other groups leave it as None. ``keep_step_tokens=0``
-        disables demotion and performs right-to-left in-class refresh only.
-        Fire-and-forget: the hint is queued and dropped if the queue is full.
+        Candidates contain (member ranges, prefix end, interval, intermediate_only)
+        in increasing depth. The first prefix_position ranges precede the prefix
+        segment. Optional page_order values cover prefix_keys then member_keys.
         """
         ...
 
