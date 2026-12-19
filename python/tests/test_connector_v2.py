@@ -21,7 +21,13 @@ from pegaflow.connector_v2.layout import (
     build_layout,
     full_attention_kv_heads,
 )
-from pegaflow.connector_v2.policy import Policy
+from pegaflow.connector_v2.policy import (
+    DEFAULT_EVICTION_ALPHA,
+    Policy,
+    compute_keep_step_tokens,
+    parse_eviction_alpha,
+)
+from pegaflow.connector_v2.refresh import plan_refresh
 from pegaflow.connector_v2.scheduler import LoadPlan, Scheduler, StepPlan
 from pegaflow.connector_v2.worker import Region, Worker
 
@@ -270,6 +276,7 @@ class FakeRpc:
         self.leases: dict[bytes, list[tuple[bytes, bytes]]] = {}
         self.queries: list[tuple[bool, int]] = []
         self.query_ids: list[str] = []
+        self.refreshes: list[tuple[str, list, list, list, int, bool]] = []
 
     def query_object(self, instance_id, keys, prefix, query_id, candidates=None):
         self.queries.append((prefix, len(keys)))
@@ -302,6 +309,9 @@ class FakeRpc:
 
     def release(self, lease):
         self.leases.pop(lease, None)
+
+    def refresh_prefix(self, instance_id, prefix, members, candidates, position, demote):
+        self.refreshes.append((instance_id, prefix, members, candidates, position, demote))
 
 
 @dataclass
@@ -618,14 +628,20 @@ def test_block_aligned_prompt_loads_its_last_block():
     assert not lp.fail and [gpu for _, _, gpu in lp.blocks] == [5, 6]
 
 
-def test_unloadable_plan_fails_and_never_loads_again():
-    layout = _layout(FULL4)
-    rpc = FakeRpc({(layout.namespaces[0].namespace, h) for h in _hashes(4)})
+@pytest.mark.parametrize(
+    "groups, block_ids, external",
+    [
+        pytest.param((FULL4,), ([1, 2, 0, 4],), 16, id="null-block"),
+        pytest.param((FULL4, CKPT4), ([1, 2, 3, 4], [5, 6, 7, 8]), 12, id="wrong-checkpoint"),
+    ],
+)
+def test_unloadable_plan_fails_and_never_loads_again(groups, block_ids, external):
+    layout = _layout(*groups)
+    rpc = FakeRpc({(ns.namespace, h) for ns in layout.namespaces for h in _hashes(4)})
     s = Scheduler(layout, rpc, "inst")
     req = Req("r", 17, _hashes(4))
     assert s.get_num_new_matched_tokens(req, 0) == (16, True)
-    # vLLM handed a null block where a full block must load: plan fails.
-    s.update_state_after_alloc(req, ([1, 2, 0, 4],), 16)
+    s.update_state_after_alloc(req, block_ids, external)
     (lp,) = s.take_plan().loads
     assert lp.fail and not rpc.leases
     assert s.get_num_new_matched_tokens(req, 0) == (0, False)
@@ -1124,3 +1140,250 @@ def test_worker_reports_failed_loads_by_block_with_one_group():
     assert w.poll() == ({"r1", "r2"}, {"r2"})
     assert w.block_errors() == {1, 2} and w.block_errors() == set()
     w.shutdown()
+
+
+# --------------------------------------------------------- prefix eviction
+def test_eviction_alpha_parsing_and_keep_step_derivation():
+    assert parse_eviction_alpha(None) == DEFAULT_EVICTION_ALPHA
+    assert parse_eviction_alpha("0") == 0.0
+    assert parse_eviction_alpha(0.2) == 0.2
+    for bad in (-0.1, "nan", "inf", True, "bad"):
+        with pytest.raises(ValueError):
+            parse_eviction_alpha(bad)
+
+    # Pure full model -> keep_step_tokens == 0 (refresh still runs, no demotion)
+    pure_full = Layout(
+        (NsSpec(0, sem.Group(sem.FULL, 128), 1, ("f0",), b"F" * 32, 1024, 1, ((0, True),)),)
+    )
+    assert compute_keep_step_tokens(pure_full, 0.15) == 0
+
+    # Qwen3.5-like hybrid: full 20 MiB/640 tok, 3 ckpt groups x 20 MiB = 60 MiB -> E = 1920 tok -> 12800 tok
+    qwen_layout = Layout(
+        (
+            NsSpec(3, sem.Group(sem.FULL, 640), 5, ("f0",), b"F" * 32, 20 << 20, 1, ((0, True),)),
+            NsSpec(
+                0, sem.Group(sem.CHECKPOINT, 640), 5, ("c0",), b"A" * 32, 20 << 20, 1, ((0, True),)
+            ),
+            NsSpec(
+                1, sem.Group(sem.CHECKPOINT, 640), 5, ("c1",), b"B" * 32, 20 << 20, 1, ((0, True),)
+            ),
+            NsSpec(
+                2, sem.Group(sem.CHECKPOINT, 640), 5, ("c2",), b"C" * 32, 20 << 20, 1, ((0, True),)
+            ),
+        )
+    )
+    assert compute_keep_step_tokens(qwen_layout, 0.15) == 12800
+    assert compute_keep_step_tokens(qwen_layout, 0.0) == 0
+    # Tiny positive alpha must clamp cleanly to u32 max instead of raising OverflowError.
+    assert 0 < compute_keep_step_tokens(qwen_layout, 1e-308) <= (1 << 32) - 1
+
+    # Gemma-4-E4B-it layout: 7 full layers (bt=128, 2x head_dim -> 2*page) + 35 SWA layers
+    # (bt=256, W=511 -> 2 blocks/window, 2x page per 256-tok block).
+    # full/tok = 14*page/128; anchor_bytes = 35 * (2*page) * 2 = 140*page.
+    # E = 140 / (14/128) = 1280 tok; 1280 / 0.15 = 8533.3 -> aligned to lcm(128, 256)=256 -> 8448 tok.
+    gemma_layout = Layout(
+        (
+            NsSpec(
+                0,
+                sem.Group(sem.FULL, 128),
+                1,
+                tuple(f"f{i}" for i in range(7)),
+                b"F" * 32,
+                2048,
+                1,
+                ((0, True),),
+            ),
+            NsSpec(
+                1,
+                sem.Group(sem.WINDOW, 256, 511),
+                2,
+                tuple(f"w{i}" for i in range(35)),
+                b"W" * 32,
+                2048,
+                1,
+                ((0, True),),
+            ),
+        )
+    )
+    assert compute_keep_step_tokens(gemma_layout, 0.15) == 8448
+
+
+def test_cross_node_refresh_uses_each_servers_namespace_and_packed_slot_bytes():
+    page = 1408
+    roles = tuple((r, True) for r in range(8))
+    full = NsSpec(
+        3,
+        sem.Group(sem.FULL, page),
+        1,
+        ("index",),
+        b"F" * 32,
+        24 * (811_008 + 95_744),
+        1,
+        ((0, True),) + ((0, False),) * 7,
+    )
+    checkpoints = tuple(
+        NsSpec(
+            i,
+            sem.Group(sem.CHECKPOINT, page),
+            1,
+            tuple(f"k{j}" for j in range(23)),
+            bytes([i]) * 32,
+            915_456,
+            8,
+            roles,
+        )
+        for i in range(3)
+    )
+    window = NsSpec(
+        4,
+        sem.Group(sem.WINDOW, page, 2047, window_at_request_end=True),
+        1,
+        tuple(f"w{j}" for j in range(5)),
+        b"W" * 32,
+        720_896,
+        8,
+        roles,
+    )
+    layout = Layout((full, *checkpoints, window))
+    a, b = (layout.for_node(node, 4) for node in range(2))
+    assert compute_keep_step_tokens(a) == 86 * page
+    left, right = FakeRpc(set()), FakeRpc(set())
+    scheduler = Scheduler(a, left, "inst", [(b, right)])
+    hashes = _hashes(3)
+    try:
+        req = Req("r", page * 3, hashes)
+        scheduler.get_num_new_matched_tokens(req, 0)
+        scheduler.request_finished(req.request_id)
+        for part, rpc in ((a, left), (b, right)):
+            ((_, prefix, members, points, split, demote),) = rpc.refreshes
+            assert prefix == [(part.namespaces[0].namespace, hashes, page)]
+            assert members == [(part.namespaces[i].namespace, hashes, page) for i in (4, 1, 2, 3)]
+            assert split == 1 and demote
+            # The draft window starts at page 1 for every candidate.
+            assert points == [
+                ([(1, 1), (3, 4), (6, 7), (9, 10)], 1, 0),
+                ([(1, 2), (4, 5), (7, 8), (10, 11)], 2, 0),
+                ([(1, 3), (5, 6), (8, 9), (11, 12)], 3, 0),
+            ]
+        assert a.namespaces[0].namespace != b.namespaces[0].namespace
+    finally:
+        scheduler.shutdown()
+
+
+def test_refresh_skips_request_without_a_joint_boundary():
+    full, ckpt = _layout(sem.Group(sem.FULL, 16), CKPT4).namespaces
+    full = replace(full, hash_scale=4)
+    rpc = FakeRpc(set())
+    scheduler = Scheduler(Layout((full, ckpt)), rpc, "inst")
+    req = Req("short", 12, _hashes(3))
+    scheduler.get_num_new_matched_tokens(req, 0)
+    scheduler.request_finished(req.request_id)
+    assert not rpc.refreshes
+
+
+def test_refresh_counts_mixed_prefix_widths_and_maps_overlapping_windows_once():
+    groups = [FULL4, sem.Group(sem.FULL, 8), WIN, sem.Group(sem.CHECKPOINT, 8)]
+    keys = [_hashes(n) for n in (6, 3, 6, 3)]
+    plan = plan_refresh(groups, keys, 24, 16)
+    assert plan.prefix_groups == [(0, keys[0], 4), (1, keys[1], 8)]
+    assert plan.member_groups == [(2, keys[2], 4), (3, keys[3], 8)]
+    assert plan.candidates == [
+        ([(0, 2), (6, 7)], 3, 0),
+        ([(2, 4), (7, 8)], 6, 0),
+        ([(4, 6), (8, 9)], 9, 1),
+    ]
+
+
+def test_refresh_window_only_keeps_fallbacks_for_partial_saves():
+    keys = [_hashes(5)] * 2
+    plan = plan_refresh([FULL4, WIN], keys, 20, 16)
+    assert plan.candidates == [
+        ([(0, 1)], 1, None),
+        ([(0, 2)], 2, 8),
+        ([(1, 3)], 3, None),
+        ([(2, 4)], 4, 16),
+        ([(3, 5)], 5, None),
+    ]
+    disabled = plan_refresh([FULL4, WIN], keys, 20, 0)
+    assert not disabled.demote and not disabled.candidates
+    assert disabled.prefix_groups == [(0, keys[0], 4)]
+    assert disabled.member_groups == [(1, keys[1], 4)]
+
+
+def test_refresh_off_step_window_and_tail_beyond_last_candidate():
+    groups = [sem.Group(sem.FULL, 8), sem.Group(sem.WINDOW, 4, 12), sem.Group(sem.WINDOW, 4, 4)]
+    plan = plan_refresh(groups, [_hashes(2), _hashes(4), _hashes(4)], 16, 16)
+    assert plan.candidates == [
+        ([(0, 2), (5, 6)], 1, None),
+        ([(0, 3), (6, 7)], 2, 12),
+        ([(1, 4), (7, 8)], 2, 16),
+    ]
+    groups = [FULL4, WIN, CKPT4, sem.Group(sem.CHECKPOINT, 8)]
+    keys = [_hashes(n) for n in (3, 3, 3, 1)]
+    plan = plan_refresh(groups, keys, 12, 16)
+    # The unused tails of both the window and the first checkpoint occupy slots.
+    assert plan.member_groups == [(1, keys[1], 4), (2, keys[2], 4), (3, keys[3], 8)]
+    assert plan.candidates == [([(0, 2), (4, 5), (6, 7)], 2, 0)]
+
+
+def test_scheduler_refreshes_prefix_immediately_or_after_pending_saves():
+    full_layout = _layout(FULL4)
+    rpc_full = FakeRpc(set())
+    sched_full = Scheduler(full_layout, rpc_full, "inst-full")
+    req = Req("r1", 12, _hashes(3))
+    sched_full.get_num_new_matched_tokens(req, 0)
+    sched_full.request_finished("r1")
+    prefix = [(full_layout.namespaces[0].namespace, req.block_hashes, 4)]
+    assert rpc_full.refreshes == [("inst-full", prefix, [], [], 0, False)]
+
+    # Short prompt (< 1 block) sends no refresh.
+    req_short = Req("r-short", 2, _hashes(1))
+    sched_full.get_num_new_matched_tokens(req_short, 0)
+    sched_full.request_finished("r-short")
+    assert len(rpc_full.refreshes) == 1
+
+    # Hybrid Full + SWA with pending save defers refresh_prefix until THAT request's save step,
+    # while an unrelated finished request with no saves fires immediately.
+    swa_layout = _layout(FULL4, WIN)
+    rpc_swa = FakeRpc(set())
+    sched_swa = Scheduler(swa_layout, rpc_swa, "inst-swa", eviction_alpha=0.15)
+    unpinned: list[object] = []
+    sched_swa.bind_pins(lambda ids: tuple(ids), unpinned.append)
+    req2 = Req("r2", 16, _hashes(4))
+    req_nosave = Req("r-nosave", 16, _hashes(4))
+    sched_swa.get_num_new_matched_tokens(req2, 0)
+    sched_swa.get_num_new_matched_tokens(req_nosave, 0)
+    sched_swa.plan_saves([("r2", 0, 16)], lambda _: [[1, 2, 3, 4], [5, 6, 7, 8]])
+    sched_swa.request_finished("r2")
+    assert rpc_swa.refreshes == []  # deferred while r2's own save step 0 is still pinned
+    sched_swa.request_finished("r-nosave")
+    assert len(rpc_swa.refreshes) == 1  # unrelated request with no saves fires immediately
+    sched_swa.on_saved_through(0)
+    assert len(rpc_swa.refreshes) == 2
+    inst, prefix, members, points, split, demote = rpc_swa.refreshes[1]
+    assert (inst, len(prefix), len(members), split, demote) == ("inst-swa", 1, 1, 1, True)
+    assert points[-1][:2] == ([(2, 4)], 4)
+
+    # shutdown() drops any unsent pending refreshes cleanly.
+    req3 = Req("r3", 16, _hashes(4))
+    sched_swa.get_num_new_matched_tokens(req3, 0)
+    sched_swa.plan_saves([("r3", 0, 16)], lambda _: [[1, 2, 3, 4], [5, 6, 7, 8]])
+    sched_swa.request_finished("r3")
+    sched_swa.shutdown()
+    sched_swa.on_saved_through(1)
+    assert len(rpc_swa.refreshes) == 2
+
+
+def test_refresh_waits_for_a_checkpoint_offered_after_the_last_full_save():
+    rpc = FakeRpc(set())
+    scheduler = Scheduler(_layout(FULL4, CKPT4), rpc, "inst")
+    scheduler.bind_pins(tuple, lambda _: None)
+    req = Req("r", 8, _hashes(2))
+    scheduler.get_num_new_matched_tokens(req, 0)
+    scheduler.plan_saves([("r", 0, 8)], lambda _: [[1, 2]])
+    scheduler.plan_saves([], lambda _: None, offers={"r": [(1, 3, 8)]})
+    scheduler.request_finished("r")
+    scheduler.on_saved_through(0)
+    assert not rpc.refreshes
+    scheduler.on_saved_through(1)
+    assert len(rpc.refreshes) == 1

@@ -6,12 +6,13 @@ use crate::proto::engine::{
     HealthRequest, HealthResponse, LoadObjectsRequest, LoadObjectsResponse, LoadRequest,
     LoadResponse, QueryBlocksForTransferRequest, QueryBlocksForTransferResponse, QueryLoading,
     QueryObjectRequest, QueryObjectResponse, QueryReady, QueryRequest, QueryResponse,
-    RdmaHandshakeRequest, RdmaHandshakeResponse, RegisterContextRequest, RegisterContextResponse,
-    RegisterContextV2, RegisterContextV2Response, ReleaseRequest, ReleaseResponse,
-    ReleaseTransferLockRequest, ReleaseTransferLockResponse, ResponseStatus, SaveObjectsRequest,
-    SaveObjectsResponse, SaveRequest, SaveResponse, SessionEvent, SessionRequest, ShutdownRequest,
-    ShutdownResponse, TransferBlockInfo, TransferMode as ProtoTransferMode, TransferSlotInfo,
-    UnregisterRequest, UnregisterResponse, load_block_target, query_object_response,
+    RdmaHandshakeRequest, RdmaHandshakeResponse, RefreshPrefixRequest, RefreshPrefixResponse,
+    RegisterContextRequest, RegisterContextResponse, RegisterContextV2, RegisterContextV2Response,
+    ReleaseRequest, ReleaseResponse, ReleaseTransferLockRequest, ReleaseTransferLockResponse,
+    ResponseStatus, SaveObjectsRequest, SaveObjectsResponse, SaveRequest, SaveResponse,
+    SessionEvent, SessionRequest, ShutdownRequest, ShutdownResponse, TransferBlockInfo,
+    TransferMode as ProtoTransferMode, TransferSlotInfo, UnregisterRequest, UnregisterResponse,
+    load_block_target, query_object_request::candidate::KeyRange, query_object_response,
     query_response,
 };
 use crate::registry::RegistryHandle;
@@ -19,7 +20,8 @@ use crate::session::SessionRegistry;
 use log::{debug, info, warn};
 use pegaflow_core::{
     EngineError, LayerSave, NamespaceMeta, NamespaceRole, ObjectKey, ObjectQueryStatus,
-    ObjectSpans, PegaEngine, PrefetchStatus, QueryLeaseId, Span,
+    ObjectSpans, PegaEngine, PrefetchStatus, QueryLeaseId, RefreshCandidate, RefreshKeyGroup,
+    RefreshPlan, Span,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -188,6 +190,35 @@ impl GrpcEngineService {
             namespace: Self::digest(key.namespace, "namespace")?,
             prefix: Self::digest(key.prefix, "prefix")?,
         })
+    }
+
+    fn object_keys(keys: Vec<crate::proto::engine::ObjectKey>) -> Result<Vec<ObjectKey>, Status> {
+        keys.into_iter()
+            .map(|k| Self::object_key(Some(k)))
+            .collect()
+    }
+
+    fn refresh_groups(
+        groups: Vec<crate::proto::engine::RefreshKeyGroup>,
+    ) -> Result<Vec<RefreshKeyGroup>, Status> {
+        groups
+            .into_iter()
+            .map(|g| {
+                RefreshKeyGroup::new(
+                    Self::digest(g.namespace, "namespace")?,
+                    g.keys,
+                    g.block_tokens,
+                )
+                .map_err(Self::map_engine_error)
+            })
+            .collect()
+    }
+
+    fn key_ranges(ranges: Vec<KeyRange>) -> Vec<std::ops::Range<usize>> {
+        ranges
+            .into_iter()
+            .map(|r| r.start as usize..r.end as usize)
+            .collect()
     }
 
     fn object_spans(
@@ -1253,19 +1284,10 @@ impl Engine for GrpcEngineService {
             keys.len()
         );
         let fut = async {
-            let keys = keys
-                .into_iter()
-                .map(|k| Self::object_key(Some(k)))
-                .collect::<Result<Vec<_>, Status>>()?;
+            let keys = Self::object_keys(keys)?;
             let candidates = candidates
                 .into_iter()
-                .map(|candidate| {
-                    candidate
-                        .ranges
-                        .into_iter()
-                        .map(|r| r.start as usize..r.end as usize)
-                        .collect()
-                })
+                .map(|c| Self::key_ranges(c.ranges))
                 .collect();
             let query_id = (!query_id.is_empty()).then_some(query_id.as_str());
             let (query_id, answer) = self
@@ -1398,6 +1420,59 @@ impl Engine for GrpcEngineService {
         let result = trace_in_span!(root, fut).await;
         Self::log_v2("load_objects", &result, start, &detail);
         Ok(Response::new(LoadObjectsResponse {
+            status: Some(Self::v2_status(&result)),
+        }))
+    }
+
+    async fn refresh_prefix(
+        &self,
+        request: Request<RefreshPrefixRequest>,
+    ) -> Result<Response<RefreshPrefixResponse>, Status> {
+        let start = Instant::now();
+        let RefreshPrefixRequest {
+            instance_id,
+            prefix_groups,
+            member_groups,
+            candidates,
+            prefix_position,
+            demote,
+        } = request.into_inner();
+        let detail = format!(
+            "instance_id={instance_id} prefix_groups={} member_groups={} candidates={}",
+            prefix_groups.len(),
+            member_groups.len(),
+            candidates.len()
+        );
+        let result = async {
+            if instance_id.is_empty() {
+                return Err(Status::invalid_argument("instance_id must not be empty"));
+            }
+            let plan = RefreshPlan {
+                prefix_groups: Self::refresh_groups(prefix_groups)?,
+                member_groups: Self::refresh_groups(member_groups)?,
+                candidates: candidates
+                    .into_iter()
+                    .map(|c| RefreshCandidate {
+                        ranges: Self::key_ranges(c.ranges),
+                        prefix_end: c.prefix_end as usize,
+                        keep_group: c.keep_group,
+                    })
+                    .collect(),
+                prefix_position: prefix_position as usize,
+                demote,
+            };
+            self.engine
+                .refresh_prefix(&instance_id, &plan)
+                .await
+                .map_err(Self::map_engine_error)
+        }
+        .await;
+        let detail = match &result {
+            Ok(demoted) => format!("{detail} demoted={demoted}"),
+            Err(_) => detail,
+        };
+        Self::log_v2("refresh_prefix", &result, start, &detail);
+        Ok(Response::new(RefreshPrefixResponse {
             status: Some(Self::v2_status(&result)),
         }))
     }

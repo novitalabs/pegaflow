@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .layout import Layout
+from .refresh import RefreshPlan
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,27 @@ class TpShardQueries:
     def shutdown(self) -> None:
         if self._pool is not None:
             self._pool.shutdown()
+
+    def refresh_prefix(self, plan: RefreshPlan) -> None:
+        """All shards share the ranges. Only the namespace digests differ."""
+        for layout, rpc in self._servers:
+            try:
+                rpc.refresh_prefix(
+                    self._instance_id,
+                    [
+                        (layout.namespaces[i].namespace, keys, bt)
+                        for i, keys, bt in plan.prefix_groups
+                    ],
+                    [
+                        (layout.namespaces[i].namespace, keys, bt)
+                        for i, keys, bt in plan.member_groups
+                    ],
+                    plan.candidates,
+                    plan.prefix_position,
+                    plan.demote,
+                )
+            except Exception:
+                logger.warning("[PegaKVConnectorV2] refresh_prefix failed", exc_info=True)
 
     def query(
         self, rec: QueryState, keys: QueryKeys, candidates: Candidates | None = None

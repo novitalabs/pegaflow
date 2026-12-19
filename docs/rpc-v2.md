@@ -12,6 +12,7 @@ V2 sits next to the v1 KV block RPCs in the same `Engine` service. A deployment 
 | `SaveObjects` | Devices that save | Copies each object's spans of every layer into its group's slots in pinned memory; returns after the copy |
 | `QueryObject` | Scheduler | Look up a prefix or one complete recovery point. Returns `Loading` during a fetch and `Ready` on completion. |
 | `LoadObjects` | Every device | Copies its group's slots of leased objects into the device's HBM; completion lands in a `LoadState` |
+| `RefreshPrefix` | Scheduler | Updates the eviction order of a finished request's resident pages |
 | `Release`, `Session` | Scheduler | Same as v1. The server only logs `SessionRequest.namespace` |
 
 Business errors come back in `ResponseStatus status` (`ok = false`). The gRPC status is only for transport errors.
@@ -113,6 +114,66 @@ The two-node GPU replay used TP8/DCP1. For TP8/DCP8, DCP reuses the eight TP ran
 The external-cache replay keeps global prefix caching enabled so vLLM hashes blocks and offers boundary states. Its vLLM 0.35 benchmark subclass overrides the bound cache manager's `prefix_cache_lookup_enabled(request)` to return false for measured requests and calls the original method for controls. This lets the scheduler ask PegaFlow with zero locally computed tokens. Setting `skip_reading_prefix_cache` also prevents the external hit. Verify the replay with `vllm:prompt_tokens_by_source_total` and the change in `pegaflow_load_bytes_total` on each server.
 
 Run the E2E suite with `PEGAFLOW_E2E_CONNECTOR=v2` to exercise the connector.
+
+## Prefix eviction order
+
+Once a request finishes and its last save completes, the scheduler sends a
+best-effort `RefreshPrefix` hint to each TP shard. A full queue drops the hint.
+The server drains pending writes before updating local replacement order.
+Refresh probes RAM only, creates no lease and never fetches missing pages.
+
+Each `RefreshKeyGroup` sends one namespace digest, its ordered prefix digests
+and the effective `block_tokens` per page including DCP. Both digests are 32
+bytes. Keys start at page zero. Keep a slot for every page even if it has
+never been saved. The server derives page ends from the page index and width.
+
+- `prefix_groups` hold FULL pages. A candidate's `prefix_end` counts all
+  covered pages across these groups, including partially covered pages.
+  Merge by page start, breaking ties by group index. Within each FULL
+  segment, touch pages in reverse merge order so the earliest pages of
+  every group stay recent.
+- `member_groups` hold windows followed by checkpoints. Candidates run from
+  shallowest to deepest. Each has one half-open range per group, indexed
+  into the concatenation of the **entire** groups. Empty ranges are valid,
+  for example when a draft window starts later in the request.
+- `prefix_position` counts the leading member groups to touch before the
+  FULL segment. Their ranges may overlap across candidates. The remaining
+  groups have disjoint ranges and are touched after the FULL segment.
+
+The server keeps the deepest candidate whose members are resident. With
+`demote` enabled it also keeps the first complete candidate in each
+`keep_group`. Group IDs are nondecreasing and zero is valid. Omit the group
+for candidates eligible only as the deepest point. With demotion disabled,
+refresh every complete point. A later deepest point can reverse only local
+prefix demotions. Peer transfers and MetaServer hints take precedence.
+
+Checkpoints require joint block boundaries. With attention alone, the first
+complete window can be the deepest point even between joint boundaries.
+If no complete candidate exists, refresh FULL and window pages from deepest
+to shallowest page end, including tails beyond the last candidate. At equal
+ends touch windows first. Demote gaps from shallowest to deepest page end,
+with checkpoints first at equal ends.
+
+For a 64-token request, take FULL pages F1…F8 of 8 tokens, window pages
+W1…W16 of 4 tokens with a 20-token reach, and checkpoints C1…C4 of 16 tokens.
+The member groups occupy slots `[0,16)` and `[16,20)`. Set `prefix_position = 1`
+and `demote = true`. A 32-token retention interval gives the following plan.
+
+| Tokens | prefix_end | keep_group | ranges | Required members |
+|---:|---:|---:|---|---|
+| 16 | 2 | 0 | [0,4), [16,17) | W1…W4, C1 |
+| 32 | 4 | 0 | [3,8), [17,18) | W4…W8, C2 |
+| 48 | 6 | 1 | [7,12), [18,19) | W8…W12, C3 |
+| 64 | 8 | 1 | [11,16), [19,20) | W12…W16, C4 |
+
+With all pages resident, keep 16 and 48 as group winners plus 64 as the
+deepest point. W4 and W8 are shared, so only W5, W6, W7 and C2 move to
+`reclaimable`. If C1 is missing, group 0 keeps 32 instead.
+
+`pegaflow.eviction_alpha` defaults to 0.15. The connector estimates an interval
+that targets this ratio of intermediate recovery bytes to FULL bytes, rounded
+to a joint block boundary. Zero disables demotion while keeping recency refresh
+enabled. `PEGAFLOW_EVICT_ALPHA` overrides the setting.
 
 ## Known Issues and Non-goals
 

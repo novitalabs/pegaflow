@@ -396,6 +396,49 @@ message LoadObjectsResponse {
   ResponseStatus status = 1;
 }
 
+// Pages of one namespace, starting at page 0 in order, without gaps.
+// A page need not be resident. Its key still occupies a slot.
+message RefreshKeyGroup {
+  bytes namespace = 1;      // 32-byte namespace digest.
+  repeated bytes keys = 2;  // 32-byte prefix digests.
+  uint32 block_tokens = 3;  // Effective tokens per page, including DCP. Must be positive.
+}
+
+message RefreshCandidate {
+  // One [start, end) per member group, in group order. Offsets index
+  // the concatenation of all member groups. Empty ranges are allowed.
+  repeated QueryObjectRequest.Candidate.KeyRange ranges = 1;
+
+  // Count of prefix pages covered across all prefix groups. Logically
+  // merge by page start (page_index * block_tokens), then group index.
+  uint32 prefix_end = 2;
+
+  // Keep the first complete candidate per group. IDs must be nondecreasing.
+  // Zero is valid. Omit for tip-only candidates. Ignored when demotion is off.
+  optional uint32 keep_group = 3;
+}
+
+message RefreshPrefixRequest {
+  string instance_id = 1;
+  repeated RefreshKeyGroup prefix_groups = 2;
+  repeated RefreshKeyGroup member_groups = 3;
+
+  // Shallowest to deepest. Always keep the deepest complete candidate.
+  repeated RefreshCandidate candidates = 4;
+
+  // Touch this many leading member groups before the prefix segment.
+  // Leading groups can share pages across candidates. Later groups
+  // provide disjoint ranges and are touched after the prefix.
+  uint32 prefix_position = 5;
+
+  // When false, refresh every complete point without demoting pages.
+  bool demote = 6;
+}
+
+message RefreshPrefixResponse {
+  ResponseStatus status = 1;
+}
+
 service Engine {
   rpc RegisterContextBatch(RegisterContextRequest) returns (RegisterContextResponse);
   rpc Save(SaveRequest) returns (SaveResponse);
@@ -422,6 +465,7 @@ service Engine {
   rpc SaveObjects(SaveObjectsRequest) returns (SaveObjectsResponse);
   rpc QueryObject(QueryObjectRequest) returns (QueryObjectResponse);
   rpc LoadObjects(LoadObjectsRequest) returns (LoadObjectsResponse);
+  rpc RefreshPrefix(RefreshPrefixRequest) returns (RefreshPrefixResponse);
 }
 
 // MetaServer service for managing block hash keys across multi-node instances
