@@ -129,7 +129,9 @@ never been saved. The server derives page ends from the page index and width.
 
 - `prefix_groups` hold FULL pages. A candidate's `prefix_end` counts all
   covered pages across these groups, including partially covered pages.
-  Merge by page start, breaking ties by group index.
+  Merge by page start, breaking ties by group index. Within each FULL
+  segment, touch pages in reverse merge order so the earliest pages of
+  every group stay recent.
 - `member_groups` hold windows followed by checkpoints. Candidates run from
   shallowest to deepest. Each has one half-open range per group, indexed
   into the concatenation of the **entire** groups. Empty ranges are valid,

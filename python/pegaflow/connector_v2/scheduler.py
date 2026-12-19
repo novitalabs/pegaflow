@@ -107,6 +107,7 @@ class Scheduler:
         self._pins: dict[int, tuple[Any, int]] = {}  # plan step -> (pin token, blocks)
         self._pending_refreshes: dict[int, list[_RefreshPayload]] = {}
         self._pending_refresh_count = 0
+        self._dropped_refreshes = 0
         self._reported_pinned: int | None = None
         self._resume_step = sem.step_of(layout.groups)
         self._has_checkpoint = any(ns.group.kind == sem.CHECKPOINT for ns in layout.namespaces)
@@ -499,7 +500,13 @@ class Scheduler:
     def _schedule_refresh(self, rec: _Req) -> None:
         step = rec.last_save_step
         if step in self._pins and self._pending_refresh_count >= _MAX_PENDING_REFRESHES:
-            logger.warning("[PegaKVConnectorV2] pending refresh queue full, dropping hint")
+            self._dropped_refreshes += 1
+            dropped = self._dropped_refreshes
+            if dropped & (dropped - 1) == 0:
+                logger.warning(
+                    "[PegaKVConnectorV2] pending refresh queue full, dropped %d hints total",
+                    dropped,
+                )
             return
         request = rec.request
         tokens = request.num_tokens

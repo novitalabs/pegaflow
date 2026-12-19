@@ -1402,11 +1402,11 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_checkpoint_refreshes_the_window_tail_by_page_end() {
+    fn refresh_mixed_prefix_widths_with_and_without_a_checkpoint() {
         let cache = make_cache();
-        // F8 precedes F4 in the layout. Their pages ending at 8 must keep that order.
+        // Without a complete point, equal page ends follow layout order.
         let mut plan = RefreshPlan {
-            prefix_groups: vec![group(0, 1, 8), group(1, 3, 4)],
+            prefix_groups: vec![group(0, 3, 4), group(1, 1, 8)],
             member_groups: vec![group(2, 3, 4), group(3, 1, 8)],
             candidates: vec![RefreshCandidate {
                 ranges: vec![0..2, 3..4],
@@ -1421,8 +1421,8 @@ mod tests {
         plan.candidates[0].ranges[1] = 2..3;
         assert!(plan.validate().is_err());
         plan.candidates[0].ranges[1] = 3..4;
-        let wide = &plan.prefix_groups[0].keys;
-        let f = &plan.prefix_groups[1].keys;
+        let f = &plan.prefix_groups[0].keys;
+        let wide = &plan.prefix_groups[1].keys;
         let w = &plan.member_groups[0].keys;
         for pages in [wide, f, w] {
             insert_pages(&cache, pages);
@@ -1430,7 +1430,18 @@ mod tests {
         assert_eq!(cache.refresh_prefix(&plan), 0);
         assert_eq!(
             evict(&cache, 7),
-            [&w[2], &f[2], &w[1], &wide[0], &f[1], &w[0], &f[0]].map(Clone::clone)
+            [&w[2], &f[2], &w[1], &f[1], &wide[0], &w[0], &f[0]].map(Clone::clone)
+        );
+
+        // With a complete point, touch the FULL segment by descending page start.
+        let c = &plan.member_groups[1].keys;
+        for pages in [wide, f, w, c] {
+            insert_pages(&cache, pages);
+        }
+        assert_eq!(cache.refresh_prefix(&plan), 0);
+        assert_eq!(
+            evict(&cache, 8),
+            [&w[2], &f[2], &w[1], &w[0], &f[1], &wide[0], &f[0], &c[0]].map(Clone::clone)
         );
     }
 

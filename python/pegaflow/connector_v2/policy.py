@@ -30,7 +30,10 @@ def parse_eviction_alpha(raw: object | None) -> float:
     """Parse ``eviction_alpha`` from env/config (`0` disables intermediate demotion)."""
     if raw is None:
         return DEFAULT_EVICTION_ALPHA
-    error = f"Invalid pegaflow.eviction_alpha {raw!r}, expected a finite non-negative number"
+    error = (
+        f"Invalid PEGAFLOW_EVICT_ALPHA or pegaflow.eviction_alpha value {raw!r}, "
+        "expected a finite non-negative number"
+    )
     if isinstance(raw, bool):
         raise ValueError(error)
     try:

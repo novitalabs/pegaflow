@@ -105,29 +105,19 @@ impl ReadCache {
         let mut prefix: Vec<_> = plan
             .prefix_groups
             .iter()
-            .enumerate()
-            .flat_map(|(j, g)| {
+            .flat_map(|g| {
                 g.keys
                     .iter()
                     .enumerate()
-                    .map(move |(i, key)| (i as u64 * u64::from(g.block_tokens), j, key))
+                    .map(move |(i, key)| (i as u64 * u64::from(g.block_tokens), key))
             })
             .collect();
         if plan.prefix_groups.len() > 1 {
-            prefix.sort_by_key(|&(start, _, _)| start);
+            prefix.sort_by_key(|&(start, _)| start);
         }
         let mut order = Vec::with_capacity(prefix.len() + members.len());
-        let prefix_len = prefix.len();
+        let mut prefix = prefix.into_iter().map(|(_, key)| (key, false));
         let mut prefix_start = 0;
-        let mut add_prefix = |order: &mut Vec<_>, end| {
-            let segment = &mut prefix[prefix_start..end];
-            if plan.prefix_groups.len() > 1 {
-                // Reverse traversal touches each group in layout order, deepest page first.
-                segment.sort_by_key(|&(_, group, _)| std::cmp::Reverse(group));
-            }
-            order.extend(segment.iter().map(|&(_, _, key)| (key, false)));
-            prefix_start = end;
-        };
 
         // Build most recent first. A shared page belongs at its shallowest
         // retained point, but the deepest point can still promote it.
@@ -150,7 +140,8 @@ impl ReadCache {
                         .map(|&(key, _)| (key, i == tip)),
                 );
             }
-            add_prefix(&mut order, c.prefix_end);
+            order.extend(prefix.by_ref().take(c.prefix_end - prefix_start));
+            prefix_start = c.prefix_end;
             for j in (0..split).rev() {
                 let r = &c.ranges[j];
                 if plan.demote {
@@ -163,7 +154,7 @@ impl ReadCache {
                 cursor[j] = r.end;
             }
         }
-        add_prefix(&mut order, prefix_len);
+        order.extend(prefix);
         self.touch_in_reverse(&order);
         // For equal end positions, demote trailing groups first.
         demote.sort_unstable_by_key(|&i| (members[i].1, i < leading, i));
