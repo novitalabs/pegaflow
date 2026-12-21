@@ -789,8 +789,8 @@ impl MemberCandidates {
 
 /// Count flagged pages per column in time proportional to the page table and
 /// the number of ranges, independent of the length of overlapping windows.
-pub(crate) fn column_counts(
-    columns: &[Vec<Range<usize>>],
+pub(crate) fn column_counts<'a>(
+    columns: impl IntoIterator<Item = &'a Vec<Range<usize>>>,
     flags: impl Iterator<Item = bool>,
 ) -> Vec<usize> {
     let mut counts = vec![0usize];
@@ -798,7 +798,7 @@ pub(crate) fn column_counts(
         counts.push(counts[counts.len() - 1] + usize::from(flag));
     }
     columns
-        .iter()
+        .into_iter()
         .map(|ranges| ranges.iter().map(|r| counts[r.end] - counts[r.start]).sum())
         .collect()
 }

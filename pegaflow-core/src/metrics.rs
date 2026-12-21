@@ -36,6 +36,8 @@ pub(crate) static DEMOTION_RECLAIM_HINT: LazyLock<[KeyValue; 1]> =
     LazyLock::new(|| [KeyValue::new("reason", "reclaim_hint")]);
 pub(crate) static DEMOTION_BACKUP_HINT: LazyLock<[KeyValue; 1]> =
     LazyLock::new(|| [KeyValue::new("reason", "backup_hint")]);
+pub(crate) static DEMOTION_PREFIX_EVICTION: LazyLock<[KeyValue; 1]> =
+    LazyLock::new(|| [KeyValue::new("reason", "prefix_eviction")]);
 pub(crate) static SERVED_ROLE_SOURCE: LazyLock<[KeyValue; 1]> =
     LazyLock::new(|| [KeyValue::new("role", "source")]);
 pub(crate) static SERVED_ROLE_BACKUP_TARGET: LazyLock<[KeyValue; 1]> =

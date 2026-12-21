@@ -67,11 +67,18 @@ def step_of(groups: Sequence[Group]) -> int:
     return math.lcm(*(g.block_tokens for g in groups)) if groups else 0
 
 
-def resumable_at(groups: Sequence[Group], p: int) -> bool:
-    """Whether a request can resume at ``p`` (``p > 0``)."""
-    if any(g.kind == CHECKPOINT for g in groups):
-        return p % step_of(groups) == 0
-    return True
+def prefix_bound(
+    groups: Sequence[Group], keys: Sequence[Sequence[bytes]], cap: int, request_tokens: int
+) -> int:
+    """Bound recovery by the keys available for every group."""
+    top = cap
+    for group, pages in zip(groups, keys, strict=True):
+        count = len(pages)
+        if group.window_at_request_end:
+            # Draft pages before the request tail are never needed.
+            count = max(count, needed(group, cap, request_tokens).start)
+        top = min(top, count * group.block_tokens)
+    return top
 
 
 def candidates(groups: Sequence[Group], top: int, prompt_len: int) -> list[int]:

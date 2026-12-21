@@ -76,6 +76,55 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// A contiguous sequence starting at page zero of one registered namespace.
+#[derive(Debug)]
+pub struct RefreshKeyGroup {
+    namespace: [u8; 32],
+    pub(crate) keys: Vec<BlockKey>,
+    pub(crate) block_tokens: u32,
+}
+
+impl RefreshKeyGroup {
+    pub fn new(
+        namespace: [u8; 32],
+        keys: Vec<Vec<u8>>,
+        block_tokens: u32,
+    ) -> Result<Self, EngineError> {
+        if block_tokens == 0 || keys.iter().any(|k| k.len() != 32) {
+            return Err(EngineError::InvalidArgument(
+                "refresh groups require positive block_tokens and 32-byte keys".into(),
+            ));
+        }
+        let name = hex(&namespace);
+        Ok(Self {
+            namespace,
+            keys: keys
+                .into_iter()
+                .map(|k| BlockKey::new(name.clone(), k))
+                .collect(),
+            block_tokens,
+        })
+    }
+}
+
+/// A recovery point in a refresh hint. Each range refers to the member table.
+#[derive(Debug)]
+pub struct RefreshCandidate {
+    pub ranges: Vec<Range<usize>>,
+    pub prefix_end: usize,
+    pub keep_group: Option<u32>,
+}
+
+#[derive(Debug)]
+pub struct RefreshPlan {
+    pub prefix_groups: Vec<RefreshKeyGroup>,
+    pub member_groups: Vec<RefreshKeyGroup>,
+    pub candidates: Vec<RefreshCandidate>,
+    /// Number of leading member ranges to touch before the prefix segment.
+    pub prefix_position: usize,
+    pub demote: bool,
+}
+
 /// One `(offset, len)` pair inside a region, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -1060,6 +1109,26 @@ impl PegaEngine {
             });
         }
         Ok(())
+    }
+
+    /// Apply an advisory replacement order after previous saves have sealed.
+    pub async fn refresh_prefix(
+        &self,
+        instance_id: &str,
+        plan: &RefreshPlan,
+    ) -> Result<usize, EngineError> {
+        plan.validate()?;
+        {
+            let instances = self.objects.instances.lock();
+            let inst = instances
+                .get(instance_id)
+                .ok_or_else(|| EngineError::InstanceMissing(instance_id.to_string()))?;
+            for group in plan.prefix_groups.iter().chain(&plan.member_groups) {
+                inst.shape(&group.namespace)?;
+            }
+        }
+        self.storage.flush_write_pipeline().await;
+        Ok(self.storage.refresh_prefix(plan))
     }
 
     /// Copy the objects `spans` name, held by `leases`, into device

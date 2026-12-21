@@ -347,6 +347,23 @@ class EngineRpcClient:
         """
         ...
 
+    def refresh_prefix(
+        self,
+        instance_id: str,
+        prefix_groups: list[tuple[bytes, list[bytes], int]],
+        member_groups: list[tuple[bytes, list[bytes], int]],
+        candidates: list[tuple[list[tuple[int, int]], int, int | None]],
+        prefix_position: int,
+        demote: bool,
+    ) -> None:
+        """Queue a V2 refresh hint. A full queue drops the hint.
+
+        Groups contain (namespace, ordered prefix digests, tokens per page).
+        Candidates contain (member ranges, prefix end, keep group) in increasing
+        depth. The first prefix_position member groups precede the prefix segment.
+        """
+        ...
+
     def release(
         self,
         lease: bytes,
