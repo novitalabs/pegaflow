@@ -1,18 +1,37 @@
+use std::collections::HashMap;
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use dashmap::{DashMap, mapref::entry::Entry};
 use log::{info, warn};
 use pegaflow_common::BlockKey;
-use std::collections::HashMap;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
-use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+pub(crate) mod command;
+pub(crate) use command::Change;
 
 pub const DEFAULT_NODE_STALE_SECS: u64 = 30;
 pub const DEFAULT_TTL_MINUTES: u64 = 120;
 pub const MANUAL_CLEANUP_AGE_SECS: u64 = 60 * 60;
 pub const DEFAULT_MIN_RECLAIMABLE_OWNER_COUNT: usize = 3;
+
+// Anchor monotonic elapsed time to the Unix epoch once. Commands carry this
+// timestamp across processes, while local clock adjustments cannot change ages.
+fn timestamp() -> Duration {
+    static ORIGIN: LazyLock<(Instant, Duration)> = LazyLock::new(|| {
+        (
+            Instant::now(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+        )
+    });
+    let (start, epoch) = *ORIGIN;
+    epoch + start.elapsed()
+}
 
 /// A prefix query result: one block hash and all live nodes that own it.
 #[derive(Debug, Clone)]
@@ -73,20 +92,30 @@ pub enum StoreError {
 
 /// Snapshot of the session that wrote this block ownership. Query compares it
 /// with the current `NodeRecord.node_id` to filter owners left by old sessions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnerRecord {
     node_id: Uuid,
-    key_register_time: Instant,
+    key_register_time: Duration,
 }
 
 /// Authoritative current session for a node URL. `last_seen` is bumped on
 /// heartbeat/insert/remove and gates query visibility. `idle_since` is when
 /// the node last reported no inference instance (`None` while it has one).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeRecord {
     node_id: Uuid,
-    last_seen: Instant,
-    idle_since: Option<Instant>,
+    last_seen: Duration,
+    idle_since: Option<Duration>,
+}
+
+impl NodeRecord {
+    fn set_has_instance(&mut self, has_instance: bool, at: Duration) {
+        if has_instance {
+            self.idle_since = None;
+        } else if self.idle_since.is_none() {
+            self.idle_since = Some(at);
+        }
+    }
 }
 
 /// Live nodes split by decode-backup role.
@@ -195,45 +224,51 @@ impl BlockHashStore {
     }
 
     pub fn heartbeat_node(&self, node: &str, node_id: Uuid) -> Result<(), StoreError> {
-        let now = Instant::now();
-        match self.nodes.entry(Arc::from(node)) {
+        self.heartbeat_node_at(node, node_id, None, timestamp())
+    }
+
+    fn heartbeat_node_at(
+        &self,
+        node: &str,
+        node_id: Uuid,
+        has_instance: Option<bool>,
+        now: Duration,
+    ) -> Result<(), StoreError> {
+        let mut record = match self.nodes.entry(Arc::from(node)) {
             Entry::Vacant(entry) => {
                 info!("MetaServer node registered: node={node} node_id={node_id}");
                 entry.insert(NodeRecord {
                     node_id,
                     last_seen: now,
                     idle_since: Some(now),
-                });
-                Ok(())
+                })
             }
-            Entry::Occupied(mut entry) => {
-                let record = entry.get_mut();
-                let same_session = record.node_id == node_id;
-                let stale_session =
-                    now.duration_since(record.last_seen) > self.config.node_stale_after;
-                if same_session || stale_session {
-                    if stale_session && !same_session {
-                        self.reconcile_needed.store(true, Ordering::Release);
-                        info!(
-                            "MetaServer node session takeover: node={} old_node_id={} new_node_id={}",
+            Entry::Occupied(entry) => {
+                let mut record = entry.into_ref();
+                if record.node_id != node_id {
+                    if now.saturating_sub(record.last_seen) <= self.config.node_stale_after {
+                        warn!(
+                            "MetaServer heartbeat rejected stale session: node={} current_node_id={} rejected_node_id={}",
                             node, record.node_id, node_id
                         );
+                        return Err(StoreError::StaleSession);
                     }
-                    if !same_session {
-                        // A new process starts without instances.
-                        record.idle_since = Some(now);
-                    }
+                    self.reconcile_needed.store(true, Ordering::Release);
+                    info!(
+                        "MetaServer node session takeover: node={} old_node_id={} new_node_id={}",
+                        node, record.node_id, node_id
+                    );
                     record.node_id = node_id;
-                    record.last_seen = now;
-                    return Ok(());
+                    record.idle_since = Some(now);
                 }
-                warn!(
-                    "MetaServer heartbeat rejected stale session: node={} current_node_id={} rejected_node_id={}",
-                    node, record.node_id, node_id
-                );
-                Err(StoreError::StaleSession)
+                record.last_seen = record.last_seen.max(now);
+                record
             }
+        };
+        if let Some(has_instance) = has_instance {
+            record.set_has_instance(has_instance, now);
         }
+        Ok(())
     }
 
     /// Record whether the node's current session has an inference instance.
@@ -244,26 +279,25 @@ impl BlockHashStore {
         if record.node_id != node_id {
             return;
         }
-        if has_instance {
-            record.idle_since = None;
-        } else if record.idle_since.is_none() {
-            record.idle_since = Some(Instant::now());
-        }
+        record.set_has_instance(has_instance, timestamp());
     }
 
     /// Split live nodes into backup sources and targets. A node becomes a
     /// target only after reporting no instance for `target_delay`; nodes
     /// still inside the delay belong to neither side.
     pub fn node_roles(&self, target_delay: Duration) -> NodeRoles {
-        let now = Instant::now();
+        self.node_roles_at(target_delay, timestamp())
+    }
+
+    fn node_roles_at(&self, target_delay: Duration, now: Duration) -> NodeRoles {
         let mut roles = NodeRoles::default();
         for node in &self.nodes {
-            if now.duration_since(node.last_seen) > self.config.node_stale_after {
+            if now.saturating_sub(node.last_seen) > self.config.node_stale_after {
                 continue;
             }
             match node.idle_since {
                 None => roles.sources.push(Arc::clone(node.key())),
-                Some(since) if now.duration_since(since) >= target_delay => {
+                Some(since) if now.saturating_sub(since) >= target_delay => {
                     roles.targets.push(Arc::clone(node.key()));
                 }
                 Some(_) => {}
@@ -279,7 +313,7 @@ impl BlockHashStore {
         let Some(owners) = self.blocks.get(key) else {
             return;
         };
-        let now = Instant::now();
+        let now = timestamp();
         for (node, owner) in owners.iter() {
             if self.is_owner_visible(node, owner, now) {
                 f(node);
@@ -315,9 +349,19 @@ impl BlockHashStore {
         node: &str,
         node_id: Uuid,
     ) -> Result<Vec<Vec<u8>>, StoreError> {
-        self.touch_node_session(node, node_id)?;
+        self.insert_hashes_at(namespace, hashes, node, node_id, timestamp())
+    }
+
+    fn insert_hashes_at(
+        &self,
+        namespace: &str,
+        hashes: &[Vec<u8>],
+        node: &str,
+        node_id: Uuid,
+        now: Duration,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        self.touch_node_session_at(node, node_id, now)?;
         let node: Arc<str> = Arc::from(node);
-        let now = Instant::now();
         let mut reclaimable_hashes = Vec::new();
         for hash in hashes {
             let key = BlockKey::new(namespace.to_string(), hash.clone());
@@ -365,7 +409,18 @@ impl BlockHashStore {
         node: &str,
         node_id: Uuid,
     ) -> Result<usize, StoreError> {
-        self.touch_node_session(node, node_id)?;
+        self.remove_hashes_at(namespace, hashes, node, node_id, timestamp())
+    }
+
+    fn remove_hashes_at(
+        &self,
+        namespace: &str,
+        hashes: &[Vec<u8>],
+        node: &str,
+        node_id: Uuid,
+        now: Duration,
+    ) -> Result<usize, StoreError> {
+        self.touch_node_session_at(node, node_id, now)?;
         let mut removed = 0;
         for hash in hashes {
             let key = BlockKey::new(namespace.to_string(), hash.clone());
@@ -390,7 +445,15 @@ impl BlockHashStore {
 
     /// Query the longest prefix of `hashes` with at least one live owner.
     pub fn query_prefix(&self, namespace: &str, hashes: &[Vec<u8>]) -> Vec<PrefixEntry> {
-        let now = Instant::now();
+        self.query_prefix_at(namespace, hashes, timestamp())
+    }
+
+    fn query_prefix_at(
+        &self,
+        namespace: &str,
+        hashes: &[Vec<u8>],
+        now: Duration,
+    ) -> Vec<PrefixEntry> {
         hashes
             .iter()
             .map_while(|hash| self.live_entry(namespace, hash, now))
@@ -399,7 +462,15 @@ impl BlockHashStore {
 
     /// Each of `hashes` with at least one live owner, with its index.
     pub fn query_members(&self, namespace: &str, hashes: &[Vec<u8>]) -> Vec<(usize, PrefixEntry)> {
-        let now = Instant::now();
+        self.query_members_at(namespace, hashes, timestamp())
+    }
+
+    fn query_members_at(
+        &self,
+        namespace: &str,
+        hashes: &[Vec<u8>],
+        now: Duration,
+    ) -> Vec<(usize, PrefixEntry)> {
         hashes
             .iter()
             .enumerate()
@@ -407,7 +478,7 @@ impl BlockHashStore {
             .collect()
     }
 
-    fn live_entry(&self, namespace: &str, hash: &[u8], now: Instant) -> Option<PrefixEntry> {
+    fn live_entry(&self, namespace: &str, hash: &[u8], now: Duration) -> Option<PrefixEntry> {
         let key = BlockKey::new(namespace.to_string(), hash.to_vec());
         let owners = self.blocks.get(&key)?;
         let nodes: Vec<Arc<str>> = owners
@@ -424,12 +495,15 @@ impl BlockHashStore {
     /// Healthy sweeps only inspect nodes. A takeover or node TTL expiry triggers
     /// one block scan; owner registration age never causes background deletion.
     pub fn sweep_expired(&self) -> SweepStats {
+        self.sweep_expired_at(timestamp())
+    }
+
+    fn sweep_expired_at(&self, now: Duration) -> SweepStats {
         // Consume before scanning so a concurrent takeover remains pending.
         let reconcile = self.reconcile_needed.swap(false, Ordering::AcqRel);
-        let now = Instant::now();
         let mut removed_nodes = 0;
         self.nodes.retain(|node, record| {
-            let age = now.saturating_duration_since(record.last_seen);
+            let age = now.saturating_sub(record.last_seen);
             let keep = age <= self.config.ttl;
             if !keep {
                 removed_nodes += 1;
@@ -457,10 +531,11 @@ impl BlockHashStore {
     /// Remove ownership records older than `max_age`, regardless of node
     /// liveness. This is reserved for explicit operator maintenance.
     pub fn remove_owners_older_than(&self, max_age: Duration) -> SweepStats {
-        let now = Instant::now();
-        self.retain_owners(|_, owner| {
-            now.saturating_duration_since(owner.key_register_time) <= max_age
-        })
+        self.remove_owners_older_than_at(max_age, timestamp())
+    }
+
+    fn remove_owners_older_than_at(&self, max_age: Duration, now: Duration) -> SweepStats {
+        self.retain_owners(|_, owner| now.saturating_sub(owner.key_register_time) <= max_age)
     }
 
     /// Drop every ownership record regardless of age, keeping node sessions so
@@ -485,11 +560,11 @@ impl BlockHashStore {
     }
 
     pub fn node_counts(&self) -> (u64, u64) {
-        let now = Instant::now();
+        let now = timestamp();
         let mut active = 0;
         let mut stale = 0;
         for node in &self.nodes {
-            let age = now.duration_since(node.last_seen);
+            let age = now.saturating_sub(node.last_seen);
             if age <= self.config.node_stale_after {
                 active += 1;
             } else {
@@ -501,6 +576,15 @@ impl BlockHashStore {
 
     /// Validate and refresh the node's current session.
     pub fn touch_node_session(&self, node: &str, node_id: Uuid) -> Result<(), StoreError> {
+        self.touch_node_session_at(node, node_id, timestamp())
+    }
+
+    fn touch_node_session_at(
+        &self,
+        node: &str,
+        node_id: Uuid,
+        now: Duration,
+    ) -> Result<(), StoreError> {
         let Some(mut record) = self.nodes.get_mut(node) else {
             warn!(
                 "MetaServer metadata write rejected unknown node: node={} node_id={}",
@@ -515,7 +599,7 @@ impl BlockHashStore {
             );
             return Err(StoreError::StaleSession);
         }
-        record.last_seen = Instant::now();
+        record.last_seen = record.last_seen.max(now);
         Ok(())
     }
 
@@ -536,11 +620,11 @@ impl BlockHashStore {
         stats
     }
 
-    fn is_owner_visible(&self, node: &Arc<str>, owner: &OwnerRecord, now: Instant) -> bool {
+    fn is_owner_visible(&self, node: &Arc<str>, owner: &OwnerRecord, now: Duration) -> bool {
         let Some(record) = self.nodes.get(node.as_ref()) else {
             return false;
         };
-        let node_age = now.duration_since(record.last_seen);
+        let node_age = now.saturating_sub(record.last_seen);
         record.node_id == owner.node_id && node_age <= self.config.node_stale_after
     }
 }
@@ -564,7 +648,7 @@ pub(crate) mod tests {
             .unwrap();
         for mut owners in store.blocks.iter_mut() {
             owners.get_mut("a").unwrap().key_register_time =
-                Instant::now() - Duration::from_secs(MANUAL_CLEANUP_AGE_SECS + 1);
+                timestamp() - Duration::from_secs(MANUAL_CLEANUP_AGE_SECS + 1);
         }
         // Refresh one old owner and add a fresh replica to another old key.
         store.insert_hashes("ns", &[vec![3]], "a", a).unwrap();
@@ -608,7 +692,7 @@ pub(crate) mod tests {
             if occupied {
                 store.insert_hashes("ns", &[vec![1]], "a", old).unwrap();
             }
-            let stale = Instant::now() - Duration::from_secs(31);
+            let stale = timestamp() - Duration::from_secs(31);
             store.nodes.get_mut("a").unwrap().last_seen = stale;
             std::thread::scope(|scope| {
                 let mut entry = store.blocks.entry(BlockKey::new("ns".into(), vec![1]));
@@ -644,7 +728,7 @@ pub(crate) mod tests {
                 .unwrap();
             let sweep = scope.spawn(|| store.sweep_expired());
             wait_until(|| !store.reconcile_needed.load(Ordering::Acquire));
-            store.nodes.get_mut("a").unwrap().last_seen = Instant::now() - Duration::from_secs(31);
+            store.nodes.get_mut("a").unwrap().last_seen = timestamp() - Duration::from_secs(31);
             heartbeat_node(&store, "a");
             drop(guard);
             assert_eq!(sweep.join().unwrap().removed_owners, 1);
@@ -681,7 +765,7 @@ pub(crate) mod tests {
         let store = BlockHashStore::new();
         let id = heartbeat_node(&store, "node-a");
         store.insert_hashes("ns", &[vec![1]], "node-a", id).unwrap();
-        store.nodes.get_mut("node-a").unwrap().last_seen = Instant::now() - Duration::from_secs(31);
+        store.nodes.get_mut("node-a").unwrap().last_seen = timestamp() - Duration::from_secs(31);
         assert!(store.query_prefix("ns", &[vec![1]]).is_empty());
 
         // Healthy sweeps and entry metrics must not wait for block shard locks.
@@ -716,7 +800,7 @@ pub(crate) mod tests {
             .insert_hashes("ns", &[vec![1], vec![2]], "a", a)
             .unwrap();
         store.insert_hashes("ns", &[vec![1]], "b", b).unwrap();
-        let old = Instant::now() - store.config.ttl - Duration::from_secs(1);
+        let old = timestamp() - store.config.ttl - Duration::from_secs(1);
         for mut owners in store.blocks.iter_mut() {
             for owner in owners.values_mut() {
                 owner.key_register_time = old;
@@ -750,7 +834,7 @@ pub(crate) mod tests {
             .insert_hashes("ns", &[vec![1], vec![2], vec![3]], "b", b)
             .unwrap();
         for _ in 0..2 {
-            store.nodes.get_mut("a").unwrap().last_seen = Instant::now() - Duration::from_secs(31);
+            store.nodes.get_mut("a").unwrap().last_seen = timestamp() - Duration::from_secs(31);
             a = heartbeat_node(&store, "a");
             store
                 .insert_hashes("ns", &[vec![1], vec![1]], "a", a)
@@ -762,7 +846,7 @@ pub(crate) mod tests {
         assert_eq!(store.owner_count(), 3);
         assert_stored_counts(&store);
         // A later takeover must set a new flag, even after one sweep consumed it.
-        store.nodes.get_mut("a").unwrap().last_seen = Instant::now() - Duration::from_secs(31);
+        store.nodes.get_mut("a").unwrap().last_seen = timestamp() - Duration::from_secs(31);
         let new_a = heartbeat_node(&store, "a");
         assert_ne!(a, new_a);
         assert_eq!(store.sweep_expired().removed_owners, 1);
@@ -777,7 +861,7 @@ pub(crate) mod tests {
         store
             .insert_hashes("ns", &[vec![1], vec![2]], "a", old)
             .unwrap();
-        store.nodes.get_mut("a").unwrap().last_seen = Instant::now() - Duration::from_secs(31);
+        store.nodes.get_mut("a").unwrap().last_seen = timestamp() - Duration::from_secs(31);
         let current = heartbeat_node(&store, "a");
         store.insert_hashes("ns", &[vec![1]], "a", current).unwrap();
         assert_eq!(
@@ -937,7 +1021,7 @@ pub(crate) mod tests {
         store
             .insert_hashes("ns", std::slice::from_ref(&hash), "node-a", node_a)
             .unwrap();
-        store.nodes.get_mut("node-a").unwrap().last_seen = Instant::now() - Duration::from_secs(31);
+        store.nodes.get_mut("node-a").unwrap().last_seen = timestamp() - Duration::from_secs(31);
 
         store
             .insert_hashes("ns", std::slice::from_ref(&hash), "node-b", node_b)
@@ -979,7 +1063,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
-        store.nodes.get_mut("node-a").unwrap().last_seen = Instant::now() - Duration::from_secs(31);
+        store.nodes.get_mut("node-a").unwrap().last_seen = timestamp() - Duration::from_secs(31);
         let new_node_a = heartbeat_node(&store, "node-a");
         assert_ne!(old_node_a, new_node_a);
 
@@ -1095,7 +1179,7 @@ pub(crate) mod tests {
             .insert_hashes("ns", &[vec![1]], "node-a", old_id)
             .unwrap();
         store.nodes.get_mut("node-a").unwrap().last_seen =
-            Instant::now() - Duration::from_secs(DEFAULT_NODE_STALE_SECS + 1);
+            timestamp() - Duration::from_secs(DEFAULT_NODE_STALE_SECS + 1);
         let new_id = heartbeat_node(&store, "node-a");
         assert_ne!(old_id, new_id);
 
@@ -1112,7 +1196,7 @@ pub(crate) mod tests {
             .insert_hashes("ns", &[vec![1]], "node-a", old_id)
             .unwrap();
         store.nodes.get_mut("node-a").unwrap().last_seen =
-            Instant::now() - Duration::from_secs(DEFAULT_NODE_STALE_SECS + 1);
+            timestamp() - Duration::from_secs(DEFAULT_NODE_STALE_SECS + 1);
         let new_id = heartbeat_node(&store, "node-a");
         assert_ne!(old_id, new_id);
 
@@ -1130,7 +1214,7 @@ pub(crate) mod tests {
         let store = BlockHashStore::new();
         let old_id = heartbeat_node(&store, "node-a");
         store.nodes.get_mut("node-a").unwrap().last_seen =
-            Instant::now() - Duration::from_secs(DEFAULT_NODE_STALE_SECS + 1);
+            timestamp() - Duration::from_secs(DEFAULT_NODE_STALE_SECS + 1);
         let new_id = heartbeat_node(&store, "node-a");
         assert_ne!(old_id, new_id);
 
@@ -1182,7 +1266,7 @@ pub(crate) mod tests {
             ..StoreConfig::default()
         });
         let node_id = heartbeat_node(&store, "node-a");
-        store.nodes.get_mut("node-a").unwrap().last_seen = Instant::now() - Duration::from_secs(61);
+        store.nodes.get_mut("node-a").unwrap().last_seen = timestamp() - Duration::from_secs(61);
 
         store
             .insert_hashes("ns", &[vec![1]], "node-a", node_id)
@@ -1205,7 +1289,7 @@ pub(crate) mod tests {
         store
             .insert_hashes("ns", &[vec![1]], "node-a", node_id)
             .unwrap();
-        store.nodes.get_mut("node-a").unwrap().last_seen = Instant::now() - Duration::from_secs(61);
+        store.nodes.get_mut("node-a").unwrap().last_seen = timestamp() - Duration::from_secs(61);
 
         store
             .remove_hashes("ns", &[vec![2]], "node-a", node_id)
@@ -1274,7 +1358,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .get_mut("node-a")
                 .unwrap()
-                .key_register_time = Instant::now() - Duration::from_secs(3601);
+                .key_register_time = timestamp() - Duration::from_secs(3601);
 
             let store_a = Arc::clone(&store);
             let store_b = Arc::clone(&store);

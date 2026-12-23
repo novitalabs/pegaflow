@@ -1953,6 +1953,7 @@ dependencies = [
  "pegaflow-proto",
  "prometheus",
  "serde",
+ "serde_json",
  "tokio",
  "tonic",
  "tower",
@@ -3684,6 +3685,7 @@ checksum = "a68d3c8f01c0cfa54a75291d83601161799e4a89a39e0929f4b0354d88757a37"
 dependencies = [
  "getrandom 0.4.1",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

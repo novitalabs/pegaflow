@@ -1,3 +1,10 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use log::debug;
+use tonic::{Request, Response, Status, async_trait};
+use uuid::Uuid;
+
 use crate::backup::{self, BackupPlanner};
 use crate::metric::record_rpc_result;
 use crate::proto::engine::meta_server_server::MetaServer;
@@ -7,12 +14,7 @@ use crate::proto::engine::{
     QueryPrefixBlocksRequest, QueryPrefixBlocksResponse, RemoveBlockHashesRequest,
     RemoveBlockHashesResponse, ResponseStatus, UnregisterNodeRequest, UnregisterNodeResponse,
 };
-use crate::store::{BlockHashStore, PrefixEntry, StoreError};
-use log::debug;
-use std::sync::Arc;
-use std::time::Instant;
-use tonic::{Request, Response, Status, async_trait};
-use uuid::Uuid;
+use crate::store::{BlockHashStore, Change, PrefixEntry, StoreError};
 
 fn plan_fetch_segments(
     entries: &[PrefixEntry],
@@ -79,16 +81,8 @@ impl GrpcMetaService {
         }
     }
 
-    /// Apply the backup side of a heartbeat: record the instance state, then
-    /// refresh the source's candidates or drop them when it is not a source.
-    fn backup_heartbeat(
-        &self,
-        req: HeartbeatNodeRequest,
-        node_id: Uuid,
-        response: &mut HeartbeatNodeResponse,
-    ) {
-        self.store
-            .set_node_has_instance(&req.node, node_id, req.has_instance);
+    /// Refresh local backup candidates after accepting the heartbeat.
+    fn backup_heartbeat(&self, req: HeartbeatNodeRequest, response: &mut HeartbeatNodeResponse) {
         let Some(planner) = &self.backup else {
             return;
         };
@@ -142,13 +136,17 @@ impl MetaServer for GrpcMetaService {
         let result = async {
             let node_id = Self::parse_node_id(&req.node_id)?;
             self.store
-                .heartbeat_node(&req.node, node_id)
+                .submit(Change::Heartbeat {
+                    node: req.node.clone(),
+                    node_id,
+                    has_instance: req.has_instance,
+                })
                 .map_err(Self::store_error_status)?;
             let mut response = HeartbeatNodeResponse {
                 stale_after_secs: self.store.config().node_stale_after.as_secs(),
                 ..HeartbeatNodeResponse::default()
             };
-            self.backup_heartbeat(req, node_id, &mut response);
+            self.backup_heartbeat(req, &mut response);
             Ok(Response::new(response))
         }
         .await;
@@ -165,7 +163,10 @@ impl MetaServer for GrpcMetaService {
         let result = async {
             let node_id = Self::parse_node_id(&req.node_id)?;
             self.store
-                .touch_node_session(&req.node, node_id)
+                .submit(Change::Touch {
+                    node: req.node.clone(),
+                    node_id,
+                })
                 .map_err(Self::store_error_status)?;
             let Some(planner) = &self.backup else {
                 return Ok(Response::new(PullBackupPlanResponse::default()));
@@ -202,13 +203,14 @@ impl MetaServer for GrpcMetaService {
             let node_id = Self::parse_node_id(&req.node_id)?;
             let store = Arc::clone(&self.store);
             let node = req.node.clone();
-            let removed =
-                tokio::task::spawn_blocking(move || store.unregister_node(&node, node_id))
-                    .await
-                    .map_err(|err| Status::internal(format!("unregister worker failed: {err}")))?
-                    .map_err(Self::store_error_status)?;
+            let reply = tokio::task::spawn_blocking(move || {
+                store.submit(Change::Unregister { node, node_id })
+            })
+            .await
+            .map_err(|err| Status::internal(format!("unregister worker failed: {err}")))?
+            .map_err(Self::store_error_status)?;
             Ok(Response::new(UnregisterNodeResponse {
-                removed_owners: removed as u64,
+                removed_owners: reply.stats.removed_owners as u64,
             }))
         }
         .await;
@@ -261,24 +263,23 @@ impl MetaServer for GrpcMetaService {
         };
 
         let inserted_count = req.block_hashes.len() as u64;
-        let reclaimable_hashes =
-            match self
-                .store
-                .insert_hashes(&req.namespace, &req.block_hashes, &req.node, node_id)
-            {
-                Ok(reclaimable_hashes) => reclaimable_hashes,
-                Err(err) => {
-                    let result = Err(Self::store_error_status(err));
-                    record_rpc_result("insert_block_hashes", &result, start);
-                    return result;
-                }
-            };
+        let reclaimable_hashes = match self.store.submit(Change::Insert {
+            namespace: req.namespace,
+            hashes: req.block_hashes,
+            node: req.node,
+            node_id,
+        }) {
+            Ok(reply) => reply.reclaimable_hashes,
+            Err(err) => {
+                let result = Err(Self::store_error_status(err));
+                record_rpc_result("insert_block_hashes", &result, start);
+                return result;
+            }
+        };
 
         let elapsed = start.elapsed();
         debug!(
-            "RPC [insert_block_hashes]: namespace={} node={} inserted={} reclaimable={} in {:?}",
-            req.namespace,
-            req.node,
+            "RPC [insert_block_hashes]: inserted={} reclaimable={} in {:?}",
             inserted_count,
             reclaimable_hashes.len(),
             elapsed
@@ -327,23 +328,24 @@ impl MetaServer for GrpcMetaService {
             }
         };
 
-        let removed =
-            match self
-                .store
-                .remove_hashes(&req.namespace, &req.block_hashes, &req.node, node_id)
-            {
-                Ok(removed) => removed,
-                Err(err) => {
-                    let result = Err(Self::store_error_status(err));
-                    record_rpc_result("remove_block_hashes", &result, start);
-                    return result;
-                }
-            };
+        let removed = match self.store.submit(Change::Remove {
+            namespace: req.namespace,
+            hashes: req.block_hashes,
+            node: req.node,
+            node_id,
+        }) {
+            Ok(reply) => reply.stats.removed_owners,
+            Err(err) => {
+                let result = Err(Self::store_error_status(err));
+                record_rpc_result("remove_block_hashes", &result, start);
+                return result;
+            }
+        };
 
         let elapsed = start.elapsed();
         debug!(
-            "RPC [remove_block_hashes]: namespace={} node={} removed={} hashes in {:?}",
-            req.namespace, req.node, removed, elapsed
+            "RPC [remove_block_hashes]: removed={} hashes in {:?}",
+            removed, elapsed
         );
 
         let result = Ok(Response::new(RemoveBlockHashesResponse {
@@ -425,8 +427,11 @@ impl MetaServer for GrpcMetaService {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::store::BlockHashStore;
+    use crate::store::command::Command;
 
     fn make_service() -> GrpcMetaService {
         GrpcMetaService::new(Arc::new(BlockHashStore::new()))
@@ -595,6 +600,60 @@ mod tests {
             .into_inner();
 
         assert_eq!(resp.stale_after_secs, 30);
+    }
+
+    #[tokio::test]
+    async fn empty_backup_pull_refreshes_a_replayed_session_but_query_does_not() {
+        let svc = make_service();
+        let node_id = Uuid::new_v4();
+        for change in [
+            Change::Heartbeat {
+                node: "a".into(),
+                node_id,
+                has_instance: true,
+            },
+            Change::Insert {
+                node: "a".into(),
+                node_id,
+                namespace: "ns".into(),
+                hashes: vec![vec![1]],
+            },
+        ] {
+            svc.store
+                .apply(Command {
+                    at: Duration::ZERO,
+                    change,
+                })
+                .unwrap();
+        }
+        let query = QueryPrefixBlocksRequest {
+            namespace: "ns".into(),
+            block_hashes: vec![vec![1]],
+            exclude_node: "b".into(),
+            members: false,
+        };
+        let result = svc
+            .query_prefix_blocks(Request::new(query.clone()))
+            .await
+            .unwrap();
+        assert!(result.get_ref().segments.is_empty());
+        assert_eq!(svc.store.node_counts(), (0, 1));
+
+        let plan = svc
+            .pull_backup_plan(Request::new(PullBackupPlanRequest {
+                node: "a".into(),
+                node_id: node_id.to_string(),
+                max_bytes: 1024,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(plan.into_inner(), PullBackupPlanResponse::default());
+        assert_eq!(
+            svc.store.node_roles(Duration::ZERO).sources,
+            [Arc::<str>::from("a")]
+        );
+        let result = svc.query_prefix_blocks(Request::new(query)).await.unwrap();
+        assert_eq!(result.get_ref().segments[0].node, "a");
     }
 
     #[tokio::test]

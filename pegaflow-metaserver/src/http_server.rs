@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -8,11 +10,10 @@ use axum::{
 use log::{info, warn};
 use prometheus::{Registry, TextEncoder};
 use serde::Serialize;
-use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
-use crate::store::{BlockHashStore, MANUAL_CLEANUP_AGE_SECS};
+use crate::store::{BlockHashStore, Change};
 
 #[derive(Clone)]
 struct AppState {
@@ -28,13 +29,17 @@ struct CleanupResponse {
 
 async fn run_cleanup(
     store: Arc<BlockHashStore>,
-    cleanup: impl FnOnce(&BlockHashStore) -> crate::store::SweepStats + Send + 'static,
+    change: Change,
 ) -> Result<Json<CleanupResponse>, StatusCode> {
-    match tokio::task::spawn_blocking(move || cleanup(&store)).await {
-        Ok(stats) => Ok(Json(CleanupResponse {
-            removed_owners: stats.removed_owners,
-            removed_keys: stats.removed_keys,
+    match tokio::task::spawn_blocking(move || store.submit(change)).await {
+        Ok(Ok(reply)) => Ok(Json(CleanupResponse {
+            removed_owners: reply.stats.removed_owners,
+            removed_keys: reply.stats.removed_keys,
         })),
+        Ok(Err(err)) => {
+            warn!("manual cleanup failed: {err:?}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
         Err(err) => {
             warn!("manual cleanup worker failed: {err}");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
@@ -60,10 +65,7 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 async fn cleanup_expired_blocks_handler(
     State(state): State<AppState>,
 ) -> Result<Json<CleanupResponse>, StatusCode> {
-    run_cleanup(Arc::clone(&state.store), |store| {
-        store.remove_owners_older_than(std::time::Duration::from_secs(MANUAL_CLEANUP_AGE_SECS))
-    })
-    .await
+    run_cleanup(state.store, Change::Cleanup).await
 }
 
 /// POST /admin/clear-all-blocks
@@ -74,7 +76,7 @@ async fn cleanup_expired_blocks_handler(
 async fn clear_all_blocks_handler(
     State(state): State<AppState>,
 ) -> Result<Json<CleanupResponse>, StatusCode> {
-    let response = run_cleanup(Arc::clone(&state.store), |store| store.clear_blocks()).await?;
+    let response = run_cleanup(state.store, Change::Clear).await?;
     warn!(
         "Manual clear-all-blocks: removed keys={} owners={}",
         response.removed_keys, response.removed_owners

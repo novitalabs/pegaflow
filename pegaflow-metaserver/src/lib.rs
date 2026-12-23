@@ -192,14 +192,21 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
             loop {
                 interval.tick().await;
                 let sweep_store = Arc::clone(&store);
-                let stats =
-                    match tokio::task::spawn_blocking(move || sweep_store.sweep_expired()).await {
-                        Ok(stats) => stats,
-                        Err(err) => {
-                            error!("Node sweep worker failed: {err}");
-                            continue;
-                        }
-                    };
+                let stats = match tokio::task::spawn_blocking(move || {
+                    sweep_store.submit(store::Change::Sweep)
+                })
+                .await
+                {
+                    Ok(Ok(reply)) => reply.stats,
+                    Ok(Err(err)) => {
+                        error!("Node sweep failed: {err:?}");
+                        continue;
+                    }
+                    Err(err) => {
+                        error!("Node sweep worker failed: {err}");
+                        continue;
+                    }
+                };
                 if !stats.is_empty() {
                     metric::record_sweep(stats);
                     info!(

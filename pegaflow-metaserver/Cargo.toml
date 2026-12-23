@@ -23,7 +23,7 @@ tokio.workspace = true
 clap.workspace = true
 log.workspace = true
 dashmap.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-prometheus.workspace = true
@@ -33,6 +33,7 @@ serde.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+serde_json.workspace = true
 tower = "0.5"
 
 [[bench]]
