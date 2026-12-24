@@ -279,11 +279,14 @@ where
 // GPU NUMA affinity
 // ============================================================================
 
-/// Get the NUMA node for a GPU device via nvidia-smi.
+/// Get the NUMA node for a GPU device via `nvidia-smi`, falling back to
+/// reading `/sys/bus/pci/devices/<bdf>/numa_node` from its PCI bus ID when
+/// `nvidia-smi topo --get-numa-id-of-nearby-cpu` is unsupported (e.g., older
+/// PPU-SMI builds).
 ///
-/// Returns `NumaNode::UNKNOWN` if nvidia-smi is unavailable or fails.
+/// Returns `NumaNode::UNKNOWN` if neither probe succeeds.
 fn get_device_numa_node(device_id: u32) -> NumaNode {
-    let output = match Command::new("nvidia-smi")
+    if let Ok(out) = Command::new("nvidia-smi")
         .args([
             "topo",
             "--get-numa-id-of-nearby-cpu",
@@ -291,18 +294,81 @@ fn get_device_numa_node(device_id: u32) -> NumaNode {
             &device_id.to_string(),
         ])
         .output()
+        && out.status.success()
+        && let Ok(stdout) = std::str::from_utf8(&out.stdout)
     {
-        Ok(out) if out.status.success() => out,
-        _ => {
-            return NumaNode::UNKNOWN;
+        let node = parse_closest_cpu_numa_node(stdout);
+        if node.is_valid() {
+            return node;
         }
-    };
-
-    if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
-        return parse_closest_cpu_numa_node(stdout);
     }
 
-    NumaNode::UNKNOWN
+    get_device_numa_node_from_pci_sysfs(device_id)
+}
+
+fn get_device_numa_node_from_pci_sysfs(device_id: u32) -> NumaNode {
+    let output = match Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=pci.bus_id",
+            "--format=csv,noheader",
+            "-i",
+            &device_id.to_string(),
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return NumaNode::UNKNOWN,
+    };
+
+    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+        return NumaNode::UNKNOWN;
+    };
+    let Some(bdf) = stdout.lines().next().and_then(normalize_pci_bus_id) else {
+        return NumaNode::UNKNOWN;
+    };
+    let path = format!("/sys/bus/pci/devices/{bdf}/numa_node");
+    fs::read_to_string(path)
+        .map(|content| parse_sysfs_numa_node(&content))
+        .unwrap_or(NumaNode::UNKNOWN)
+}
+
+/// Normalize an `nvidia-smi` PCI bus ID (e.g. `00000001:03:00.0` or
+/// `0000:D7:00.0`) to the lowercase sysfs directory name (`0001:03:00.0`).
+fn normalize_pci_bus_id(raw: &str) -> Option<String> {
+    let mut parts = raw.trim().split(':');
+    let domain_str = parts.next()?;
+    let bus_str = parts.next()?;
+    let dev_fn_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let mut dev_fn = dev_fn_str.split('.');
+    let dev_str = dev_fn.next()?;
+    let func_str = dev_fn.next()?;
+    if dev_fn.next().is_some() {
+        return None;
+    }
+
+    let domain = u32::from_str_radix(domain_str, 16).ok()?;
+    let bus = u8::from_str_radix(bus_str, 16).ok()?;
+    let dev = u8::from_str_radix(dev_str, 16).ok()?;
+    let func = u8::from_str_radix(func_str, 16).ok()?;
+    if dev >= 32 || func >= 8 {
+        return None;
+    }
+
+    Some(format!("{domain:04x}:{bus:02x}:{dev:02x}.{func:x}"))
+}
+
+fn parse_sysfs_numa_node(content: &str) -> NumaNode {
+    content
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .and_then(|node| u32::try_from(node).ok())
+        .map(NumaNode)
+        .unwrap_or(NumaNode::UNKNOWN)
 }
 
 fn parse_closest_cpu_numa_node(output: &str) -> NumaNode {
@@ -419,6 +485,23 @@ impl NumaTopology {
         nodes.sort_unstable();
         nodes.dedup();
         nodes
+    }
+
+    /// Maximum number of GPUs attached to any single valid NUMA node.
+    ///
+    /// Falls back to the total detected GPU count when devices have unknown
+    /// NUMA affinity, or `0` when no GPUs were detected.
+    pub fn max_gpus_per_numa_node(&self) -> usize {
+        let mut per_node: HashMap<NumaNode, usize> = HashMap::new();
+        for &node in self.gpu_numa_map.values() {
+            if node.is_valid() {
+                *per_node.entry(node).or_default() += 1;
+            }
+        }
+        per_node
+            .into_values()
+            .max()
+            .unwrap_or(self.gpu_numa_map.len())
     }
 
     /// Get the number of NUMA nodes.
@@ -607,6 +690,19 @@ mod tests {
             topology.gpu_numa_nodes(),
             vec![NumaNode(0), NumaNode(3), NumaNode(5)]
         );
+        assert_eq!(topology.max_gpus_per_numa_node(), 2);
+
+        let empty = NumaTopology {
+            gpu_numa_map: HashMap::new(),
+            numa_nodes: vec![NumaNode(0)],
+        };
+        assert_eq!(empty.max_gpus_per_numa_node(), 0);
+
+        let unknown_numa = NumaTopology {
+            gpu_numa_map: HashMap::from([(0, NumaNode::UNKNOWN), (1, NumaNode::UNKNOWN)]),
+            numa_nodes: vec![NumaNode(0)],
+        };
+        assert_eq!(unknown_numa.max_gpus_per_numa_node(), 2);
     }
 
     #[test]
@@ -619,6 +715,37 @@ mod tests {
             parse_closest_cpu_numa_node("NUMA IDs of closest CPU: 1,18-33\n"),
             NumaNode(1)
         );
+    }
+
+    #[test]
+    fn normalize_pci_bus_id_handles_nvml_and_sysfs_formats() {
+        assert_eq!(
+            normalize_pci_bus_id(" 00000001:03:00.0\n").as_deref(),
+            Some("0001:03:00.0")
+        );
+        assert_eq!(
+            normalize_pci_bus_id("00000000:D7:00.0").as_deref(),
+            Some("0000:d7:00.0")
+        );
+        assert_eq!(
+            normalize_pci_bus_id("0000:95:00.0").as_deref(),
+            Some("0000:95:00.0")
+        );
+        assert_eq!(
+            normalize_pci_bus_id("00010000:0a:1f.7").as_deref(),
+            Some("10000:0a:1f.7")
+        );
+        assert_eq!(normalize_pci_bus_id("0000:03:20.0"), None);
+        assert_eq!(normalize_pci_bus_id("0000:03:00.8"), None);
+        assert_eq!(normalize_pci_bus_id("not-a-bdf"), None);
+    }
+
+    #[test]
+    fn parse_sysfs_numa_node_rejects_negative_unknown() {
+        assert_eq!(parse_sysfs_numa_node("0\n"), NumaNode(0));
+        assert_eq!(parse_sysfs_numa_node("1\n"), NumaNode(1));
+        assert_eq!(parse_sysfs_numa_node("-1\n"), NumaNode::UNKNOWN);
+        assert_eq!(parse_sysfs_numa_node(""), NumaNode::UNKNOWN);
     }
 
     #[test]

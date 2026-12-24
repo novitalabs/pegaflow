@@ -184,6 +184,14 @@ impl PinnedMemoryPool {
             );
             PinnedMemory::allocate_regular(pool_size, node)
                 .expect("Failed to allocate regular pinned memory pool")
+        } else if cfg!(feature = "ppu") {
+            #[cfg(feature = "ppu")]
+            let thp = crate::ppu::thp_available();
+            #[cfg(not(feature = "ppu"))]
+            let thp = false;
+            info!("Allocating PPU regular pinned memory pool on {node} (thp={thp})");
+            PinnedMemory::allocate_regular(pool_size, node)
+                .expect("Failed to allocate PPU regular pinned memory pool")
         } else {
             info!("Allocating pinned memory pool with cudaHostAlloc mapped pages");
             PinnedMemory::allocate_cuda_host_alloc(pool_size)

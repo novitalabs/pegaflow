@@ -72,6 +72,8 @@ pub struct StorageConfig {
     /// MetaServer registration queue depth.
     pub metaserver_queue_depth: usize,
     /// Number of shards for the pinned memory pool (reduces allocator lock contention).
+    /// `0` auto-selects based on the build target and NUMA topology (`1` by default,
+    /// max devices per NUMA node under feature `ppu`).
     pub pool_shards: usize,
     /// Share of the cache, in percent, that decode backups keep reclaimable.
     pub backup_reclaimable_percent: u64,
