@@ -38,7 +38,7 @@ use crate::metrics::{core_metrics, record_cache_tier_block_requests};
 use crate::offload::{RawSaveBatch, RawSaveLayer};
 use crate::pinned_pool::{MappedPinnedPtr, PinnedAllocation};
 use crate::storage::{MemberCandidates, MembersPoll, column_counts};
-use crate::transfer::{CopyDesc, TransferBackend, TransferMode};
+use crate::transfer::{CopyDesc, TransferBackend, TransferMode, quarantine_buffer};
 use crate::{EngineError, NumaNode, PegaEngine, QueryLeaseId};
 
 /// `(namespace, prefix)`, both 32-byte digests.
@@ -402,6 +402,32 @@ struct Lane {
     backend: Box<dyn TransferBackend>,
 }
 
+enum ObjectTransferError {
+    Drained(EngineError),
+    Unconfirmed(EngineError),
+}
+
+fn settle_object_keep(
+    keep: Box<dyn Send>,
+    outcome: Result<(), ObjectTransferError>,
+    quarantine: impl FnOnce(Box<dyn Send>),
+) -> Result<(), EngineError> {
+    match outcome {
+        Ok(()) => {
+            drop(keep);
+            Ok(())
+        }
+        Err(ObjectTransferError::Drained(err)) => {
+            drop(keep);
+            Err(err)
+        }
+        Err(ObjectTransferError::Unconfirmed(err)) => {
+            quarantine(keep);
+            Err(err)
+        }
+    }
+}
+
 impl Lane {
     fn new(ctx: &Arc<CudaContext>, mode: TransferMode) -> Result<Self, EngineError> {
         ctx.bind_to_thread()
@@ -416,22 +442,29 @@ impl Lane {
         })
     }
 
-    fn transfer(&self, copies: &[CopyDesc], dir: Direction) -> Result<(), EngineError> {
+    fn transfer(&self, copies: &[CopyDesc], dir: Direction) -> Result<(), ObjectTransferError> {
         if copies.is_empty() {
             return Ok(());
         }
         let failed = |e: String| EngineError::Storage(format!("object copy: {e}"));
         self.ctx
             .bind_to_thread()
-            .map_err(|e| failed(format!("{e:?}")))?;
-        match dir {
+            .map_err(|e| ObjectTransferError::Drained(failed(format!("{e:?}"))))?;
+        let submit = match dir {
             Direction::Save => self.backend.d2h(copies, &self.stream),
             Direction::Load => self.backend.h2d(copies, &self.stream),
+        };
+        if let Err(err) = submit {
+            let err = failed(err);
+            return if self.backend.is_poisoned() {
+                Err(ObjectTransferError::Unconfirmed(err))
+            } else {
+                Err(ObjectTransferError::Drained(err))
+            };
         }
-        .map_err(failed)?;
         self.stream
             .synchronize()
-            .map_err(|e| failed(format!("{e:?}")))
+            .map_err(|e| ObjectTransferError::Unconfirmed(failed(format!("{e:?}"))))
     }
 }
 
@@ -454,7 +487,8 @@ fn copy_worker(
 ) {
     while let Some(job) = jobs.blocking_recv() {
         let start = Instant::now();
-        let result = lane.transfer(&job.copies, dir);
+        let outcome = lane.transfer(&job.copies, dir);
+        let result = settle_object_keep(job.keep, outcome, quarantine_buffer);
         let elapsed = start.elapsed();
         if dir == Direction::Load {
             let m = core_metrics();
@@ -476,7 +510,6 @@ fn copy_worker(
             job.bytes,
             elapsed.as_secs_f64() * 1000.0,
         );
-        drop(job.keep);
         job.done.signal(result);
     }
     info!("Object {dir:?} worker shutting down: device={device_id}");
@@ -1407,5 +1440,34 @@ mod tests {
         ];
         let expected: Vec<_> = input.iter().map(ObjectKey::block_key).collect();
         assert_eq!(object_block_keys(&input), expected);
+    }
+
+    #[test]
+    fn object_worker_quarantines_keep_only_on_unconfirmed_failure() {
+        let mut quarantined: Vec<Box<dyn Send>> = Vec::new();
+
+        let drained = Arc::new(1u8);
+        let res = settle_object_keep(
+            Box::new(Arc::clone(&drained)),
+            Err(ObjectTransferError::Drained(EngineError::Storage(
+                "drained".into(),
+            ))),
+            |b| quarantined.push(b),
+        );
+        assert!(res.is_err());
+        assert_eq!(Arc::strong_count(&drained), 1);
+        assert!(quarantined.is_empty());
+
+        let unconfirmed = Arc::new(2u8);
+        let res = settle_object_keep(
+            Box::new(Arc::clone(&unconfirmed)),
+            Err(ObjectTransferError::Unconfirmed(EngineError::Storage(
+                "unconfirmed".into(),
+            ))),
+            |b| quarantined.push(b),
+        );
+        assert!(res.is_err());
+        assert_eq!(Arc::strong_count(&unconfirmed), 2);
+        assert_eq!(quarantined.len(), 1);
     }
 }
