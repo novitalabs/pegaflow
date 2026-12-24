@@ -12,6 +12,7 @@ cuda-12 = ["cudarc/cuda-12080", "cudarc/nvrtc", "pegaflow-transfer?/cuda-12"]
 cuda-13 = ["cudarc/cuda-13000", "cudarc/nvrtc", "pegaflow-transfer?/cuda-13"]
 rdma = ["dep:pegaflow-transfer"]
 tracing = ["fastrace"]
+ppu = []
 
 [dependencies]
 pegaflow-common.workspace = true
