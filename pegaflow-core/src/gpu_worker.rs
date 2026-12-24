@@ -10,7 +10,9 @@ use crate::block::{RawBlock, SealedBlock};
 use crate::layout::{BlockCopies, KVCacheLayout};
 use crate::metrics::core_metrics;
 use crate::sync_state::LoadState;
-use crate::transfer::{CopyDesc, KernelBackend, MemcpyBackend, TransferBackend, TransferMode};
+use crate::transfer::{CopyDesc, TransferBackend, TransferMode, quarantine_buffer};
+#[cfg(not(feature = "ppu"))]
+use crate::transfer::{KernelBackend, MemcpyBackend};
 use pegaflow_common::{NumaNode, pin_thread_to_numa_node};
 
 /// A task to load KV blocks from CPU to GPU for multiple layers
@@ -263,6 +265,11 @@ pub(crate) fn build_backend(
     mode: TransferMode,
     ctx: &std::sync::Arc<CudaContext>,
 ) -> Result<Box<dyn TransferBackend>, EngineError> {
+    #[cfg(feature = "ppu")]
+    {
+        crate::ppu::build_backend(mode, ctx)
+    }
+    #[cfg(not(feature = "ppu"))]
     match mode {
         TransferMode::Direct => Ok(Box::new(MemcpyBackend)),
         TransferMode::Kernel => {
@@ -295,6 +302,49 @@ fn init_worker(device_id: i32, transfer_mode: TransferMode) -> Result<WorkerRunt
     Ok(WorkerRuntime { stream, backend })
 }
 
+/// Failure outcome of a GPU transfer task, distinguishing whether all
+/// submitted GPU work has been drained before returning.
+#[derive(Debug)]
+enum TaskTransferError {
+    Drained(EngineError),
+    Unconfirmed(EngineError),
+}
+
+fn settle_worker_buffers<T: Send + 'static>(
+    buffers: T,
+    outcome: Result<(), TaskTransferError>,
+    quarantine: impl FnOnce(Box<dyn Send>),
+) -> Result<T, EngineError> {
+    match outcome {
+        Ok(()) => Ok(buffers),
+        Err(TaskTransferError::Drained(err)) => Err(err),
+        Err(TaskTransferError::Unconfirmed(err)) => {
+            quarantine(Box::new(buffers));
+            Err(err)
+        }
+    }
+}
+
+fn sync_stream_or_drain(stream: &Arc<CudaStream>) -> Result<(), TaskTransferError> {
+    let event_sync = stream
+        .record_event(None)
+        .map_err(|e| format!("Failed to record event: {e:?}"))
+        .and_then(|event| {
+            event
+                .synchronize()
+                .map_err(|e| format!("Failed to synchronize: {e:?}"))
+        });
+    if let Err(err) = event_sync {
+        return match stream.synchronize() {
+            Ok(()) => Err(TaskTransferError::Drained(EngineError::Storage(err))),
+            Err(sync_err) => Err(TaskTransferError::Unconfirmed(EngineError::Storage(
+                format!("{err}; fallback stream synchronize also failed: {sync_err:?}"),
+            ))),
+        };
+    }
+    Ok(())
+}
+
 /// Load worker thread main loop
 fn load_worker_loop(
     device_id: i32,
@@ -303,7 +353,8 @@ fn load_worker_loop(
 ) {
     while let Some(task) = rx.blocking_recv() {
         let LoadTask { layers, completion } = task;
-        let result = process_load_task(&layers, &runtime.stream, runtime.backend.as_ref());
+        let outcome = process_load_task(&layers, &runtime.stream, runtime.backend.as_ref());
+        let result = settle_worker_buffers(layers, outcome, quarantine_buffer).map(|_| ());
 
         if let Err(ref e) = result {
             error!("Load task failed: device={device_id} error={e:?}");
@@ -328,14 +379,14 @@ fn save_worker_loop(
             #[cfg(feature = "tracing")]
             trace_ctx,
         } = task;
-        let result = process_save_task(
+        let outcome = process_save_task(
             &layers,
             &runtime.stream,
             runtime.backend.as_ref(),
             #[cfg(feature = "tracing")]
             trace_ctx,
-        )
-        .map(|()| layers);
+        );
+        let result = settle_worker_buffers(layers, outcome, quarantine_buffer);
         let _ = reply.send(result);
     }
 
@@ -427,24 +478,25 @@ fn process_load_task(
     layers: &[LayerTransferData],
     stream: &Arc<CudaStream>,
     backend: &dyn TransferBackend,
-) -> Result<(), EngineError> {
+) -> Result<(), TaskTransferError> {
     trace_root!("gpu.load_task", _root);
     let start = std::time::Instant::now();
     // Use the first layer's block count as the physical block count (all layers have the same)
     let total_blocks = layers.first().map(|l| l.blocks.len()).unwrap_or(0);
     let metrics = core_metrics();
 
-    let (copies, total_bytes) = build_copy_descs(layers)?;
+    let (copies, total_bytes) = build_copy_descs(layers).map_err(TaskTransferError::Drained)?;
 
-    backend.h2d(&copies, stream).map_err(EngineError::Storage)?;
+    if let Err(err) = backend.h2d(&copies, stream) {
+        let err = EngineError::Storage(err);
+        return if backend.is_poisoned() {
+            Err(TaskTransferError::Unconfirmed(err))
+        } else {
+            Err(TaskTransferError::Drained(err))
+        };
+    }
 
-    // Wait for all transfers to complete
-    let event = stream
-        .record_event(None)
-        .map_err(|e| EngineError::Storage(format!("Failed to record event: {e:?}")))?;
-    event
-        .synchronize()
-        .map_err(|e| EngineError::Storage(format!("Failed to synchronize: {e:?}")))?;
+    sync_stream_or_drain(stream)?;
 
     let elapsed = start.elapsed();
     let bandwidth_gbps = if elapsed.as_secs_f64() > 0.0 {
@@ -482,22 +534,23 @@ fn process_save_task(
     stream: &Arc<CudaStream>,
     backend: &dyn TransferBackend,
     #[cfg(feature = "tracing")] trace_ctx: Option<::fastrace::prelude::SpanContext>,
-) -> Result<(), EngineError> {
+) -> Result<(), TaskTransferError> {
     trace_child!("gpu.save_task", trace_ctx);
     let start = std::time::Instant::now();
     let total_blocks: usize = layers.iter().map(|l| l.blocks.len()).sum();
 
-    let (copies, total_bytes) = build_copy_descs(layers)?;
+    let (copies, total_bytes) = build_copy_descs(layers).map_err(TaskTransferError::Drained)?;
 
-    backend.d2h(&copies, stream).map_err(EngineError::Storage)?;
+    if let Err(err) = backend.d2h(&copies, stream) {
+        let err = EngineError::Storage(err);
+        return if backend.is_poisoned() {
+            Err(TaskTransferError::Unconfirmed(err))
+        } else {
+            Err(TaskTransferError::Drained(err))
+        };
+    }
 
-    // Single synchronization for all layers
-    let event = stream
-        .record_event(None)
-        .map_err(|e| EngineError::Storage(format!("Failed to record event: {e:?}")))?;
-    event
-        .synchronize()
-        .map_err(|e| EngineError::Storage(format!("Failed to synchronize: {e:?}")))?;
+    sync_stream_or_drain(stream)?;
 
     let elapsed = start.elapsed();
     let bandwidth_gbps = if elapsed.as_secs_f64() > 0.0 {
@@ -518,4 +571,40 @@ fn process_save_task(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_quarantines_buffers_only_on_unconfirmed_failure() {
+        let mut quarantined: Vec<Box<dyn Send>> = Vec::new();
+
+        // Drained error drops the buffer normally so it can be reused.
+        let drained_buf = Arc::new(1u8);
+        let res = settle_worker_buffers(
+            Arc::clone(&drained_buf),
+            Err(TaskTransferError::Drained(EngineError::Storage(
+                "drained".into(),
+            ))),
+            |b| quarantined.push(b),
+        );
+        assert!(res.is_err());
+        assert_eq!(Arc::strong_count(&drained_buf), 1);
+        assert!(quarantined.is_empty());
+
+        // Unconfirmed error keeps the buffer quarantined out of reuse.
+        let unconfirmed_buf = Arc::new(2u8);
+        let res = settle_worker_buffers(
+            Arc::clone(&unconfirmed_buf),
+            Err(TaskTransferError::Unconfirmed(EngineError::Storage(
+                "unconfirmed".into(),
+            ))),
+            |b| quarantined.push(b),
+        );
+        assert!(res.is_err());
+        assert_eq!(Arc::strong_count(&unconfirmed_buf), 2);
+        assert_eq!(quarantined.len(), 1);
+    }
 }
