@@ -25,6 +25,8 @@ mod objects;
 mod offload;
 mod pinned_mem;
 mod pinned_pool;
+#[cfg(feature = "ppu")]
+pub(crate) mod ppu;
 mod seal_offload;
 mod storage;
 pub mod sync_state;
@@ -171,7 +173,20 @@ impl PegaEngine {
         let topology = Arc::new(NumaTopology::detect());
         topology.log_summary();
 
-        let config = storage_config;
+        let mut config = storage_config;
+        if config.pool_shards == 0 {
+            config.pool_shards = if cfg!(feature = "ppu") {
+                topology.max_gpus_per_numa_node().max(1)
+            } else {
+                1
+            };
+            if config.pool_shards > 1 {
+                info!(
+                    "Auto-selected pinned memory pool shards: {}",
+                    config.pool_shards
+                );
+            }
+        }
         let numa_nodes: Vec<NumaNode> = if config.enable_numa_affinity && topology.is_multi_numa() {
             let gpu_numa_nodes = topology.gpu_numa_nodes();
             if gpu_numa_nodes.is_empty() {

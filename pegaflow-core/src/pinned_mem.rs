@@ -239,6 +239,10 @@ impl PinnedMemory {
             return Err(PinnedMemError::MmapFailed(io::Error::last_os_error()));
         }
 
+        #[cfg(feature = "ppu")]
+        if strategy == AllocStrategy::Regular && crate::ppu::thp_available() {
+            crate::ppu::madvise_thp(ptr, aligned_size);
+        }
         parallel_pre_touch(ptr.cast::<u8>(), aligned_size, node);
 
         // SAFETY: ptr is a valid mapping of aligned_size bytes (checked above).

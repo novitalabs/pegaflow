@@ -145,8 +145,9 @@ pub struct Cli {
 
     /// Number of shards for the pinned memory pool (reduces allocator lock contention).
     /// The pool is split into this many independent sub-pools with round-robin allocation.
-    #[arg(long, default_value_t = 1)]
-    pub pool_shards: usize,
+    /// Defaults to 1, or max devices per NUMA node when built with `--features ppu`.
+    #[arg(long, value_parser = parse_positive_usize)]
+    pub pool_shards: Option<usize>,
 
     /// Allocate each block separately instead of contiguous batch allocation.
     /// Reduces memory fragmentation when blocks are freed in different order.
@@ -320,6 +321,14 @@ fn format_hll_window_label(duration: Duration) -> String {
     } else {
         format!("{secs}s")
     }
+}
+
+fn parse_positive_usize(s: &str) -> Result<usize, String> {
+    let v: usize = s.parse().map_err(|e| format!("{e}"))?;
+    if v == 0 {
+        return Err("value must be greater than zero".to_string());
+    }
+    Ok(v)
 }
 
 fn parse_sample_rate(s: &str) -> Result<f64, String> {
@@ -594,18 +603,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         metaserver_addr: cli.metaserver_addr.clone(),
         advertise_addr,
         metaserver_queue_depth: cli.metaserver_queue_depth,
-        pool_shards: cli.pool_shards,
+        pool_shards: cli.pool_shards.unwrap_or(0),
         backup_reclaimable_percent: cli.backup_reclaimable_percent,
         backup_max_candidates: cli.backup_max_candidates,
         backup_pull_max_bytes: cli.backup_pull_max_bytes as u64,
         backup_max_bandwidth: cli.backup_max_bandwidth as u64,
     };
 
-    if cli.pool_shards > 1 {
-        info!(
-            "Pinned memory pool sharding enabled: {} shards",
-            cli.pool_shards
-        );
+    if let Some(pool_shards) = cli.pool_shards
+        && pool_shards > 1
+    {
+        info!("Pinned memory pool sharding enabled: {pool_shards} shards");
     }
     if cli.enable_lfu_admission {
         info!("TinyLFU cache admission enabled");
@@ -779,6 +787,17 @@ mod tests {
             expected_hll_windows()
         );
         assert_eq!(cli.metric_hll_bucket_bits, 16);
+    }
+
+    #[test]
+    fn cli_pool_shards_defaults_to_auto_and_rejects_zero() {
+        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
+        assert_eq!(cli.pool_shards, None);
+
+        let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "4"]).unwrap();
+        assert_eq!(cli.pool_shards, Some(4));
+
+        assert!(Cli::try_parse_from(["pegaflow-server", "--pool-shards", "0"]).is_err());
     }
 
     #[test]
