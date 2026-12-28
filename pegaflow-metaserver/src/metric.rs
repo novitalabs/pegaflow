@@ -253,3 +253,47 @@ pub fn record_rpc_result<T>(method: &'static str, result: &Result<T, Status>, st
     let duration = start.elapsed().as_secs_f64();
     RPC_METRICS.record(method, &status, duration);
 }
+
+pub(crate) fn record_batch_size(method: &'static str, count: usize) {
+    static HASHES: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+        global::meter("pegaflow_metaserver_rpc")
+            .u64_histogram("pegaflow_metaserver_rpc_batch_hashes")
+            .with_description(
+                "Block hashes received per insert or remove RPC after client coalescing",
+            )
+            .with_boundaries(vec![
+                1., 3., 7., 15., 31., 63., 127., 255., 511., 1023., 2047., 4095., 8191., 16384.,
+            ])
+            .build()
+    });
+    HASHES.record(count as u64, &[KeyValue::new("method", method)]);
+}
+
+pub(crate) struct ReplicationMetrics {
+    pub(crate) batch_size: Histogram<u64>,
+    pub(crate) append_time: Histogram<f64>,
+    pub(crate) applied: opentelemetry::metrics::Gauge<u64>,
+}
+
+pub(crate) static REPLICATION: LazyLock<ReplicationMetrics> = LazyLock::new(|| {
+    let meter = global::meter("pegaflow_metaserver_ha");
+    ReplicationMetrics {
+        batch_size: meter
+            .u64_histogram("pegaflow_metaserver_oplog_batch_commands")
+            .with_description("Commands per committed Redis entry")
+            .with_boundaries(vec![1., 2., 4., 8., 16., 32.])
+            .build(),
+        append_time: meter
+            .f64_histogram("pegaflow_metaserver_oplog_append_duration")
+            .with_description("Time to encode and confirm a Redis append")
+            .with_unit("s")
+            .with_boundaries(vec![
+                0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.5, 1.0, 2.0,
+            ])
+            .build(),
+        applied: meter
+            .u64_gauge("pegaflow_metaserver_oplog_applied_sequence")
+            .with_description("Sequence of the last fully applied Redis entry")
+            .build(),
+    }
+});

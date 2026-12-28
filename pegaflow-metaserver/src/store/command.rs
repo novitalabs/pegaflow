@@ -21,10 +21,6 @@ pub(crate) enum Change {
         node_id: Uuid,
         has_instance: bool,
     },
-    Touch {
-        node: String,
-        node_id: Uuid,
-    },
     Insert {
         namespace: String,
         hashes: Vec<Vec<u8>>,
@@ -52,12 +48,18 @@ pub(crate) struct Reply {
     pub(crate) stats: SweepStats,
 }
 
-impl BlockHashStore {
-    pub(crate) fn submit(&self, change: Change) -> Result<Reply, StoreError> {
-        self.apply(Command {
+impl Command {
+    pub(crate) fn new(change: Change) -> Self {
+        Self {
             at: timestamp(),
             change,
-        })
+        }
+    }
+}
+
+impl BlockHashStore {
+    pub(crate) fn submit(&self, change: Change) -> Result<Reply, StoreError> {
+        self.apply(Command::new(change))
     }
 
     // Replay uses the supplied order and time. Standalone submissions retain
@@ -73,7 +75,6 @@ impl BlockHashStore {
             } => {
                 self.heartbeat_node_at(&node, node_id, Some(has_instance), at)?;
             }
-            Change::Touch { node, node_id } => self.touch_node_session_at(&node, node_id, at)?,
             Change::Insert {
                 namespace,
                 hashes,
@@ -218,11 +219,7 @@ mod tests {
         assert_eq!(apply(34, unregister).unwrap().stats.removed_owners, 1);
         assert_eq!(live.owner_count(), 1);
 
-        let touch = Change::Touch {
-            node: "a".into(),
-            node_id: next,
-        };
-        apply(210, touch).unwrap();
+        apply(210, heartbeat("a", next, false)).unwrap();
         let delay = Duration::from_secs(180);
         let roles = |secs| replay.node_roles_at(delay, Duration::from_secs(secs));
         assert!(!roles(210).is_target("a"));

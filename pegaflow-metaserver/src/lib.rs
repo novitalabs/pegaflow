@@ -1,4 +1,5 @@
 pub mod backup;
+mod ha;
 pub mod http_server;
 pub mod metric;
 pub mod proto;
@@ -41,6 +42,23 @@ pub struct Cli {
     /// HTTP server address for health check and Prometheus metrics.
     #[arg(long, default_value = "0.0.0.0:9092")]
     pub http_addr: SocketAddr,
+
+    /// Redis primary endpoint for HA. Omit for standalone mode.
+    #[arg(
+        long,
+        env = "PEGAFLOW_METASERVER_REDIS_URL",
+        hide_env_values = true,
+        requires = "ha_cluster"
+    )]
+    pub redis_url: Option<String>,
+
+    /// Redis namespace shared by all replicas.
+    #[arg(long, requires = "redis_url")]
+    pub ha_cluster: Option<String>,
+
+    /// Create an empty HA history once and exit.
+    #[arg(long, requires = "ha_cluster")]
+    pub ha_init: bool,
 
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, default_value = "info")]
@@ -168,6 +186,18 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         min_reclaimable_owner_count: cli.min_reclaimable_owner_count,
     }));
 
+    let (meta, replica) = match (&cli.redis_url, &cli.ha_cluster) {
+        (Some(url), Some(cluster)) => {
+            let Some((meta, task)) =
+                ha::Metadata::open(store.clone(), url, cluster, cli.ha_init).await?
+            else {
+                return Ok(());
+            };
+            (meta, Some(task))
+        }
+        _ => (ha::Metadata::standalone(store.clone()), None),
+    };
+
     // Register store observable gauges
     metric::register_store_gauges(&store);
 
@@ -183,27 +213,48 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         planner
     });
 
-    // Spawn background node lifecycle sweep task.
-    {
-        let store = Arc::clone(&store);
+    // Drop all serving handles before waiting for replication to release the lease.
+    let result = serve(cli, prometheus_registry, meta, backup).await;
+    if let Some(task) = replica {
+        task.await?;
+    }
+    if let Err(err) = meter_provider.shutdown() {
+        error!("Failed to shutdown metrics provider: {err}");
+    }
+    result?;
+    info!("MetaServer shut down gracefully");
+    Ok(())
+}
+
+async fn serve(
+    cli: Cli,
+    prometheus_registry: Registry,
+    meta: ha::Metadata,
+    backup: Option<Arc<backup::BackupPlanner>>,
+) -> Result<(), Box<dyn Error>> {
+    let shutdown = Arc::new(Notify::new());
+    let http = http_server::serve(
+        cli.http_addr,
+        prometheus_registry,
+        meta.clone(),
+        Arc::clone(&shutdown),
+    )
+    .await?;
+
+    let sweep = {
+        let meta = meta.clone();
         let sweep_interval = Duration::from_secs(cli.sweep_interval_secs);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(sweep_interval);
             loop {
                 interval.tick().await;
-                let sweep_store = Arc::clone(&store);
-                let stats = match tokio::task::spawn_blocking(move || {
-                    sweep_store.submit(store::Change::Sweep)
-                })
-                .await
-                {
-                    Ok(Ok(reply)) => reply.stats,
-                    Ok(Err(err)) => {
-                        error!("Node sweep failed: {err:?}");
-                        continue;
-                    }
+                if !meta.ready() {
+                    continue;
+                }
+                let stats = match meta.submit(store::Change::Sweep).await {
+                    Ok(reply) => reply.stats,
                     Err(err) => {
-                        error!("Node sweep worker failed: {err}");
+                        error!("Node sweep failed: {err}");
                         continue;
                     }
                 };
@@ -214,30 +265,15 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                         stats.removed_keys,
                         stats.removed_owners,
                         stats.removed_nodes,
-                        store.entry_count()
+                        meta.store.entry_count()
                     );
                 }
             }
-        });
-    }
-
-    // Create shutdown notifier
-    let shutdown = Arc::new(Notify::new());
-
-    // Start HTTP server for health check and metrics
-    let _http_handle = http_server::start_http_server(
-        cli.http_addr,
-        prometheus_registry,
-        Arc::clone(&store),
-        Arc::clone(&shutdown),
-    )
-    .await?;
+        })
+    };
 
     // Create the gRPC service
-    let service = match backup {
-        Some(planner) => GrpcMetaService::with_backup(store.clone(), planner),
-        None => GrpcMetaService::new(store.clone()),
-    };
+    let service = GrpcMetaService::from_metadata(meta, backup);
 
     info!("MetaServer initialized successfully");
     info!("Listening on {}", cli.addr);
@@ -249,16 +285,11 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         .add_service(MetaServerServer::new(service))
         .serve_with_shutdown(cli.addr, shutdown_signal(shutdown.clone()));
 
-    if let Err(e) = server_future.await {
-        error!("Server error: {}", e);
-        return Err(Box::new(e));
-    }
-
-    // Flush metrics before exit
-    if let Err(err) = meter_provider.shutdown() {
-        error!("Failed to shutdown metrics provider: {err}");
-    }
-
-    info!("MetaServer shut down gracefully");
+    let result = server_future.await;
+    sweep.abort();
+    // Also wake the HTTP server if gRPC fails to bind.
+    shutdown.notify_one();
+    http.await?;
+    result?;
     Ok(())
 }

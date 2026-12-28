@@ -82,6 +82,7 @@ tonic-prost = "0.14"
 pyo3 = { version = "0.28" }
 pyo3-build-config = { version = "0.28", features = ["resolve-config"] }
 # Redis
+redis = { version = "0.32.7", default-features = false, features = ["tokio-rustls-comp", "streams"] }
 
 # Logging
 log = "0.4"

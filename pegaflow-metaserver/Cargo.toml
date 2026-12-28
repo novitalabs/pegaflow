@@ -30,6 +30,10 @@ opentelemetry-prometheus.workspace = true
 prometheus.workspace = true
 axum.workspace = true
 serde.workspace = true
+anyhow.workspace = true
+bincode = { version = "2.0.1", features = ["serde"] }
+redis.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [dev-dependencies]
 criterion.workspace = true

@@ -574,6 +574,14 @@ impl BlockHashStore {
         (active, stale)
     }
 
+    pub(crate) fn validate_session(&self, node: &str, node_id: Uuid) -> Result<(), StoreError> {
+        let record = self.nodes.get(node).ok_or(StoreError::UnknownNode)?;
+        if record.node_id != node_id {
+            return Err(StoreError::StaleSession);
+        }
+        Ok(())
+    }
+
     /// Validate and refresh the node's current session.
     pub fn touch_node_session(&self, node: &str, node_id: Uuid) -> Result<(), StoreError> {
         self.touch_node_session_at(node, node_id, timestamp())

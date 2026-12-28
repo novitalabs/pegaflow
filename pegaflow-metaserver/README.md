@@ -82,6 +82,63 @@ cargo run -p pegaflow-metaserver -- --help
 - `--enable-decode-backup`: Let idle nodes back up prefill nodes' retained LRU-tail blocks (default: off; env `PEGAFLOW_METASERVER_ENABLE_DECODE_BACKUP`). See [Decode backup](#decode-backup).
 - `--backup-target-delay-secs <SECONDS>`: A live node with no inference instance for this long becomes a backup target (default: `180`)
 
+### Experimental Redis HA
+
+Without HA options, the server keeps its in-memory write path and needs no Redis.
+For a short test, use a dedicated Redis 7 primary with no eviction. Allow Lua
+scripts, Streams, and string operations on the two keys `pf:{CLUSTER}:oplog`
+and `pf:{CLUSTER}:lease`. Use the primary endpoint, including after Redis
+failover. Keep credentials out of command lines by setting
+`PEGAFLOW_METASERVER_REDIS_URL` (also available as `--redis-url`).
+
+```bash
+cargo build -p pegaflow-metaserver
+export PEGAFLOW_METASERVER_REDIS_URL=redis://127.0.0.1:6379/
+meta=target/debug/pegaflow-metaserver
+
+# Run once for a new, empty cluster. This command exits after initialization.
+"$meta" --ha-cluster lab --ha-init
+
+# Run these in separate terminals with the same environment.
+"$meta" --ha-cluster lab --addr 127.0.0.1:50056 --http-addr 127.0.0.1:9092
+"$meta" --ha-cluster lab --addr 127.0.0.1:50057 --http-addr 127.0.0.1:9093
+```
+
+Use the same node timeout, TTL and reclaim threshold on all replicas. Startup
+requires an existing, compatible log. Never reinitialize a lost history. Each
+replica replays from the beginning using its own cursor and may acquire the
+three-second lease only at the log tail. The leader renews every second and
+stops serving before its local deadline. Route traffic to the replica with a
+successful `GET /ready`. Clients still use their configured endpoint. Existing
+connections to a standby receive gRPC `UNAVAILABLE` for service requests.
+Only the leader runs sweeps and accepts administrative writes.
+
+The leader groups up to 32 queued commands without a batching timer, targeting
+at most 2 MiB of command data in memory. A larger RPC gets its own entry. When
+the queue of 128 requests is full, new writes receive `RESOURCE_EXHAUSTED`.
+One Redis append can overlap local application of the preceding batch. Each
+write RPC succeeds only after Redis confirms the append and the leader applies
+the command. Queries read the local index. A failed or interrupted RPC may already
+be in the log. Standby replay uses the original command timestamps. A gap or
+a mismatched predecessor prevents promotion. Monitor
+`pegaflow_metaserver_rpc_batch_hashes`, `pegaflow_metaserver_oplog_batch_commands`,
+`pegaflow_metaserver_oplog_append_duration_seconds` and
+`pegaflow_metaserver_oplog_applied_sequence` on each instance.
+
+**Limits**. The log grows without trimming or snapshots. Bound test duration
+and monitor Redis memory. Recovery assumes a single intact Redis history and
+synchronized clocks. A Redis failover that loses acknowledged writes or
+leases can lose metadata or allow overlapping leaders. Redis confirmation
+does not guarantee persistence or standby acknowledgement.
+
+Run the Redis integration tests against a disposable server. Tests create
+random cluster namespaces and exercise deletion of their own stream entries.
+
+```bash
+PEGAFLOW_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
+  cargo test -p pegaflow-metaserver -- --include-ignored
+```
+
 ### Decode backup
 
 With `--enable-decode-backup`, the MetaServer splits live nodes by role:
@@ -101,7 +158,8 @@ demand, so each source has one target and targets share sources evenly.
    report.
 2. Reported blocks that already have a live target owner come back in
    `backed_hashes`; the source moves them to its reclaimable class.
-3. A target calls `PullBackupPlan` with pegaflow-server's
+3. Pulling a plan validates the current session without refreshing its last-seen time.
+   A target calls `PullBackupPlan` with pegaflow-server's
    `--backup-pull-max-bytes` (default 256 MiB) while it gets plans, and once
    a second when idle or after a pull that fetched nothing. The MetaServer
    pops blocks from its paired sources oldest first, skips blocks that
@@ -147,6 +205,7 @@ available ports when running multiple MetaServers on one host.
 | Default address | Method and path | Purpose |
 | --- | --- | --- |
 | `0.0.0.0:9092` | `GET /health` | Returns `ok` |
+| `0.0.0.0:9092` | `GET /ready` | 200 when standalone or serving as HA leader, otherwise 503 |
 | `0.0.0.0:9092` | `GET /metrics` | Prometheus metrics |
 | `0.0.0.0:9092` | `POST /admin/cleanup-expired-blocks` | Remove owner registrations older than one hour |
 | `0.0.0.0:9092` | `POST /admin/clear-all-blocks` | Remove every owner registration regardless of age |
