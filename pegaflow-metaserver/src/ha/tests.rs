@@ -86,22 +86,26 @@ async fn wait_for(condition: impl Fn() -> bool) {
 async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
     let (url, name) = endpoint();
     let cfg = StoreConfig::default();
-    assert!(RedisLog::open(&url, &name, cfg, false).await.is_err());
-    let log = RedisLog::open(&url, &name, cfg, true).await?;
-    assert!(RedisLog::open(&url, &name, cfg, true).await.is_err());
+    assert!(RedisLog::open(&url, &name, cfg, None).await.is_err());
+    let log = RedisLog::open(&url, &name, cfg, Some(1 << 20)).await?;
+    assert!(
+        RedisLog::open(&url, &name, cfg, Some(1 << 20))
+            .await
+            .is_err()
+    );
     let other = StoreConfig {
         ttl: cfg.ttl * 2,
         ..cfg
     };
-    assert!(RedisLog::open(&url, &name, other, false).await.is_err());
+    assert!(RedisLog::open(&url, &name, other, None).await.is_err());
 
     let mut conn = log.connect().await?;
     let start = log.start();
     let first = start.next();
     let second = first.next();
     let third = second.next();
-    assert_eq!(log.acquire(&mut conn, "old", &start).await?, "old");
-    assert_ne!(log.acquire(&mut conn, "new", &start).await?, "new");
+    assert_eq!(log.acquire(&mut conn, "old", &start).await?.owner, "old");
+    assert_ne!(log.acquire(&mut conn, "new", &start).await?.owner, "new");
     let id = Uuid::new_v4();
     let registration = [Command::new(heartbeat(id)), Command::new(insert(id))];
     // Retrying the same batch after losing its response cannot double-append.
@@ -115,8 +119,8 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
             .is_err()
     );
     log.release(&mut conn, "old").await?;
-    assert_ne!(log.acquire(&mut conn, "new", &start).await?, "new");
-    assert_eq!(log.acquire(&mut conn, "new", &first).await?, "new");
+    assert_ne!(log.acquire(&mut conn, "new", &start).await?.owner, "new");
+    assert_eq!(log.acquire(&mut conn, "new", &first).await?.owner, "new");
     assert!(log.renew(&mut conn, "old").await.is_err());
     assert!(log.release(&mut conn, "old").await.is_err());
     let clear = [Command::new(Change::Clear)];
@@ -157,10 +161,10 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
 #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
 async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
     let (url, name) = endpoint();
-    let log = RedisLog::open(&url, &name, StoreConfig::default(), true).await?;
+    let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(1 << 20)).await?;
     let mut conn = log.connect().await?;
     let start = log.start();
-    assert_eq!(log.acquire(&mut conn, "test", &start).await?, "test");
+    assert_eq!(log.acquire(&mut conn, "test", &start).await?.owner, "test");
 
     // An oversized single RPC forces three batches without relying on scheduling.
     let id = Uuid::new_v4();
@@ -213,12 +217,12 @@ async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
 #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
 async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Result<()> {
     let (url, name) = endpoint();
-    let open = |init| {
+    let open = |init: bool| {
         Metadata::open(
             Arc::new(BlockHashStore::new()),
             &url,
             &name,
-            init,
+            init.then_some(1 << 20),
             "http://meta:50056".into(),
         )
     };
@@ -268,5 +272,169 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
     drop((primary, secondary));
     task_b.await?;
     task_c.await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
+async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> {
+    let (url, name) = endpoint();
+    let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(256)).await?;
+    let mut conn = log.connect().await?;
+    let start = log.start();
+    let first = start.next();
+    let second = first.next();
+    let id = Uuid::new_v4();
+    let owner = "writer";
+    let active = Arc::new(BlockHashStore::new());
+    let mut cursor = start.clone();
+    assert_eq!(log.acquire(&mut conn, owner, &cursor).await?.owner, owner);
+    for (next, commands) in [
+        (
+            &first,
+            vec![Command::new(heartbeat(id)), Command::new(insert(id))],
+        ),
+        (
+            &second,
+            vec![Command::new(Change::Remove {
+                namespace: "ns".into(),
+                node: "a".into(),
+                node_id: id,
+                hashes: vec![vec![2]],
+            })],
+        ),
+    ] {
+        assert!(
+            log.append(&mut conn, owner, &cursor, next, &commands)
+                .await?
+        );
+        for command in commands {
+            active.apply(command).unwrap();
+        }
+        cursor = next.clone();
+        let mut builder = snapshot::Builder::default();
+        builder.tick(&log, &mut conn, &active, owner, next).await?;
+        timeout(Duration::from_secs(2), async {
+            while log
+                .acquire(&mut conn, "observer", &start)
+                .await
+                .unwrap()
+                .snapshot
+                != next.seq
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+    }
+    log.renew(&mut conn, owner).await?;
+    let floor = log.acquire(&mut conn, "observer", &start).await?.floor;
+    assert_eq!(floor, first.seq);
+    let empty = Arc::new(BlockHashStore::new());
+    assert_eq!(
+        snapshot::restore(&log, &mut conn, &empty, floor).await?,
+        second
+    );
+    assert_eq!(empty.owner_count(), 1);
+    let manifest: Vec<u8> = redis::cmd("HGET")
+        .arg(&log.keys[4])
+        .arg("manifest")
+        .query_async(&mut conn)
+        .await?;
+    let mut bad = manifest.clone();
+    bad[40] ^= 1;
+    redis::cmd("HSET")
+        .arg(&log.keys[4])
+        .arg("manifest")
+        .arg(bad)
+        .query_async::<()>(&mut conn)
+        .await?;
+    assert_eq!(
+        snapshot::restore(&log, &mut conn, &empty, floor).await?,
+        first
+    );
+    redis::cmd("HSET")
+        .arg(&log.keys[4])
+        .arg("manifest")
+        .arg(manifest)
+        .arg(0)
+        .arg("corrupt")
+        .query_async::<()>(&mut conn)
+        .await?;
+    assert_eq!(
+        snapshot::restore(&log, &mut conn, &empty, floor).await?,
+        first
+    );
+    assert_eq!(empty.owner_count(), 2);
+    log.release(&mut conn, owner).await?;
+    let (cold, task) = Metadata::open(
+        Arc::new(BlockHashStore::new()),
+        &url,
+        &name,
+        None,
+        "http://cold:50056".into(),
+    )
+    .await?
+    .unwrap();
+    wait_for(|| cold.ready()).await;
+    let members = cold.store.query_members("ns", &[vec![1], vec![2]]);
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].0, 0);
+    drop(cold);
+    task.await?;
+    redis::cmd("DEL")
+        .arg(&log.keys[5])
+        .query_async::<()>(&mut conn)
+        .await?;
+    assert!(
+        snapshot::restore(&log, &mut conn, &empty, floor)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
+async fn log_budget_recovers_when_standby_joins() -> Result<()> {
+    let (url, name) = endpoint();
+    let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(16)).await?;
+    let open = || {
+        Metadata::open(
+            Arc::new(BlockHashStore::new()),
+            &url,
+            &name,
+            None,
+            "http://meta:50056".into(),
+        )
+    };
+    let (leader, task) = open().await?.unwrap();
+    wait_for(|| leader.ready()).await;
+    let id = Uuid::new_v4();
+    leader.submit(heartbeat(id)).await?;
+    assert_eq!(
+        leader.submit(insert(id)).await.unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+    assert!(leader.ready());
+    let (standby, follow) = open().await?.unwrap();
+    let mut conn = log.connect().await?;
+    timeout(Duration::from_secs(6), async {
+        while log
+            .acquire(&mut conn, "observer", &log.start())
+            .await
+            .unwrap()
+            .floor
+            == 1
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    leader.submit(insert(id)).await?;
+    wait_for(|| standby.store.owner_count() == 2).await;
+    drop((leader, standby));
+    task.await?;
+    follow.await?;
     Ok(())
 }

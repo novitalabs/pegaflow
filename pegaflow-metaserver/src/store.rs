@@ -11,6 +11,7 @@ use pegaflow_common::BlockKey;
 use uuid::Uuid;
 
 pub(crate) mod command;
+mod snapshot;
 pub(crate) use command::Change;
 
 pub const DEFAULT_NODE_STALE_SECS: u64 = 30;
@@ -272,7 +273,8 @@ impl BlockHashStore {
     }
 
     /// Record whether the node's current session has an inference instance.
-    pub fn set_node_has_instance(&self, node: &str, node_id: Uuid, has_instance: bool) {
+    #[cfg(test)]
+    pub(crate) fn set_node_has_instance(&self, node: &str, node_id: Uuid, has_instance: bool) {
         let Some(mut record) = self.nodes.get_mut(node) else {
             return;
         };
@@ -580,11 +582,6 @@ impl BlockHashStore {
             return Err(StoreError::StaleSession);
         }
         Ok(())
-    }
-
-    /// Validate and refresh the node's current session.
-    pub fn touch_node_session(&self, node: &str, node_id: Uuid) -> Result<(), StoreError> {
-        self.touch_node_session_at(node, node_id, timestamp())
     }
 
     fn touch_node_session_at(

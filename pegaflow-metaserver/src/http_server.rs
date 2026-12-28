@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use crate::ha::Metadata;
-use crate::store::{BlockHashStore, Change};
+use crate::store::Change;
 
 #[derive(Clone)]
 struct AppState {
@@ -102,21 +102,6 @@ fn public_app(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub async fn start_http_server(
-    addr: std::net::SocketAddr,
-    prometheus_registry: Registry,
-    store: Arc<BlockHashStore>,
-    shutdown: Arc<Notify>,
-) -> Result<tokio::task::JoinHandle<()>, std::io::Error> {
-    serve(
-        addr,
-        prometheus_registry,
-        Metadata::standalone(store),
-        shutdown,
-    )
-    .await
-}
-
 pub(crate) async fn serve(
     addr: std::net::SocketAddr,
     prometheus_registry: Registry,
@@ -152,6 +137,7 @@ pub(crate) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::BlockHashStore;
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;

@@ -72,10 +72,6 @@ impl GrpcMetaService {
         Self::from_metadata(Metadata::standalone(store), None)
     }
 
-    pub fn with_backup(store: Arc<BlockHashStore>, backup: Arc<BackupPlanner>) -> Self {
-        Self::from_metadata(Metadata::standalone(store), Some(backup))
-    }
-
     pub(crate) fn from_metadata(meta: Metadata, backup: Option<Arc<BackupPlanner>>) -> Self {
         Self { meta, backup }
     }

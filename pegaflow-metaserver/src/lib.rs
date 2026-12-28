@@ -64,6 +64,10 @@ pub struct Cli {
     #[arg(long, requires = "ha_cluster")]
     pub ha_init: bool,
 
+    /// Target MiB of new log data per snapshot, recorded once at initialization.
+    #[arg(long, requires = "ha_init", value_parser = clap::value_parser!(u32).range(1..))]
+    pub ha_snapshot_mib: Option<u32>,
+
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, default_value = "info")]
     pub log_level: String,
@@ -205,8 +209,15 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                     return Err("expected --ha-advertise-addr http://host:port".into());
                 }
             }
-            let Some((meta, task)) =
-                ha::Metadata::open(store.clone(), url, cluster, cli.ha_init, advertise).await?
+            let Some((meta, task)) = ha::Metadata::open(
+                store.clone(),
+                url,
+                cluster,
+                cli.ha_init
+                    .then(|| u64::from(cli.ha_snapshot_mib.unwrap_or(256)) << 20),
+                advertise,
+            )
+            .await?
             else {
                 return Ok(());
             };

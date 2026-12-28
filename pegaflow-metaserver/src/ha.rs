@@ -1,5 +1,6 @@
 //! A lease owns one submission queue. Never transfer queued RPCs to a new term.
 mod oplog;
+mod snapshot;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ use crate::store::{BlockHashStore, Change, StoreError};
 const MAX_COMMANDS: usize = 32;
 const BATCH_BYTES: usize = 2 * 1024 * 1024;
 const LEASE_MARGIN: Duration = Duration::from_millis(300);
-type Response = oneshot::Sender<Result<Reply, StoreError>>;
+type Response = oneshot::Sender<Result<Reply, Status>>;
 type Submission = (Change, Response);
 
 struct Committed {
@@ -32,7 +33,7 @@ struct Committed {
 impl Committed {
     fn apply(self, store: &BlockHashStore) -> Cursor {
         for (cmd, reply) in self.commands.into_iter().zip(self.replies) {
-            let _ = reply.send(store.apply(cmd));
+            let _ = reply.send(store.apply(cmd).map_err(Status::from));
         }
         REPLICATION.applied.record(self.cursor.seq, &[]);
         self.cursor
@@ -80,11 +81,11 @@ impl Metadata {
         store: Arc<BlockHashStore>,
         url: &str,
         cluster: &str,
-        init: bool,
+        init: Option<u64>,
         advertise: String,
     ) -> Result<Option<(Self, tokio::task::JoinHandle<()>)>> {
         let log = RedisLog::open(url, cluster, store.config(), init).await?;
-        if init {
+        if init.is_some() {
             info!("Initialized HA history for {cluster}");
             return Ok(None);
         }
@@ -156,7 +157,7 @@ impl Metadata {
             })?;
             let result = rx.await.map_err(|_| unavailable())?;
             self.check_term(&queue)?;
-            return Ok(result?);
+            return result;
         }
         if matches!(
             change,
@@ -204,9 +205,14 @@ async fn follow(
     let mut conn = log.connect().await?;
     let token = format!("{} {advertise}", Uuid::new_v4());
     let mut previous = String::new();
+    let mut builder = snapshot::Builder::default();
     while !state.is_closed() {
         let sent = Instant::now();
-        let owner = log.acquire(&mut conn, &token, applied).await?;
+        let oplog::Progress {
+            owner,
+            floor,
+            snapshot,
+        } = log.acquire(&mut conn, &token, applied).await?;
         if owner == token {
             let deadline = sent + TTL - LEASE_MARGIN;
             let result = lead(log, store, state, applied, &token, deadline).await;
@@ -220,6 +226,19 @@ async fn follow(
             let hint = owner.split_once(' ').and_then(|(_, uri)| uri.parse().ok());
             state.send_replace(Role::Standby(hint));
             previous = owner;
+        }
+        if applied.seq < floor || (applied.seq == 1 && snapshot > 1) {
+            *applied = snapshot::restore(log, &mut conn, store, floor).await?;
+            REPLICATION.applied.record(applied.seq, &[]);
+            if applied.seq > 1 {
+                continue;
+            }
+        }
+        if let Err(e) = builder
+            .tick(log, &mut conn, store, &previous, applied)
+            .await
+        {
+            warn!("HA snapshot failed: {e:#}");
         }
         let batches = log.read(&conn, applied).await?;
         if !batches.is_empty() {
@@ -344,8 +363,15 @@ async fn commit_loop(
             .unzip();
         let next = cursor.next();
         let start = Instant::now();
-        log.append(&mut conn, token, &cursor, &next, &commands)
-            .await?;
+        if !log
+            .append(&mut conn, token, &cursor, &next, &commands)
+            .await?
+        {
+            for reply in replies {
+                let _ = reply.send(Err(Status::resource_exhausted("HA log budget exhausted")));
+            }
+            continue;
+        }
         REPLICATION.batch_size.record(commands.len() as u64, &[]);
         REPLICATION
             .append_time

@@ -150,10 +150,11 @@ mod tests {
                 at: Duration::from_secs(secs),
                 change,
             };
-            let bytes = serde_json::to_vec(&cmd).unwrap();
+            let codec = bincode::config::standard();
+            let bytes = bincode::serde::encode_to_vec(&cmd, codec).unwrap();
             let result = live.apply(cmd);
             assert_eq!(
-                replay.apply(serde_json::from_slice(&bytes).unwrap()),
+                replay.apply(bincode::serde::decode_from_slice(&bytes, codec).unwrap().0),
                 result
             );
             assert_same_state(&live, &replay);
@@ -188,6 +189,8 @@ mod tests {
             Err(StoreError::StaleSession)
         );
 
+        replay.install(&live.freeze(|| false).unwrap()).unwrap();
+        assert_same_state(&live, &replay);
         for store in [&live, &replay] {
             assert!(store.reconcile_needed.load(Ordering::Acquire));
             let keys = [vec![1], vec![2], vec![3]];

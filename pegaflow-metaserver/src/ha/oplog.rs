@@ -1,12 +1,12 @@
-//! An untrimmed Stream per cluster. We assign N-0 IDs explicitly, starting
-//! with a permanent format/configuration record at 1-0. XLEN must equal N.
-
+//! Explicit N-0 stream IDs and a separately retained history header let
+//! replicas detect gaps even after an intentional prefix trim.
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use redis::aio::MultiplexedConnection;
-use redis::streams::{StreamRangeReply, StreamReadReply};
-use redis::{AsyncConnectionConfig, Client, cmd};
+use redis::streams::StreamReadReply;
+use redis::{AsyncConnectionConfig, Client, Script, ScriptInvocation, cmd};
 use uuid::Uuid;
 
 use crate::store::StoreConfig;
@@ -16,54 +16,13 @@ pub(super) const TTL: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(10);
 
-const INIT: &str = r#"
-if redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then
-    return redis.error_reply('cluster already exists')
-end
-return redis.call('XADD', KEYS[1], '1-0', 'batch', ARGV[1], 'config', ARGV[2])
-"#;
+static OPLOG: LazyLock<Script> = LazyLock::new(|| Script::new(include_str!("oplog.lua")));
 
-// The lease and log share a Redis hash slot. Checking the first record also
-// prevents XADD from silently recreating a lost stream under an old lease.
-const WRITE: &str = r#"
-local stream, lease = KEYS[1], KEYS[2]
-local op, history, token = ARGV[1], ARGV[2], ARGV[3]
-local first = redis.call('XRANGE', stream, '1-0', '1-0')
-if not first[1] or first[1][2][2] ~= history then
-    return redis.error_reply('missing or replaced history')
-end
-local owner = redis.call('GET', lease)
-if op == 'acquire' then
-    if owner then return owner end
-    if redis.call('XLEN', stream) > tonumber(ARGV[5]) then return '' end
-    local info = redis.call('XINFO', 'STREAM', stream)
-    local fields = {}
-    for i=1,#info,2 do fields[info[i]] = info[i+1] end
-    local tail = fields['last-entry']
-    if fields['last-generated-id'] ~= fields['length'] .. '-0' then
-        return redis.error_reply('incomplete history')
-    end
-    if tail[1] ~= ARGV[5] .. '-0' or tail[2][2] ~= ARGV[6] then
-        return redis.error_reply('divergent log tail')
-    end
-    redis.call('SET', lease, token, 'PX', ARGV[4])
-    return token
-end
-if owner ~= token then return redis.error_reply('lease lost') end
-if op == 'renew' then return redis.call('PEXPIRE', lease, ARGV[4]) end
-if op == 'release' then return redis.call('DEL', lease) end
-
-local prev, batch, payload = tonumber(ARGV[4]), ARGV[5], ARGV[6]
-local id = (prev + 1) .. '-0'
-local len = redis.call('XLEN', stream)
-if len == prev + 1 then
-    local entry = redis.call('XRANGE', stream, id, id)
-    if entry[1] and entry[1][2][2] == batch then return 1 end
-end
-if len ~= prev then return redis.error_reply('unexpected predecessor') end
-redis.call('XADD', stream, id, 'batch', batch, 'parent', ARGV[7], 'data', payload)
-return 1
-"#;
+pub(super) struct Progress {
+    pub(super) owner: String,
+    pub(super) floor: u64,
+    pub(super) snapshot: u64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Cursor {
@@ -80,11 +39,11 @@ impl Cursor {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct RedisLog {
     client: Client,
-    stream: String,
-    lease: String,
-    history: String,
+    pub(super) keys: [String; 6],
+    pub(super) history: String,
 }
 
 impl RedisLog {
@@ -92,7 +51,7 @@ impl RedisLog {
         url: &str,
         cluster: &str,
         config: StoreConfig,
-        init: bool,
+        init: Option<u64>,
     ) -> Result<Self> {
         ensure!(
             !cluster.is_empty() && !cluster.contains(['{', '}']),
@@ -103,43 +62,36 @@ impl RedisLog {
         }
         let mut log = Self {
             client: Client::open(url).map_err(|_| anyhow::anyhow!("invalid Redis endpoint"))?,
-            stream: format!("pf:{{{cluster}}}:oplog"),
-            lease: format!("pf:{{{cluster}}}:lease"),
+            keys: ["oplog", "lease", "meta", "pending", "current", "previous"]
+                .map(|key| format!("pf:{{{cluster}}}:{key}")),
             history: Uuid::new_v4().to_string(),
         };
         let mut conn = log.connect().await?;
         let format = format!(
-            "v1:{}:{}:{}",
+            "v2:{}:{}:{}",
             config.node_stale_after.as_secs(),
             config.ttl.as_secs(),
             config.min_reclaimable_owner_count
         );
-        if init {
-            cmd("EVAL")
-                .arg(INIT)
-                .arg(2)
-                .arg(&log.stream)
-                .arg(&log.lease)
-                .arg(&log.history)
+        if let Some(interval) = init {
+            log.script(&OPLOG, "init", "")
                 .arg(&format)
-                .query_async::<String>(&mut conn)
+                .arg(interval)
+                .invoke_async::<()>(&mut conn)
                 .await?;
         }
-        let head: StreamRangeReply = cmd("XRANGE")
-            .arg(&log.stream)
-            .arg("1-0")
-            .arg("1-0")
+        let (history, stored): (Option<String>, Option<String>) = cmd("HMGET")
+            .arg(&log.keys[2])
+            .arg("history")
+            .arg("format")
             .query_async(&mut conn)
             .await?;
-        let first = head
-            .ids
-            .first()
-            .context("missing HA history (use --ha-init for a new cluster only)")?;
+        log.history =
+            history.context("missing HA history (use --ha-init for a new cluster only)")?;
         ensure!(
-            first.get::<String>("config").as_ref() == Some(&format),
+            stored.as_ref() == Some(&format),
             "HA format or store configuration differs"
         );
-        log.history = first.get("batch").context("invalid HA history")?;
         Ok(log)
     }
 
@@ -159,17 +111,15 @@ impl RedisLog {
             .await
     }
 
-    fn script(&self, op: &str, token: &str) -> redis::Cmd {
-        let mut script = cmd("EVAL");
-        script
-            .arg(WRITE)
-            .arg(2)
-            .arg(&self.stream)
-            .arg(&self.lease)
-            .arg(op)
-            .arg(&self.history)
-            .arg(token);
-        script
+    pub(super) fn script(
+        &self,
+        script: &'static Script,
+        op: &str,
+        token: &str,
+    ) -> ScriptInvocation<'static> {
+        let mut call = script.key(&self.keys[..]);
+        call.arg(op).arg(&self.history).arg(token);
+        call
     }
 
     pub(super) async fn acquire(
@@ -177,13 +127,19 @@ impl RedisLog {
         conn: &mut MultiplexedConnection,
         token: &str,
         last: &Cursor,
-    ) -> redis::RedisResult<String> {
-        self.script("acquire", token)
+    ) -> redis::RedisResult<Progress> {
+        let (owner, floor, snapshot) = self
+            .script(&OPLOG, "acquire", token)
             .arg(TTL.as_millis() as u64)
             .arg(last.seq)
             .arg(&last.batch)
-            .query_async(conn)
-            .await
+            .invoke_async(conn)
+            .await?;
+        Ok(Progress {
+            owner,
+            floor,
+            snapshot,
+        })
     }
 
     pub(super) async fn renew(
@@ -191,10 +147,16 @@ impl RedisLog {
         conn: &mut MultiplexedConnection,
         token: &str,
     ) -> redis::RedisResult<()> {
-        self.script("renew", token)
+        let (tail, retained, snapshot) = self
+            .script(&OPLOG, "renew", token)
             .arg(TTL.as_millis() as u64)
-            .query_async(conn)
-            .await
+            .invoke_async(conn)
+            .await?;
+        let metrics = &crate::metric::REPLICATION;
+        metrics.tail.record(tail, &[]);
+        metrics.retained.record(retained, &[]);
+        metrics.snapshot.record(snapshot, &[]);
+        Ok(())
     }
 
     pub(super) async fn release(
@@ -202,7 +164,9 @@ impl RedisLog {
         conn: &mut MultiplexedConnection,
         token: &str,
     ) -> redis::RedisResult<()> {
-        self.script("release", token).query_async(conn).await
+        self.script(&OPLOG, "release", token)
+            .invoke_async(conn)
+            .await
     }
 
     pub(super) async fn append(
@@ -212,24 +176,23 @@ impl RedisLog {
         last: &Cursor,
         next: &Cursor,
         commands: &[Command],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let data = bincode::serde::encode_to_vec(commands, bincode::config::standard())?;
-        let mut script = self.script("append", token);
+        let mut script = self.script(&OPLOG, "append", token);
         script
             .arg(last.seq)
             .arg(&next.batch)
             .arg(data)
             .arg(&last.batch);
-        match script.query_async::<()>(conn).await {
+        Ok(match script.invoke_async(conn).await {
             // Reuse the exact batch UUID. The script first checks for a lost
             // acknowledgement, and never appends over an unexpected tail.
             Err(e) if e.is_io_error() || e.is_timeout() => {
                 *conn = self.connect().await?;
-                script.query_async::<()>(conn).await?;
+                script.invoke_async(conn).await?
             }
             result => result?,
-        }
-        Ok(())
+        })
     }
 
     pub(super) async fn read(
@@ -247,7 +210,7 @@ impl RedisLog {
             .arg("BLOCK")
             .arg(500)
             .arg("STREAMS")
-            .arg(&self.stream)
+            .arg(&self.keys[0])
             .arg(format!("{}-0", last.seq))
             .query_async(&mut reader)
             .await?;

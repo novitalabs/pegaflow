@@ -85,9 +85,9 @@ cargo run -p pegaflow-metaserver -- --help
 ### Experimental Redis HA
 
 Without HA options, the server keeps its in-memory write path and needs no Redis.
-For a short test, use a dedicated Redis 7 primary with no eviction. Allow Lua
-scripts, Streams, and string operations on the two keys `pf:{CLUSTER}:oplog`
-and `pf:{CLUSTER}:lease`. Use the primary endpoint, including after Redis
+Use a dedicated Redis 7 primary with no eviction. Grant MetaServer access to
+`pf:{CLUSTER}:*` for Lua scripts, Streams, hashes, strings, expiry, rename,
+persist, unlink, and server time. Use the primary endpoint, including after Redis
 failover. Keep credentials out of command lines by setting
 `PEGAFLOW_METASERVER_REDIS_URL` (also available as `--redis-url`).
 
@@ -106,7 +106,7 @@ meta=target/debug/pegaflow-metaserver
 
 Use the same node timeout, TTL and reclaim threshold on all replicas. Startup
 requires an existing, compatible log. Never reinitialize a lost history. Each
-replica replays from the beginning using its own cursor and may acquire the
+replica loads a baseline and replays its own log suffix and may acquire the
 three-second lease only at the log tail. The leader renews every second and
 stops serving before its local deadline. Route traffic to the replica with a
 successful `GET /ready`. When binding a wildcard address, set a reachable
@@ -135,8 +135,35 @@ a mismatched predecessor prevents promotion. Monitor
 `pegaflow_metaserver_oplog_append_duration_seconds` and
 `pegaflow_metaserver_oplog_applied_sequence` on each instance.
 
-**Limits**. The log grows without trimming or snapshots. Bound test duration
-and monitor Redis memory. Recovery assumes a single intact Redis history and
+#### Snapshots and replacement
+
+A standby pauses its apply loop to encode a consistent image, resumes replay
+and uploads 1 MiB chunks on another connection. The leader keeps serving.
+The first standby to claim the staging key wins. The staging key expires
+after 60 seconds of inactivity. Publication verifies the lease and upload ID,
+then atomically rotates the two generations. Only the log prefix strictly
+before the older anchor is trimmed. A new or far-behind replica validates
+the manifest, cursor and chunk checksums. It can fall back to the previous
+image or the full stream if still present. No local volume is required.
+
+Initialize with `--ha-snapshot-mib 256` (default) to snapshot after 256 MiB of
+new log data or five minutes of changes. Budget for three images, the stream,
+allocator overhead and operational headroom. Alert on sustained replay lag,
+missing standbys and rising `pegaflow_metaserver_oplog_estimated_bytes`.
+Compare `pegaflow_metaserver_oplog_applied_sequence` on each replica against
+the leader's `pegaflow_metaserver_oplog_tail_sequence` and check that
+`pegaflow_metaserver_snapshot_sequence` advances as the log grows.
+The estimate charges payload bytes plus 256 bytes per entry. It is not a
+Redis memory limit. At 16 times the configured interval the leader rejects
+mutations, including heartbeats, with `RESOURCE_EXHAUSTED`. Reads can lose
+visibility as sessions expire. Add a standby to resume snapshotting and
+free log budget. Never delete log entries manually.
+
+Add a replacement first, verify its sequence catches up, then send SIGTERM
+to the old instance. Keep at least one caught-up standby during maintenance.
+Use `/health` for liveness and `/ready` for leadership.
+
+**Limits**. Monitor Redis memory. Recovery assumes a single intact Redis history and
 synchronized clocks. A Redis failover that loses acknowledged writes or
 leases can lose metadata or allow overlapping leaders. Redis confirmation
 does not guarantee persistence or standby acknowledgement.
@@ -435,7 +462,7 @@ Graceful shutdown trigger.
 - **Multi-owner**: Multiple nodes can register the same block hash (e.g., after replication or shared prefill)
 - **Lifecycle sweep**: An inactive-node deletion or pending takeover triggers a block scan that removes owners with a missing node or a mismatched session. Superseded sessions are immediately hidden from queries and reconciled by the next sweep, even while the replacement session stays active.
 - **Concurrency**: DashMap uses shard-level locking for high-throughput concurrent access
-- **Persistence**: In-memory only (restart clears state)
+- **Persistence**: Standalone keeps state in memory. HA uses Redis snapshots and the operation log.
 
 ## Integration with PegaFlow Core
 

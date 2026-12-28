@@ -1,0 +1,199 @@
+//! One standby freezes a consistent cursor. Upload runs concurrently with
+//! replay, fenced by both the observed lease and a unique staging ID.
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use bincode::config::standard;
+use log::{info, warn};
+use redis::aio::MultiplexedConnection;
+use redis::{Script, cmd};
+use tokio::task::JoinSet;
+use tokio::time::sleep;
+use uuid::Uuid;
+
+use super::oplog::{Cursor, RedisLog};
+use crate::store::BlockHashStore;
+
+static SNAPSHOT: LazyLock<Script> = LazyLock::new(|| Script::new(include_str!("snapshot.lua")));
+const CHUNK: usize = 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct Builder {
+    checked: Option<Instant>,
+    upload: JoinSet<Result<()>>,
+}
+
+impl Builder {
+    pub(super) async fn tick(
+        &mut self,
+        log: &RedisLog,
+        conn: &mut MultiplexedConnection,
+        store: &Arc<BlockHashStore>,
+        owner: &str,
+        cursor: &Cursor,
+    ) -> Result<()> {
+        if self
+            .checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return Ok(());
+        }
+        self.checked = Some(Instant::now());
+        if let Some(done) = self.upload.try_join_next() {
+            done??;
+        }
+        if !self.upload.is_empty() || owner.is_empty() || cursor.seq == 1 {
+            return Ok(());
+        }
+        let id = Uuid::new_v4().to_string();
+        let claimed: bool = log
+            .script(&SNAPSHOT, "claim", owner)
+            .arg(&id)
+            .arg(cursor.seq)
+            .arg(&cursor.batch)
+            .invoke_async(conn)
+            .await?;
+        if !claimed {
+            return Ok(());
+        }
+
+        let start = Instant::now();
+        let store = store.clone();
+        let (send, mut image) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let bytes = store.freeze(|| send.is_closed());
+            let _ = send.send(bytes);
+        });
+        let data = loop {
+            tokio::select! {
+                image = &mut image => break image??,
+                _ = sleep(Duration::from_millis(200)) => {
+                    let lease: Option<String> = cmd("GET").arg(&log.keys[1]).query_async(conn).await?;
+                    if lease.as_deref() != Some(owner) {
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        info!(
+            "HA snapshot frozen at {} ({} bytes) in {:?}",
+            cursor.seq,
+            data.len(),
+            start.elapsed()
+        );
+        let (log, owner, cursor) = (log.clone(), owner.to_owned(), cursor.clone());
+        self.upload.spawn(async move {
+            let mut conn = log.connect().await?;
+            let mut checksums = Vec::new();
+            for (i, chunk) in data.chunks(CHUNK).enumerate() {
+                checksums.push(crc32fast::hash(chunk));
+                log.script(&SNAPSHOT, "chunk", &owner)
+                    .arg(&id)
+                    .arg(i)
+                    .arg(chunk)
+                    .invoke_async::<()>(&mut conn)
+                    .await?;
+                sleep(Duration::from_millis(8)).await;
+            }
+            let mut manifest = bincode::encode_to_vec(
+                (&log.history, cursor.seq, &cursor.batch, &checksums),
+                standard(),
+            )?;
+            manifest.extend_from_slice(&crc32fast::hash(&manifest).to_le_bytes());
+            log.script(&SNAPSHOT, "publish", &owner)
+                .arg(&id)
+                .arg(checksums.len())
+                .arg(manifest)
+                .invoke_async::<()>(&mut conn)
+                .await?;
+            info!(
+                "HA snapshot published at {} in {:?}",
+                cursor.seq,
+                start.elapsed()
+            );
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+async fn download(
+    log: &RedisLog,
+    conn: &mut MultiplexedConnection,
+    key: &str,
+    floor: u64,
+) -> Result<(Cursor, Vec<u8>)> {
+    let manifest: Option<Vec<u8>> = cmd("HGET")
+        .arg(key)
+        .arg("manifest")
+        .query_async(conn)
+        .await?;
+    let manifest = manifest.context("missing snapshot")?;
+    let (manifest, crc) = manifest.split_at(manifest.len().saturating_sub(4));
+    ensure!(
+        crc == crc32fast::hash(manifest).to_le_bytes(),
+        "invalid snapshot manifest"
+    );
+    let ((history, seq, batch, checksums), _): ((String, u64, String, Vec<u32>), _) =
+        bincode::decode_from_slice(manifest, standard())?;
+    ensure!(
+        history == log.history && seq >= floor && !checksums.is_empty(),
+        "invalid snapshot baseline"
+    );
+    let id = format!("{seq}-0");
+    let anchor: redis::streams::StreamRangeReply = cmd("XRANGE")
+        .arg(&log.keys[0])
+        .arg(&id)
+        .arg(&id)
+        .query_async(conn)
+        .await?;
+    ensure!(
+        anchor
+            .ids
+            .first()
+            .and_then(|e| e.get::<String>("batch"))
+            .as_ref()
+            == Some(&batch),
+        "snapshot cursor mismatch"
+    );
+    let mut data = Vec::with_capacity(checksums.len() * CHUNK);
+    for (i, checksum) in checksums.into_iter().enumerate() {
+        let bytes: Vec<u8> = cmd("HGET").arg(key).arg(i).query_async(conn).await?;
+        ensure!(
+            crc32fast::hash(&bytes) == checksum,
+            "invalid snapshot chunk {i}"
+        );
+        data.extend_from_slice(&bytes);
+    }
+    Ok((Cursor { seq, batch }, data))
+}
+
+pub(super) async fn restore(
+    log: &RedisLog,
+    conn: &mut MultiplexedConnection,
+    store: &Arc<BlockHashStore>,
+    floor: u64,
+) -> Result<Cursor> {
+    let start = Instant::now();
+    for key in &log.keys[4..] {
+        let (cursor, data) = match download(log, conn, key, floor).await {
+            Ok(image) => image,
+            Err(e) => {
+                warn!("Cannot read {key}: {e:#}");
+                continue;
+            }
+        };
+        let downloaded = start.elapsed();
+        let replica = store.clone();
+        tokio::task::spawn_blocking(move || replica.install(&data)).await??;
+        info!(
+            "HA snapshot installed at {}, download {downloaded:?}, total {:?}",
+            cursor.seq,
+            start.elapsed()
+        );
+        return Ok(cursor);
+    }
+    ensure!(floor == 1, "no usable HA baseline");
+    Ok(log.start())
+}
