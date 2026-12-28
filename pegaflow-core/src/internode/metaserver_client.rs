@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "rdma", unix))]
+mod ha_stress;
 mod leader;
 
 use std::collections::HashMap;

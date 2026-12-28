@@ -187,6 +187,40 @@ PEGAFLOW_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
   cargo test -p pegaflow-metaserver -- --include-ignored
 ```
 
+#### Manual failover and load test
+
+Run on a Linux CUDA/RDMA development host with an isolated Redis database.
+The test starts and terminates its own loopback MetaServers. It leaves the
+cluster keys in the test database for inspection. Allow memory for three
+replicas, Redis and the test process. Use the same binary and host for both
+modes. For CUDA 13, from the repository root, run
+
+```bash
+export PEGAFLOW_TEST_REDIS_URL=redis://127.0.0.1:6379/
+cargo build --locked --release -p pegaflow-metaserver
+export PEGAFLOW_TEST_METASERVER="$PWD/target/release/pegaflow-metaserver"
+export HA_KEYS=1000000 HA_SECONDS=30 HA_MIB=16
+for rounds in 0 30; do
+    HA_ROUNDS=$rounds cargo test --locked --release -p pegaflow-core \
+      --no-default-features --features cuda-13,rdma --lib metaserver_ha_stress \
+      -- --ignored --nocapture
+done
+```
+
+`HA_ROUNDS=0` runs standalone. Positive values run three replicas, pause
+and resume leaders, then kill the last leader. The driver sends 200 batches
+of 256 inserts per second, verifies visibility and removes them, and runs
+1,000 prefix queries per second. It checks the complete initial owner set
+and deletion after failover and after an empty-process restart. The
+unconfirmed updates sent throughout each outage are counted separately.
+A cold restart includes discovery, lease expiry and replay. Server logs
+report snapshot download and installation separately.
+
+Set `HA_DISCOVERY_URL` to exercise a separate read-only Redis account.
+The harness uses random cluster names. For 5 million keys, set
+`HA_KEYS=5000000 HA_MIB=64`. Keep the snapshot interval small enough for
+at least two snapshots during the run. The test requires a trimmed log.
+
 ### Decode backup
 
 With `--enable-decode-backup`, the MetaServer splits live nodes by role:

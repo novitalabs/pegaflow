@@ -19,7 +19,7 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(500);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Active {
-    addr: String,
+    pub(super) addr: String,
     pub(super) client: MetaServerClient<Channel>,
 }
 
