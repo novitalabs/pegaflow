@@ -109,8 +109,18 @@ requires an existing, compatible log. Never reinitialize a lost history. Each
 replica replays from the beginning using its own cursor and may acquire the
 three-second lease only at the log tail. The leader renews every second and
 stops serving before its local deadline. Route traffic to the replica with a
-successful `GET /ready`. Clients still use their configured endpoint. Existing
-connections to a standby receive gRPC `UNAVAILABLE` for service requests.
+successful `GET /ready`. When binding a wildcard address, set a reachable
+`--ha-advertise-addr http://meta-a:50056` per replica. The address and a fresh
+token share one lease. Standbys return `UNAVAILABLE` with an optional
+`x-pegaflow-leader` gRPC metadata hint. Only connect to trusted replicas.
+
+Configure PegaFlow Server with multiple stable entry points in the same cluster,
+e.g. `--metaserver-addr http://meta-a:50056,http://meta-b:50056,http://meta-c:50056`.
+A successful heartbeat publishes the connection for both reads and writes.
+Queries share a 100 ms budget including one retry. The background sender keeps
+the node ID across failover and allows up to five seconds per drain for discovery.
+Queue overflow, failed RPCs and timeouts can still drop updates. An ambiguous
+write is never automatically resent.
 Only the leader runs sweeps and accepts administrative writes.
 
 The leader groups up to 32 queued commands without a batching timer, targeting

@@ -20,7 +20,7 @@ internode/
   try_unregister
       |                                |
       v                                v
-  background MetaServer loop       lazy MetaServer gRPC client
+  background MetaServer loop       shared leader connection
       |                                |
       +--------------+-----------------+
                      |
@@ -56,6 +56,10 @@ task generates a local `node_id`, announces it with `HeartbeatNode`, and attache
 missing session, the task sends heartbeat again and continues with future queued
 updates. It does not backfill resident cache keys that were registered before
 the MetaServer lost state.
+
+For HA, supply comma-separated trusted seed URLs. A single heartbeat loop follows
+leader hints and publishes the channel for queries and the background sender.
+See the [HA setup](../../pegaflow-metaserver/README.md#experimental-redis-ha).
 
 ## Configuration
 

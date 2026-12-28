@@ -22,15 +22,15 @@ fn insert(id: Uuid) -> Change {
 
 #[tokio::test]
 async fn unpublished_expired_and_replaced_terms_cannot_serve() {
-    let (state, leader) = watch::channel(None);
+    let (state, leader) = watch::channel(Role::Standby(None));
     let meta = Metadata {
         store: Arc::new(BlockHashStore::new()),
         leader: Some(leader),
     };
     let (queue, mut requests) = mpsc::channel(1);
     for term in [
-        None,
-        Some(Leader {
+        Role::Standby(None),
+        Role::Primary(Leader {
             deadline: Instant::now(),
             queue: queue.clone(),
         }),
@@ -44,7 +44,7 @@ async fn unpublished_expired_and_replaced_terms_cannot_serve() {
         );
     }
     let term = |queue| {
-        Some(Leader {
+        Role::Primary(Leader {
             deadline: Instant::now() + TTL,
             queue,
         })
@@ -58,7 +58,7 @@ async fn unpublished_expired_and_replaced_terms_cannot_serve() {
     });
     assert_eq!(reply.unwrap_err().code(), Code::Unavailable);
     let result = meta.read(|| {
-        state.send_replace(None);
+        state.send_replace(Role::Standby(None));
         Ok(())
     });
     assert_eq!(result.unwrap_err().code(), Code::Unavailable);
@@ -100,8 +100,8 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
     let first = start.next();
     let second = first.next();
     let third = second.next();
-    assert!(log.acquire(&mut conn, "old", &start).await?);
-    assert!(!log.acquire(&mut conn, "new", &start).await?);
+    assert_eq!(log.acquire(&mut conn, "old", &start).await?, "old");
+    assert_ne!(log.acquire(&mut conn, "new", &start).await?, "new");
     let id = Uuid::new_v4();
     let registration = [Command::new(heartbeat(id)), Command::new(insert(id))];
     // Retrying the same batch after losing its response cannot double-append.
@@ -115,8 +115,8 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
             .is_err()
     );
     log.release(&mut conn, "old").await?;
-    assert!(!log.acquire(&mut conn, "new", &start).await?);
-    assert!(log.acquire(&mut conn, "new", &first).await?);
+    assert_ne!(log.acquire(&mut conn, "new", &start).await?, "new");
+    assert_eq!(log.acquire(&mut conn, "new", &first).await?, "new");
     assert!(log.renew(&mut conn, "old").await.is_err());
     assert!(log.release(&mut conn, "old").await.is_err());
     let clear = [Command::new(Change::Clear)];
@@ -160,7 +160,7 @@ async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
     let log = RedisLog::open(&url, &name, StoreConfig::default(), true).await?;
     let mut conn = log.connect().await?;
     let start = log.start();
-    assert!(log.acquire(&mut conn, "test", &start).await?);
+    assert_eq!(log.acquire(&mut conn, "test", &start).await?, "test");
 
     // An oversized single RPC forces three batches without relying on scheduling.
     let id = Uuid::new_v4();
@@ -213,7 +213,15 @@ async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
 #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
 async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Result<()> {
     let (url, name) = endpoint();
-    let open = |init| Metadata::open(Arc::new(BlockHashStore::new()), &url, &name, init);
+    let open = |init| {
+        Metadata::open(
+            Arc::new(BlockHashStore::new()),
+            &url,
+            &name,
+            init,
+            "http://meta:50056".into(),
+        )
+    };
     assert!(open(true).await?.is_none());
     let (a, task_a) = open(false).await?.unwrap();
     wait_for(|| a.ready()).await;
@@ -232,7 +240,12 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
         b.submit(Change::Clear).await.unwrap_err().code(),
         Code::Unavailable
     );
-    assert_eq!(c.read(|| Ok(())).unwrap_err().code(), Code::Unavailable);
+    let rejected = c.read(|| Ok(())).unwrap_err();
+    assert_eq!(rejected.code(), Code::Unavailable);
+    assert_eq!(
+        rejected.metadata().get(METASERVER_LEADER_HEADER).unwrap(),
+        "http://meta:50056"
+    );
     let reply = a
         .submit(Change::Remove {
             node: "a".into(),

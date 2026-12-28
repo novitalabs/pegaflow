@@ -34,7 +34,8 @@ if not first[1] or first[1][2][2] ~= history then
 end
 local owner = redis.call('GET', lease)
 if op == 'acquire' then
-    if owner or redis.call('XLEN', stream) > tonumber(ARGV[5]) then return 0 end
+    if owner then return owner end
+    if redis.call('XLEN', stream) > tonumber(ARGV[5]) then return '' end
     local info = redis.call('XINFO', 'STREAM', stream)
     local fields = {}
     for i=1,#info,2 do fields[info[i]] = info[i+1] end
@@ -46,7 +47,7 @@ if op == 'acquire' then
         return redis.error_reply('divergent log tail')
     end
     redis.call('SET', lease, token, 'PX', ARGV[4])
-    return 1
+    return token
 end
 if owner ~= token then return redis.error_reply('lease lost') end
 if op == 'renew' then return redis.call('PEXPIRE', lease, ARGV[4]) end
@@ -176,7 +177,7 @@ impl RedisLog {
         conn: &mut MultiplexedConnection,
         token: &str,
         last: &Cursor,
-    ) -> redis::RedisResult<bool> {
+    ) -> redis::RedisResult<String> {
         self.script("acquire", token)
             .arg(TTL.as_millis() as u64)
             .arg(last.seq)

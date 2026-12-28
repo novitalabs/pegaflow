@@ -162,7 +162,7 @@ pub struct Cli {
     #[arg(long, default_value_t = pegaflow_core::DEFAULT_RDMA_QPS_PER_PEER)]
     pub qps_per_peer: usize,
 
-    /// MetaServer address for cross-node block hash registration (e.g. http://127.0.0.1:50056).
+    /// Comma-separated MetaServer gRPC URLs (e.g. http://meta-a:50056,http://meta-b:50056).
     /// When set, sealed block hashes are automatically registered with the MetaServer.
     #[arg(long)]
     pub metaserver_addr: Option<String>,
@@ -558,6 +558,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
     };
 
+    if let Some(seeds) = &cli.metaserver_addr {
+        for addr in seeds.split(',').map(str::trim) {
+            let uri: tonic::codegen::http::Uri = addr.parse()?;
+            if uri.scheme_str() != Some("http") || uri.host().is_none() {
+                return Err(
+                    "expected --metaserver-addr http://host:port[,http://host:port...]".into(),
+                );
+            }
+        }
+    }
     let has_metaserver = cli.metaserver_addr.is_some();
     let has_nics = cli.nics.as_ref().is_some_and(|n| !n.is_empty());
 

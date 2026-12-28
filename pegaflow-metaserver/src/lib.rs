@@ -56,6 +56,10 @@ pub struct Cli {
     #[arg(long, requires = "redis_url")]
     pub ha_cluster: Option<String>,
 
+    /// gRPC URL reachable from PegaFlow servers. Defaults to http://<addr>.
+    #[arg(long, requires = "ha_cluster")]
+    pub ha_advertise_addr: Option<String>,
+
     /// Create an empty HA history once and exit.
     #[arg(long, requires = "ha_cluster")]
     pub ha_init: bool,
@@ -188,8 +192,21 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
 
     let (meta, replica) = match (&cli.redis_url, &cli.ha_cluster) {
         (Some(url), Some(cluster)) => {
+            let advertise = cli
+                .ha_advertise_addr
+                .clone()
+                .unwrap_or_else(|| format!("http://{}", cli.addr));
+            if !cli.ha_init {
+                if cli.addr.ip().is_unspecified() && cli.ha_advertise_addr.is_none() {
+                    return Err("set --ha-advertise-addr when binding a wildcard address".into());
+                }
+                let uri: tonic::codegen::http::Uri = advertise.parse()?;
+                if uri.scheme_str() != Some("http") || uri.host().is_none() {
+                    return Err("expected --ha-advertise-addr http://host:port".into());
+                }
+            }
             let Some((meta, task)) =
-                ha::Metadata::open(store.clone(), url, cluster, cli.ha_init).await?
+                ha::Metadata::open(store.clone(), url, cluster, cli.ha_init, advertise).await?
             else {
                 return Ok(());
             };
