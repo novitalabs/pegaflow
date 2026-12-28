@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tonic::transport::Server;
 
 const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 600;
@@ -115,7 +115,7 @@ fn init_metrics() -> Result<(SdkMeterProvider, Registry), Box<dyn Error>> {
 }
 
 /// Wait for OS termination signal (Ctrl+C or SIGTERM), then notify dependents.
-async fn shutdown_signal(notify: Arc<Notify>) {
+async fn shutdown_signal(shutdown: watch::Sender<bool>) {
     let ctrl_c = async {
         signal::ctrl_c()
             .await
@@ -142,7 +142,7 @@ async fn shutdown_signal(notify: Arc<Notify>) {
         }
     }
 
-    notify.notify_waiters();
+    shutdown.send_replace(true);
 }
 
 /// Run the MetaServer gRPC service
@@ -241,7 +241,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         planner
     });
 
-    // Drop all serving handles before waiting for replication to release the lease.
     let result = serve(cli, prometheus_registry, meta, backup).await;
     if let Some(task) = replica {
         task.await?;
@@ -260,14 +259,8 @@ async fn serve(
     meta: ha::Metadata,
     backup: Option<Arc<backup::BackupPlanner>>,
 ) -> Result<(), Box<dyn Error>> {
-    let shutdown = Arc::new(Notify::new());
-    let http = http_server::serve(
-        cli.http_addr,
-        prometheus_registry,
-        meta.clone(),
-        Arc::clone(&shutdown),
-    )
-    .await?;
+    let shutdown = meta.shutdown.clone();
+    let http = http_server::serve(cli.http_addr, prometheus_registry, meta.clone()).await?;
 
     let sweep = {
         let meta = meta.clone();
@@ -316,7 +309,7 @@ async fn serve(
     let result = server_future.await;
     sweep.abort();
     // Also wake the HTTP server if gRPC fails to bind.
-    shutdown.notify_one();
+    shutdown.send_replace(true);
     http.await?;
     result?;
     Ok(())

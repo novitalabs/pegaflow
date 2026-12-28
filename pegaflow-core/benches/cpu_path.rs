@@ -69,7 +69,7 @@ impl BenchFixture {
                 enable_lfu_admission: false,
                 hint_value_size_bytes: Some(bytes_per_block),
                 enable_numa_affinity: false,
-                metaserver_addr: enable_metaserver.then(|| FAKE_METASERVER_ADDR.to_string()),
+                metaserver: enable_metaserver.then(|| FAKE_METASERVER_ADDR.to_string().into()),
                 advertise_addr: enable_metaserver.then(|| ADVERTISE_ADDR.to_string()),
                 ..StorageConfig::default()
             },

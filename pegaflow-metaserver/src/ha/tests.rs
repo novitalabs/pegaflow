@@ -22,14 +22,15 @@ fn insert(id: Uuid) -> Change {
 
 #[tokio::test]
 async fn unpublished_expired_and_replaced_terms_cannot_serve() {
-    let (state, leader) = watch::channel(Role::Standby(None));
+    let (state, leader) = watch::channel(Role::Standby);
     let meta = Metadata {
         store: Arc::new(BlockHashStore::new()),
         leader: Some(leader),
+        shutdown: watch::channel(false).0,
     };
     let (queue, mut requests) = mpsc::channel(1);
     for term in [
-        Role::Standby(None),
+        Role::Standby,
         Role::Primary(Leader {
             deadline: Instant::now(),
             queue: queue.clone(),
@@ -58,10 +59,13 @@ async fn unpublished_expired_and_replaced_terms_cannot_serve() {
     });
     assert_eq!(reply.unwrap_err().code(), Code::Unavailable);
     let result = meta.read(|| {
-        state.send_replace(Role::Standby(None));
+        state.send_replace(Role::Standby);
         Ok(())
     });
     assert_eq!(result.unwrap_err().code(), Code::Unavailable);
+    assert!(meta.healthy());
+    drop(state);
+    assert!(!meta.healthy());
 }
 
 fn endpoint() -> (String, String) {
@@ -104,8 +108,18 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
     let first = start.next();
     let second = first.next();
     let third = second.next();
-    assert_eq!(log.acquire(&mut conn, "old", &start).await?.owner, "old");
-    assert_ne!(log.acquire(&mut conn, "new", &start).await?.owner, "new");
+    assert_eq!(
+        log.acquire(&mut conn, "old", &start, "http://test:50056")
+            .await?
+            .owner,
+        "old"
+    );
+    assert_ne!(
+        log.acquire(&mut conn, "new", &start, "http://test:50056")
+            .await?
+            .owner,
+        "new"
+    );
     let id = Uuid::new_v4();
     let registration = [Command::new(heartbeat(id)), Command::new(insert(id))];
     // Retrying the same batch after losing its response cannot double-append.
@@ -118,9 +132,31 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
             .await
             .is_err()
     );
+    redis::cmd("HSET")
+        .arg(&log.pending)
+        .arg("id")
+        .arg("orphan")
+        .query_async::<()>(&mut conn)
+        .await?;
     log.release(&mut conn, "old").await?;
-    assert_ne!(log.acquire(&mut conn, "new", &start).await?.owner, "new");
-    assert_eq!(log.acquire(&mut conn, "new", &first).await?.owner, "new");
+    assert_ne!(
+        log.acquire(&mut conn, "new", &start, "http://test:50056")
+            .await?
+            .owner,
+        "new"
+    );
+    assert_eq!(
+        log.acquire(&mut conn, "new", &first, "http://test:50056")
+            .await?
+            .owner,
+        "new"
+    );
+    assert!(
+        !redis::cmd("EXISTS")
+            .arg(&log.pending)
+            .query_async::<bool>(&mut conn)
+            .await?
+    );
     assert!(log.renew(&mut conn, "old").await.is_err());
     assert!(log.release(&mut conn, "old").await.is_err());
     let clear = [Command::new(Change::Clear)];
@@ -148,12 +184,20 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
         .query_async::<()>(&mut conn)
         .await?;
     assert!(log.read(&conn, &first).await.is_err());
-    assert!(log.acquire(&mut conn, "gap", &third).await.is_err());
+    assert!(
+        log.acquire(&mut conn, "gap", &third, "http://test:50056")
+            .await
+            .is_err()
+    );
     redis::cmd("DEL")
         .arg(stream)
         .query_async::<()>(&mut conn)
         .await?;
-    assert!(log.acquire(&mut conn, "empty", &start).await.is_err());
+    assert!(
+        log.acquire(&mut conn, "empty", &start, "http://test:50056")
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -164,7 +208,12 @@ async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
     let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(1 << 20)).await?;
     let mut conn = log.connect().await?;
     let start = log.start();
-    assert_eq!(log.acquire(&mut conn, "test", &start).await?.owner, "test");
+    assert_eq!(
+        log.acquire(&mut conn, "test", &start, "http://test:50056")
+            .await?
+            .owner,
+        "test"
+    );
 
     // An oversized single RPC forces three batches without relying on scheduling.
     let id = Uuid::new_v4();
@@ -246,10 +295,12 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
     );
     let rejected = c.read(|| Ok(())).unwrap_err();
     assert_eq!(rejected.code(), Code::Unavailable);
-    assert_eq!(
-        rejected.metadata().get(METASERVER_LEADER_HEADER).unwrap(),
-        "http://meta:50056"
-    );
+    let mut conn = redis::Client::open(url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let key = pegaflow_common::grpc::metaserver_leader_key(&name).unwrap();
+    let uri: String = redis::cmd("GET").arg(&key).query_async(&mut conn).await?;
+    assert_eq!(uri, "http://meta:50056");
     let reply = a
         .submit(Change::Remove {
             node: "a".into(),
@@ -259,8 +310,10 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
         })
         .await?;
     assert_eq!(reply.stats.removed_owners, 1);
-    drop(a);
+    // A draining HTTP/2 connection may still own a Metadata handle on SIGTERM.
+    a.shutdown.send_replace(true);
     task_a.await?;
+    assert!(!a.ready());
     timeout(TTL / 2, wait_for(|| b.ready() || c.ready())).await?;
     assert_ne!(b.ready(), c.ready());
     let (primary, secondary) = if b.ready() { (b, c) } else { (c, b) };
@@ -272,6 +325,12 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
     drop((primary, secondary));
     task_b.await?;
     task_c.await?;
+    assert!(
+        !redis::cmd("EXISTS")
+            .arg(key)
+            .query_async::<bool>(&mut conn)
+            .await?
+    );
     Ok(())
 }
 
@@ -288,7 +347,12 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
     let owner = "writer";
     let active = Arc::new(BlockHashStore::new());
     let mut cursor = start.clone();
-    assert_eq!(log.acquire(&mut conn, owner, &cursor).await?.owner, owner);
+    assert_eq!(
+        log.acquire(&mut conn, owner, &cursor, "http://test:50056")
+            .await?
+            .owner,
+        owner
+    );
     for (next, commands) in [
         (
             &first,
@@ -316,7 +380,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         builder.tick(&log, &mut conn, &active, owner, next).await?;
         timeout(Duration::from_secs(2), async {
             while log
-                .acquire(&mut conn, "observer", &start)
+                .acquire(&mut conn, "observer", &start, "http://test:50056")
                 .await
                 .unwrap()
                 .snapshot
@@ -328,7 +392,10 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         .await?;
     }
     log.renew(&mut conn, owner).await?;
-    let floor = log.acquire(&mut conn, "observer", &start).await?.floor;
+    let floor = log
+        .acquire(&mut conn, "observer", &start, "http://test:50056")
+        .await?
+        .floor;
     assert_eq!(floor, first.seq);
     let empty = Arc::new(BlockHashStore::new());
     assert_eq!(
@@ -337,14 +404,14 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
     );
     assert_eq!(empty.owner_count(), 1);
     let manifest: Vec<u8> = redis::cmd("HGET")
-        .arg(&log.keys[4])
+        .arg(&log.current)
         .arg("manifest")
         .query_async(&mut conn)
         .await?;
     let mut bad = manifest.clone();
     bad[40] ^= 1;
     redis::cmd("HSET")
-        .arg(&log.keys[4])
+        .arg(&log.current)
         .arg("manifest")
         .arg(bad)
         .query_async::<()>(&mut conn)
@@ -354,7 +421,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         first
     );
     redis::cmd("HSET")
-        .arg(&log.keys[4])
+        .arg(&log.current)
         .arg("manifest")
         .arg(manifest)
         .arg(0)
@@ -383,7 +450,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
     drop(cold);
     task.await?;
     redis::cmd("DEL")
-        .arg(&log.keys[5])
+        .arg(&log.previous)
         .query_async::<()>(&mut conn)
         .await?;
     assert!(
@@ -421,7 +488,7 @@ async fn log_budget_recovers_when_standby_joins() -> Result<()> {
     let mut conn = log.connect().await?;
     timeout(Duration::from_secs(6), async {
         while log
-            .acquire(&mut conn, "observer", &log.start())
+            .acquire(&mut conn, "observer", &log.start(), "http://test:50056")
             .await
             .unwrap()
             .floor

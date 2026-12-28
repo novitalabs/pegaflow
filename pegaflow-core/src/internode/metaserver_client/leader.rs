@@ -1,9 +1,9 @@
-//! Only a successful heartbeat publishes a channel. A standby address is a hint.
+//! A single heartbeat task discovers and validates the active channel.
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
 use log::{info, warn};
-use pegaflow_common::grpc::{GRPC_CLIENT_HTTP2_KEEPALIVE_INTERVAL, METASERVER_LEADER_HEADER};
+use pegaflow_common::grpc::{GRPC_CLIENT_HTTP2_KEEPALIVE_INTERVAL, metaserver_leader_key};
 use pegaflow_proto::proto::engine::{
     HeartbeatNodeRequest, HeartbeatNodeResponse, meta_server_client::MetaServerClient,
 };
@@ -55,31 +55,59 @@ impl Active {
     }
 }
 
-#[derive(Default)]
-struct Route {
-    active: Option<Arc<Active>>,
-    hint: Option<String>,
+#[derive(Clone)]
+pub enum MetaServerDiscovery {
+    Static(String),
+    Redis { client: redis::Client, key: String },
 }
 
-fn redirect(error: &Status) -> Option<String> {
-    error
-        .metadata()
-        .get(METASERVER_LEADER_HEADER)?
-        .to_str()
-        .ok()
-        .map(str::to_owned)
+impl From<String> for MetaServerDiscovery {
+    fn from(addr: String) -> Self {
+        Self::Static(addr)
+    }
+}
+
+impl MetaServerDiscovery {
+    pub fn redis(url: &str, cluster: &str) -> Result<Self, &'static str> {
+        let key = metaserver_leader_key(cluster)?;
+        if url.starts_with("rediss://") {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+        let client = redis::Client::open(url).map_err(|_| "invalid MetaServer Redis endpoint")?;
+        Ok(Self::Redis { client, key })
+    }
+
+    async fn resolve(&self) -> Result<String, Status> {
+        match self {
+            Self::Static(addr) => Ok(addr.clone()),
+            Self::Redis { client, key } => {
+                let lookup = async {
+                    let mut conn = client.get_multiplexed_async_connection().await?;
+                    redis::cmd("GET")
+                        .arg(key)
+                        .query_async::<Option<String>>(&mut conn)
+                        .await
+                };
+                timeout(HEARTBEAT_TIMEOUT, lookup)
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("leader lookup timed out"))?
+                    .map_err(|_| Status::unavailable("Redis leader lookup failed"))?
+                    .ok_or_else(|| Status::unavailable("no MetaServer leader"))
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
-pub(super) struct LeaderChannel(watch::Sender<Route>);
+pub(super) struct LeaderChannel(watch::Sender<Option<Arc<Active>>>);
 
 impl LeaderChannel {
     pub(super) fn new() -> Self {
-        Self(watch::channel(Route::default()).0)
+        Self(watch::channel(None).0)
     }
 
     pub(super) fn current(&self) -> Option<Arc<Active>> {
-        self.0.borrow().active.clone()
+        self.0.borrow().clone()
     }
 
     pub(super) async fn wait(&self) -> Arc<Active> {
@@ -88,7 +116,7 @@ impl LeaderChannel {
         }
         let mut changed = self.0.subscribe();
         loop {
-            if let Some(active) = changed.borrow_and_update().active.clone() {
+            if let Some(active) = changed.borrow_and_update().clone() {
                 return active;
             }
             // This future holds the sender alive.
@@ -97,11 +125,10 @@ impl LeaderChannel {
     }
 
     // Coalesce failures and ignore late responses from a previous connection.
-    fn reset(&self, active: &Arc<Active>, error: &Status) {
+    fn reset(&self, active: &Arc<Active>) {
         self.0.send_if_modified(|slot| {
-            if slot.active.as_ref().is_some_and(|c| Arc::ptr_eq(c, active)) {
-                slot.active = None;
-                slot.hint = redirect(error);
+            if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, active)) {
+                *slot = None;
                 return true;
             }
             false
@@ -121,10 +148,10 @@ impl LeaderChannel {
             match e.code() {
                 Code::FailedPrecondition => {
                     core_metrics().metaserver_session_resets.add(1, &[]);
-                    self.reset(active, e);
+                    self.reset(active);
                 }
                 Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown => {
-                    self.reset(active, e);
+                    self.reset(active);
                 }
                 _ => {}
             }
@@ -149,42 +176,20 @@ impl LeaderChannel {
 
     pub(super) async fn run(
         &self,
-        seeds: &str,
+        discovery: MetaServerDiscovery,
         node: &str,
         node_id: &str,
         backup: &BackupReporter,
     ) {
-        let seeds: Vec<_> = seeds.split(',').map(str::trim).collect();
-        let mut index = 0;
-        let mut hint: Option<String> = None;
         let mut changed = self.0.subscribe();
         let mut failed = 0usize;
         loop {
             let previous = self.current();
-            if previous.is_none() {
-                // Consume a redirect once. changed() may already have marked it seen.
-                self.0.send_if_modified(|route| {
-                    if let Some(next) = route.hint.take() {
-                        hint = Some(next);
-                    }
-                    false
-                });
-            }
-            let redirected = previous.is_none() && hint.is_some();
-            let addr: &str = if let Some(current) = &previous {
-                &current.addr
-            } else if let Some(ref addr) = hint {
-                addr
-            } else {
-                let seed = seeds[index];
-                index = (index + 1) % seeds.len();
-                seed
-            };
             let sent = Instant::now();
             let result = async {
                 let active = match &previous {
                     Some(current) => current.clone(),
-                    None => Arc::new(Active::new(addr)?),
+                    None => Arc::new(Active::new(&discovery.resolve().await?)?),
                 };
                 let backup_candidates = backup.candidates();
                 backup
@@ -203,19 +208,15 @@ impl LeaderChannel {
             .await;
             match result {
                 Ok((active, response)) => {
-                    hint = None;
                     failed = 0;
                     if previous.is_none() {
                         info!(
                             "MetaServer heartbeat established at {} for {node_id}",
                             active.addr
                         );
-                        self.0.send_replace(Route {
-                            active: Some(active),
-                            hint: None,
-                        });
+                        self.0.send_replace(Some(active));
                     }
-                    if changed.borrow_and_update().active.is_none() {
+                    if changed.borrow_and_update().is_none() {
                         continue;
                     }
                     backup.apply(&response);
@@ -235,25 +236,19 @@ impl LeaderChannel {
                 Err(err) => {
                     core_metrics().metaserver_heartbeat_failures.add(1, &[]);
                     if failed == 0 {
-                        warn!("MetaServer heartbeat failed at {addr}: {err}");
+                        warn!("MetaServer discovery or heartbeat failed: {err}");
                     }
-                    if let Some(active) = &previous {
-                        self.reset(active, &err);
+                    // Backpressure tells us the leader is reachable. Preserve
+                    // its read path while backing off the next heartbeat.
+                    if let Some(active) = &previous
+                        && err.code() != Code::ResourceExhausted
+                    {
+                        self.reset(active);
                         continue;
                     }
-                    // Follow at most one redirect per seed, even when hints are stale.
-                    hint = if redirected {
-                        None
-                    } else {
-                        redirect(&err).filter(|uri| uri != addr)
-                    };
-                    if hint.is_none() {
-                        failed += 1;
-                        if failed.is_multiple_of(seeds.len()) {
-                            let ms = 100u64 << (failed / seeds.len() - 1).min(3);
-                            sleep(Duration::from_millis(ms + rand::random_range(0..50))).await;
-                        }
-                    }
+                    let ms = 100u64 << failed.min(2);
+                    failed += 1;
+                    sleep(Duration::from_millis(ms + rand::random_range(0..50))).await;
                 }
             }
         }

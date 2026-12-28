@@ -329,7 +329,7 @@ async fn p2p_rdma_remote_fetch_roundtrip() {
 
     // ── 2. Create Engine A (source of blocks) ──
     let config_a = StorageConfig {
-        metaserver_addr: Some(format!("http://127.0.0.1:{meta_port}")),
+        metaserver: Some(format!("http://127.0.0.1:{meta_port}").into()),
         advertise_addr: Some(format!("127.0.0.1:{port_a}")),
         rdma_nic_names: Some(vec![ib_device()]),
         ..StorageConfig::default()
@@ -409,7 +409,7 @@ async fn p2p_rdma_remote_fetch_roundtrip() {
     // ── 7. Create Engine B (fetcher) ──
     let port_b = get_free_port();
     let config_b = StorageConfig {
-        metaserver_addr: Some(format!("http://127.0.0.1:{meta_port}")),
+        metaserver: Some(format!("http://127.0.0.1:{meta_port}").into()),
         advertise_addr: Some(format!("127.0.0.1:{port_b}")),
         rdma_nic_names: Some(vec![ib_device()]),
         ..StorageConfig::default()

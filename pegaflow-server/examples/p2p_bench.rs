@@ -489,7 +489,7 @@ async fn run_holder(cli: &Cli, shape: &Shape, pool_bytes: usize) {
     });
 
     let config = StorageConfig {
-        metaserver_addr: Some(format!("http://127.0.0.1:{}", cli.meta_port)),
+        metaserver: Some(format!("http://127.0.0.1:{}", cli.meta_port).into()),
         advertise_addr: Some(format!("{}:{}", cli.advertise_ip, cli.port)),
         rdma_nic_names: nic_config(cli),
         max_prefetch_blocks: shape.blocks + 100,
@@ -598,7 +598,7 @@ async fn run_requester(cli: &Cli, shape: &Shape, pool_bytes: usize) {
         .as_deref()
         .expect("--holder-ip is required for the requester");
     let config = StorageConfig {
-        metaserver_addr: Some(format!("http://{holder_ip}:{}", cli.meta_port)),
+        metaserver: Some(format!("http://{holder_ip}:{}", cli.meta_port).into()),
         advertise_addr: Some(format!("{}:{}", cli.advertise_ip, cli.port)),
         rdma_nic_names: nic_config(cli),
         max_prefetch_blocks: shape.blocks + 100,

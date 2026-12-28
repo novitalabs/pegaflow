@@ -33,6 +33,8 @@ futures.workspace = true
 parking_lot.workspace = true
 fastrace = { workspace = true, optional = true }
 tonic.workspace = true
+redis.workspace = true
+rustls.workspace = true
 dashmap.workspace = true
 smallvec.workspace = true
 pegaflow-proto = { path = "../pegaflow-proto" }

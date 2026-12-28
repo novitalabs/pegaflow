@@ -57,9 +57,10 @@ missing session, the task sends heartbeat again and continues with future queued
 updates. It does not backfill resident cache keys that were registered before
 the MetaServer lost state.
 
-For HA, supply comma-separated trusted seed URLs. A single heartbeat loop follows
-leader hints and publishes the channel for queries and the background sender.
-See the [HA setup](../../pegaflow-metaserver/README.md#experimental-redis-ha).
+For HA, set `--metaserver-cluster` and `PEGAFLOW_METASERVER_REDIS_URL`.
+One heartbeat loop reads the leader address from Redis on startup or failure
+and shares the verified channel with queries and the background sender.
+See the [HA setup](../../../pegaflow-metaserver/README.md#experimental-redis-ha).
 
 ## Configuration
 
@@ -72,5 +73,5 @@ pegaflow-server \
   --metaserver-addr http://127.0.0.1:50056
 ```
 
-When `--metaserver-addr` is not set, registration is disabled (`None`) and the write path
+Without a standalone address or HA discovery, registration is disabled (`None`) and the write path
 skips the registration step with zero overhead.

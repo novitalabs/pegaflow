@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use self::leader::LeaderChannel;
+pub use self::leader::MetaServerDiscovery;
 use log::{debug, error, info, warn};
 use pegaflow_proto::proto::engine::{
     BackupCandidates, HeartbeatNodeResponse, InsertBlockHashesRequest, RemoveBlockHashesRequest,
@@ -194,16 +195,16 @@ impl BackupReporter {
 }
 
 pub struct MetaServerClientConfig {
-    pub metaserver_addr: String,
+    pub discovery: MetaServerDiscovery,
     pub advertise_addr: String,
     pub queue_depth: usize,
     pub backup_max_candidates: usize,
 }
 
 impl MetaServerClientConfig {
-    pub fn new(metaserver_addr: String, advertise_addr: String) -> Self {
+    pub fn new(discovery: impl Into<MetaServerDiscovery>, advertise_addr: String) -> Self {
         Self {
-            metaserver_addr,
+            discovery: discovery.into(),
             advertise_addr,
             queue_depth: DEFAULT_METASERVER_QUEUE_DEPTH,
             backup_max_candidates: DEFAULT_BACKUP_MAX_CANDIDATES,
@@ -290,7 +291,7 @@ impl MetaServerClient {
         tokio::spawn(registration_loop(
             rx,
             stop.clone(),
-            config.metaserver_addr.clone(),
+            config.discovery,
             leader.clone(),
             config.advertise_addr.clone(),
             node_id.clone(),
@@ -302,8 +303,8 @@ impl MetaServerClient {
         ));
 
         info!(
-            "MetaServer client started (queue_depth={}, addr={})",
-            config.queue_depth, config.metaserver_addr
+            "MetaServer client started (queue_depth={})",
+            config.queue_depth
         );
 
         #[cfg(not(feature = "rdma"))]
@@ -602,7 +603,7 @@ impl MetaServerClient {
 async fn registration_loop(
     mut rx: mpsc::Receiver<MetaServerCommand>,
     shutdown: Arc<Notify>,
-    seeds: String,
+    discovery: MetaServerDiscovery,
     leader: LeaderChannel,
     advertise_addr: String,
     node_id: String,
@@ -619,7 +620,7 @@ async fn registration_loop(
             .is_ok()
     };
     let unregister = tokio::select! {
-        _ = leader.run(&seeds, &advertise_addr, &node_id, &backup) => return,
+        _ = leader.run(discovery, &advertise_addr, &node_id, &backup) => return,
         ready = writes => ready,
     };
     if unregister && let Some(active) = leader.current() {
@@ -658,7 +659,10 @@ async fn send_batches(
         // Drain all pending commands with per-hash last-write-wins semantics.
         // The final insert origin and resident generation must survive batching;
         // grouping by reclaim-hint policy before netting loses that ordering.
-        for cmd in std::iter::once(cmd).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+        let pending = rx.len();
+        for cmd in
+            std::iter::once(cmd).chain(std::iter::from_fn(|| rx.try_recv().ok()).take(pending))
+        {
             match cmd {
                 MetaServerCommand::Insert {
                     batch,
@@ -858,7 +862,7 @@ mod tests {
     #[derive(Default)]
     struct FakeMetaServerState {
         heartbeat_count: AtomicUsize,
-        redirect: Mutex<Option<String>>,
+        unavailable: AtomicBool,
         session: Mutex<String>,
         insert_count: AtomicUsize,
         remove_count: AtomicUsize,
@@ -887,13 +891,8 @@ mod tests {
             &self,
             request: Request<HeartbeatNodeRequest>,
         ) -> Result<Response<HeartbeatNodeResponse>, Status> {
-            if let Some(leader) = self.state.redirect.lock().unwrap().as_ref() {
-                let mut err = Status::unavailable("standby");
-                err.metadata_mut().insert(
-                    pegaflow_common::grpc::METASERVER_LEADER_HEADER,
-                    leader.parse().unwrap(),
-                );
-                return Err(err);
+            if self.state.unavailable.load(Ordering::SeqCst) {
+                return Err(Status::unavailable("standby"));
             }
             *self.state.session.lock().unwrap() = request.into_inner().node_id;
             self.state.heartbeat_count.fetch_add(1, Ordering::SeqCst);
@@ -984,13 +983,8 @@ mod tests {
             &self,
             request: Request<QueryPrefixBlocksRequest>,
         ) -> Result<Response<QueryPrefixBlocksResponse>, Status> {
-            if let Some(target) = self.state.redirect.lock().unwrap().as_ref() {
-                let mut err = Status::unavailable("standby");
-                err.metadata_mut().insert(
-                    pegaflow_common::grpc::METASERVER_LEADER_HEADER,
-                    target.parse().unwrap(),
-                );
-                return Err(err);
+            if self.state.unavailable.load(Ordering::SeqCst) {
+                return Err(Status::unavailable("standby"));
             }
             self.state
                 .query_requests
@@ -1087,23 +1081,51 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[tokio::test]
-    async fn standby_redirect_changes_both_paths_and_preserves_session() {
-        let (addr_a, a, stop_a) = start_fake_metaserver().await;
+    #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
+    async fn redis_discovery_caches_channels_and_preserves_session() {
+        let (addr_a, a, _stop_a) = start_fake_metaserver().await;
         let (addr_b, b, _stop_b) = start_fake_metaserver().await;
-        let (addr_c, c, _stop_c) = start_fake_metaserver().await;
-        // B is only discoverable via C.
-        *c.redirect.lock().unwrap() = Some(addr_b);
+        let url = std::env::var("PEGAFLOW_TEST_REDIS_URL").unwrap();
+        let cluster = Uuid::new_v4().to_string();
+        let discovery = MetaServerDiscovery::redis(&url, &cluster).unwrap();
+        let key = pegaflow_common::grpc::metaserver_leader_key(&cluster).unwrap();
+        let conn = redis::Client::open(url)
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let publish = |addr: String| {
+            let mut conn = conn.clone();
+            let key = key.clone();
+            async move {
+                redis::cmd("SET")
+                    .arg(key)
+                    .arg(addr)
+                    .arg("EX")
+                    .arg(15)
+                    .query_async::<()>(&mut conn)
+                    .await
+                    .unwrap();
+            }
+        };
+        publish(addr_a).await;
         let client = MetaServerClient::new(
-            MetaServerClientConfig::new(format!("{addr_a},{addr_c}"), "node-a:50055".into()),
+            MetaServerClientConfig::new(discovery, "node-a:50055".into()),
             Weak::new(),
         );
+        tokio::time::timeout(Duration::from_secs(3), client.leader.wait())
+            .await
+            .unwrap();
+        publish(addr_b).await;
         client
             .query_plan("ns", &[vec![1]], "node-a", false)
             .await
             .unwrap();
+        assert_eq!(a.query_requests.lock().unwrap().len(), 1);
+        assert_eq!(b.heartbeat_count.load(Ordering::SeqCst), 0);
         let old = client.leader.current().unwrap();
         let session = a.session.lock().unwrap().clone();
-        stop_a.send(()).unwrap();
+        a.unavailable.store(true, Ordering::SeqCst);
         // The query alone must wake discovery, even before the next heartbeat.
         let _ = client.query_plan("ns", &[vec![1]], "node-a", false).await;
         let new = tokio::time::timeout(Duration::from_millis(900), async {
@@ -1134,14 +1156,6 @@ mod tests {
             .unwrap();
         assert_eq!(b.insert_count.load(Ordering::SeqCst), 1);
         assert!(!b.query_requests.lock().unwrap().is_empty());
-        // Only B can tell the client about D after both seeds disappear.
-        let (addr_d, d, _stop_d) = start_fake_metaserver().await;
-        _stop_c.send(()).unwrap();
-        *b.redirect.lock().unwrap() = Some(addr_d);
-        let _ = client.query_plan("ns", &[vec![1]], "node-a", false).await;
-        client.try_register_namespace("ns".into(), vec![vec![2]]);
-        client.flush().await;
-        assert_eq!(d.insert_count.load(Ordering::SeqCst), 1);
         client.shutdown().await;
     }
 
@@ -1499,7 +1513,7 @@ mod tests {
         let loop_task = tokio::spawn(registration_loop(
             rx,
             Arc::default(),
-            addr,
+            addr.into(),
             LeaderChannel::new(),
             "node-a:50055".to_string(),
             Uuid::new_v4().to_string(),

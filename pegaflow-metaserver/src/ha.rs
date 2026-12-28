@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use log::{error, info, warn};
-use pegaflow_common::grpc::METASERVER_LEADER_HEADER;
 use redis::aio::MultiplexedConnection;
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::Status;
@@ -46,7 +45,7 @@ struct Leader {
 }
 
 enum Role {
-    Standby(Option<tonic::metadata::AsciiMetadataValue>),
+    Standby,
     Primary(Leader),
 }
 
@@ -54,6 +53,7 @@ enum Role {
 pub(crate) struct Metadata {
     pub(crate) store: Arc<BlockHashStore>,
     leader: Option<watch::Receiver<Role>>,
+    pub(crate) shutdown: watch::Sender<bool>,
 }
 
 fn unavailable() -> Status {
@@ -74,6 +74,7 @@ impl Metadata {
         Self {
             store,
             leader: None,
+            shutdown: watch::channel(false).0,
         }
     }
 
@@ -89,16 +90,18 @@ impl Metadata {
             info!("Initialized HA history for {cluster}");
             return Ok(None);
         }
-        let (tx, rx) = watch::channel(Role::Standby(None));
+        let (tx, rx) = watch::channel(Role::Standby);
+        let (shutdown, stop) = watch::channel(false);
         let replica = store.clone();
         let task = tokio::spawn(async move {
-            if let Err(e) = replicate(log, replica, tx, advertise).await {
+            if let Err(e) = replicate(log, replica, Replica { role: tx, stop }, advertise).await {
                 error!("Replication stopped: {e:#}");
             }
         });
         let meta = Self {
             store,
             leader: Some(rx),
+            shutdown,
         };
         Ok(Some((meta, task)))
     }
@@ -111,14 +114,14 @@ impl Metadata {
             Role::Primary(l) if Instant::now() < l.deadline && !l.queue.is_closed() => {
                 Ok(Some(l.queue.clone()))
             }
-            Role::Standby(Some(addr)) => {
-                let mut err = unavailable();
-                err.metadata_mut()
-                    .insert(METASERVER_LEADER_HEADER, addr.clone());
-                Err(err)
-            }
             _ => Err(unavailable()),
         }
+    }
+
+    pub(crate) fn healthy(&self) -> bool {
+        self.leader
+            .as_ref()
+            .is_none_or(|state| state.has_changed().is_ok())
     }
 
     pub(crate) fn ready(&self) -> bool {
@@ -172,17 +175,28 @@ impl Metadata {
     }
 }
 
+struct Replica {
+    role: watch::Sender<Role>,
+    stop: watch::Receiver<bool>,
+}
+
+impl Replica {
+    fn stopping(&self) -> bool {
+        *self.stop.borrow() || self.role.is_closed()
+    }
+}
+
 async fn replicate(
     log: RedisLog,
     store: Arc<BlockHashStore>,
-    state: watch::Sender<Role>,
+    mut state: Replica,
     advertise: String,
 ) -> Result<()> {
     let mut applied = log.start();
     REPLICATION.applied.record(applied.seq, &[]);
-    while !state.is_closed() {
-        let result = follow(&log, &store, &state, &mut applied, &advertise).await;
-        state.send_replace(Role::Standby(None));
+    while !state.stopping() {
+        let result = follow(&log, &store, &mut state, &mut applied, &advertise).await;
+        state.role.send_replace(Role::Standby);
         if let Err(e) = result {
             // Never resume from a cursor that may cover a partial apply.
             if e.is::<tokio::task::JoinError>() {
@@ -198,21 +212,20 @@ async fn replicate(
 async fn follow(
     log: &RedisLog,
     store: &Arc<BlockHashStore>,
-    state: &watch::Sender<Role>,
+    state: &mut Replica,
     applied: &mut Cursor,
     advertise: &str,
 ) -> Result<()> {
     let mut conn = log.connect().await?;
-    let token = format!("{} {advertise}", Uuid::new_v4());
-    let mut previous = String::new();
+    let token = Uuid::new_v4().to_string();
     let mut builder = snapshot::Builder::default();
-    while !state.is_closed() {
+    while !state.stopping() {
         let sent = Instant::now();
         let oplog::Progress {
             owner,
             floor,
             snapshot,
-        } = log.acquire(&mut conn, &token, applied).await?;
+        } = log.acquire(&mut conn, &token, applied, advertise).await?;
         if owner == token {
             let deadline = sent + TTL - LEASE_MARGIN;
             let result = lead(log, store, state, applied, &token, deadline).await;
@@ -222,11 +235,6 @@ async fn follow(
             }
             return result;
         }
-        if previous != owner {
-            let hint = owner.split_once(' ').and_then(|(_, uri)| uri.parse().ok());
-            state.send_replace(Role::Standby(hint));
-            previous = owner;
-        }
         if applied.seq < floor || (applied.seq == 1 && snapshot > 1) {
             *applied = snapshot::restore(log, &mut conn, store, floor).await?;
             REPLICATION.applied.record(applied.seq, &[]);
@@ -234,10 +242,7 @@ async fn follow(
                 continue;
             }
         }
-        if let Err(e) = builder
-            .tick(log, &mut conn, store, &previous, applied)
-            .await
-        {
+        if let Err(e) = builder.tick(log, &mut conn, store, &owner, applied).await {
             warn!("HA snapshot failed: {e:#}");
         }
         let batches = log.read(&conn, applied).await?;
@@ -264,7 +269,7 @@ async fn follow(
 async fn lead(
     log: &RedisLog,
     store: &Arc<BlockHashStore>,
-    state: &watch::Sender<Role>,
+    state: &mut Replica,
     applied: &mut Cursor,
     token: &str,
     deadline: Instant,
@@ -272,18 +277,20 @@ async fn lead(
     let mut control = log.connect().await?;
     let writer = log.connect().await?;
     ensure!(
-        Instant::now() < deadline,
-        "lease expired during acquisition"
+        !state.stopping() && Instant::now() < deadline,
+        "lease no longer needed or expired during acquisition"
     );
     let (queue, requests) = mpsc::channel(128);
     let (committed, rx) = mpsc::channel(1);
     let replica = store.clone();
     let cursor = applied.clone();
     let apply = tokio::task::spawn_blocking(move || apply_loop(replica, rx, cursor));
-    state.send_replace(Role::Primary(Leader { deadline, queue }));
+    state
+        .role
+        .send_replace(Role::Primary(Leader { deadline, queue }));
     info!("HA leader ready at batch {}", applied.seq);
     let result = tokio::select! {
-        _ = state.closed() => Ok(()),
+        _ = state.stop.changed() => Ok(()),
         result = commit_loop(log, writer, token, applied.clone(), requests, committed) => result,
         result = async {
             let mut until = deadline;
@@ -294,13 +301,13 @@ async fn lead(
                 log.renew(&mut control, token).await?;
                 ensure!(Instant::now() < until, "late lease renewal");
                 until = sent + TTL - LEASE_MARGIN;
-                state.send_modify(|l| {
+                state.role.send_modify(|l| {
                     if let Role::Primary(leader) = l { leader.deadline = until; }
                 });
             }
         } => result,
     };
-    state.send_replace(Role::Standby(None));
+    state.role.send_replace(Role::Standby);
     // Cancelling the commit future closes the channel. Drain confirmed work,
     // then XREAD from the applied cursor, including any ambiguous last append.
     *applied = apply.await?;

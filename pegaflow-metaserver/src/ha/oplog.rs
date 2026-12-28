@@ -42,7 +42,13 @@ impl Cursor {
 #[derive(Clone)]
 pub(super) struct RedisLog {
     client: Client,
-    pub(super) keys: [String; 6],
+    pub(super) stream: String,
+    pub(super) lease: String,
+    meta: String,
+    pub(super) pending: String,
+    pub(super) current: String,
+    pub(super) previous: String,
+    leader: String,
     pub(super) history: String,
 }
 
@@ -53,17 +59,21 @@ impl RedisLog {
         config: StoreConfig,
         init: Option<u64>,
     ) -> Result<Self> {
-        ensure!(
-            !cluster.is_empty() && !cluster.contains(['{', '}']),
-            "invalid HA cluster name"
-        );
+        let leader =
+            pegaflow_common::grpc::metaserver_leader_key(cluster).map_err(anyhow::Error::msg)?;
+        let key = |suffix| format!("pf:{{{cluster}}}:{suffix}");
         if url.starts_with("rediss://") {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         let mut log = Self {
             client: Client::open(url).map_err(|_| anyhow::anyhow!("invalid Redis endpoint"))?,
-            keys: ["oplog", "lease", "meta", "pending", "current", "previous"]
-                .map(|key| format!("pf:{{{cluster}}}:{key}")),
+            stream: key("oplog"),
+            lease: key("lease"),
+            meta: key("meta"),
+            pending: key("pending"),
+            current: key("current"),
+            previous: key("previous"),
+            leader,
             history: Uuid::new_v4().to_string(),
         };
         let mut conn = log.connect().await?;
@@ -81,7 +91,7 @@ impl RedisLog {
                 .await?;
         }
         let (history, stored): (Option<String>, Option<String>) = cmd("HMGET")
-            .arg(&log.keys[2])
+            .arg(&log.meta)
             .arg("history")
             .arg("format")
             .query_async(&mut conn)
@@ -117,7 +127,16 @@ impl RedisLog {
         op: &str,
         token: &str,
     ) -> ScriptInvocation<'static> {
-        let mut call = script.key(&self.keys[..]);
+        // Positional KEYS shared by the log and snapshot scripts.
+        let mut call = script.key((
+            &self.stream,
+            &self.lease,
+            &self.meta,
+            &self.pending,
+            &self.current,
+            &self.previous,
+            &self.leader,
+        ));
         call.arg(op).arg(&self.history).arg(token);
         call
     }
@@ -127,12 +146,14 @@ impl RedisLog {
         conn: &mut MultiplexedConnection,
         token: &str,
         last: &Cursor,
+        advertise: &str,
     ) -> redis::RedisResult<Progress> {
         let (owner, floor, snapshot) = self
             .script(&OPLOG, "acquire", token)
             .arg(TTL.as_millis() as u64)
             .arg(last.seq)
             .arg(&last.batch)
+            .arg(advertise)
             .invoke_async(conn)
             .await?;
         Ok(Progress {
@@ -210,7 +231,7 @@ impl RedisLog {
             .arg("BLOCK")
             .arg(500)
             .arg("STREAMS")
-            .arg(&self.keys[0])
+            .arg(&self.stream)
             .arg(format!("{}-0", last.seq))
             .query_async(&mut reader)
             .await?;

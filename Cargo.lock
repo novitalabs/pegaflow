@@ -1960,6 +1960,8 @@ dependencies = [
  "pegaflow-proto",
  "pegaflow-transfer",
  "rand 0.10.0",
+ "redis",
+ "rustls",
  "shared_memory",
  "smallvec",
  "tempfile",

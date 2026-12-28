@@ -45,6 +45,16 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
+fn parse_metaserver_addr(value: &str) -> Result<String, &'static str> {
+    let uri = value
+        .parse::<tonic::codegen::http::Uri>()
+        .map_err(|_| "invalid MetaServer URL")?;
+    if value.contains(',') || uri.scheme_str() != Some("http") || uri.host().is_none() {
+        return Err("expected a single http://host:port");
+    }
+    Ok(value.into())
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pega-engine-server",
@@ -162,10 +172,22 @@ pub struct Cli {
     #[arg(long, default_value_t = pegaflow_core::DEFAULT_RDMA_QPS_PER_PEER)]
     pub qps_per_peer: usize,
 
-    /// Comma-separated MetaServer gRPC URLs (e.g. http://meta-a:50056,http://meta-b:50056).
-    /// When set, sealed block hashes are automatically registered with the MetaServer.
-    #[arg(long)]
+    /// Standalone MetaServer gRPC URL (e.g. http://meta:50056).
+    #[arg(long, conflicts_with = "metaserver_redis_url", value_parser = parse_metaserver_addr)]
     pub metaserver_addr: Option<String>,
+
+    /// Redis primary endpoint for read-only MetaServer leader discovery.
+    #[arg(
+        long,
+        env = "PEGAFLOW_METASERVER_REDIS_URL",
+        hide_env_values = true,
+        requires = "metaserver_cluster"
+    )]
+    pub metaserver_redis_url: Option<String>,
+
+    /// HA cluster used by the MetaServer replicas.
+    #[arg(long, requires = "metaserver_redis_url")]
+    pub metaserver_cluster: Option<String>,
 
     /// MetaServer command queue depth (pending insert/remove commands, shared channel).
     #[arg(long, default_value_t = pegaflow_core::DEFAULT_METASERVER_QUEUE_DEPTH)]
@@ -558,22 +580,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
     };
 
-    if let Some(seeds) = &cli.metaserver_addr {
-        for addr in seeds.split(',').map(str::trim) {
-            let uri: tonic::codegen::http::Uri = addr.parse()?;
-            if uri.scheme_str() != Some("http") || uri.host().is_none() {
-                return Err(
-                    "expected --metaserver-addr http://host:port[,http://host:port...]".into(),
-                );
-            }
+    let metaserver = match (&cli.metaserver_redis_url, &cli.metaserver_cluster) {
+        (Some(url), Some(cluster)) => {
+            Some(pegaflow_core::MetaServerDiscovery::redis(url, cluster)?)
         }
-    }
-    let has_metaserver = cli.metaserver_addr.is_some();
+        _ => cli
+            .metaserver_addr
+            .clone()
+            .map(pegaflow_core::MetaServerDiscovery::Static),
+    };
+    let has_metaserver = metaserver.is_some();
     let has_nics = cli.nics.as_ref().is_some_and(|n| !n.is_empty());
 
     if has_metaserver != has_nics {
         log::warn!(
-            "--metaserver-addr and --nics should be set together (got metaserver={}, nics={})",
+            "MetaServer discovery and --nics should be set together (got metaserver={}, nics={})",
             has_metaserver,
             has_nics,
         );
@@ -601,7 +622,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         enable_numa_affinity: !cli.disable_numa_affinity,
         blockwise_alloc: cli.blockwise_alloc,
         transfer_lock_timeout: Duration::from_secs(cli.transfer_lock_timeout_secs),
-        metaserver_addr: cli.metaserver_addr.clone(),
+        metaserver,
         advertise_addr,
         metaserver_queue_depth: cli.metaserver_queue_depth,
         pool_shards: cli.pool_shards,

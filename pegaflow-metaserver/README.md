@@ -110,12 +110,21 @@ replica loads a baseline and replays its own log suffix and may acquire the
 three-second lease only at the log tail. The leader renews every second and
 stops serving before its local deadline. Route traffic to the replica with a
 successful `GET /ready`. When binding a wildcard address, set a reachable
-`--ha-advertise-addr http://meta-a:50056` per replica. The address and a fresh
-token share one lease. Standbys return `UNAVAILABLE` with an optional
-`x-pegaflow-leader` gRPC metadata hint. Only connect to trusted replicas.
+`--ha-advertise-addr http://meta-a:50056` per replica. Standbys return
+`UNAVAILABLE` on business RPCs. The Redis script sets, renews and deletes
+`pf:{lab}:leader` together with the private `pf:{lab}:lease` token.
 
-Configure PegaFlow Server with multiple stable entry points in the same cluster,
-e.g. `--metaserver-addr http://meta-a:50056,http://meta-b:50056,http://meta-c:50056`.
+On PegaFlow Server, set `--metaserver-cluster lab` and provide the Redis
+endpoint through `PEGAFLOW_METASERVER_REDIS_URL` or `--metaserver-redis-url`.
+Use a **separate read-only credential** allowing `GET` on the exact leader
+key and the necessary connection handshake. The client never needs access
+to the lease, log, snapshots or any other cluster. Use trusted endpoints and
+`rediss://` for TLS. For standalone mode use `--metaserver-addr http://meta:50056`
+instead and leave the Redis settings unset.
+
+A single background task looks up the leader at startup and when a channel
+fails. It retries with jittered backoff during elections. Normal reads, writes
+and heartbeats reuse the cached gRPC channel without polling Redis.
 A successful heartbeat publishes the connection for both reads and writes.
 Queries share a 100 ms budget including one retry. The background sender keeps
 the node ID across failover and allows up to five seconds per drain for discovery.
@@ -161,7 +170,9 @@ free log budget. Never delete log entries manually.
 
 Add a replacement first, verify its sequence catches up, then send SIGTERM
 to the old instance. Keep at least one caught-up standby during maintenance.
-Use `/health` for liveness and `/ready` for leadership.
+Use `/health` for liveness and `/ready` for leadership. A stopped replication
+task fails the liveness check. Healthy standbys return 200 for liveness and
+503 for readiness.
 
 **Limits**. Monitor Redis memory. Recovery assumes a single intact Redis history and
 synchronized clocks. A Redis failover that loses acknowledged writes or

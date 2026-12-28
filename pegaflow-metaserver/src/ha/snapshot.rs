@@ -69,7 +69,7 @@ impl Builder {
             tokio::select! {
                 image = &mut image => break image??,
                 _ = sleep(Duration::from_millis(200)) => {
-                    let lease: Option<String> = cmd("GET").arg(&log.keys[1]).query_async(conn).await?;
+                    let lease: Option<String> = cmd("GET").arg(&log.lease).query_async(conn).await?;
                     if lease.as_deref() != Some(owner) {
                         return Ok(());
                     }
@@ -143,7 +143,7 @@ async fn download(
     );
     let id = format!("{seq}-0");
     let anchor: redis::streams::StreamRangeReply = cmd("XRANGE")
-        .arg(&log.keys[0])
+        .arg(&log.stream)
         .arg(&id)
         .arg(&id)
         .query_async(conn)
@@ -176,7 +176,7 @@ pub(super) async fn restore(
     floor: u64,
 ) -> Result<Cursor> {
     let start = Instant::now();
-    for key in &log.keys[4..] {
+    for key in [&log.current, &log.previous] {
         let (cursor, data) = match download(log, conn, key, floor).await {
             Ok(image) => image,
             Err(e) => {

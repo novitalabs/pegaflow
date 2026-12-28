@@ -1,5 +1,5 @@
 -- Every operation refers to the same cluster and log incarnation.
-local stream, lease, meta = KEYS[1], KEYS[2], KEYS[3]
+local stream, lease, meta, pending, _, _, leader = unpack(KEYS)
 local op, history, token = ARGV[1], ARGV[2], ARGV[3]
 if op == 'init' then
     if redis.call('EXISTS', unpack(KEYS)) ~= 0 then
@@ -22,13 +22,16 @@ if op == 'acquire' then
         if ARGV[5] ~= h[2] or ARGV[6] ~= h[3] then
             return redis.error_reply('divergent log tail')
         end
+        -- All staged chunks belong to a previous term and are now fenced.
+        redis.call('UNLINK', pending)
         redis.call('SET', lease, token, 'PX', ARGV[4])
+        redis.call('SET', leader, ARGV[7], 'PX', ARGV[4])
         owner = token
     end
     return {owner or '', floor, redis.call('HGET', meta, 'snapshot') or 0}
 end
 if owner ~= token then return redis.error_reply('lease lost') end
-if op == 'release' then return redis.call('DEL', lease) end
+if op == 'release' then return redis.call('DEL', lease, leader) end
 if op == 'renew' or tail % 128 == 0 then
     -- Bound work per call. Busy writers help retire old entries. Keep the older snapshot's own entry as an anchor.
     local target = tonumber(redis.call('HGET', meta, 'trim_to') or 1)
@@ -42,6 +45,7 @@ if op == 'renew' or tail % 128 == 0 then
     end
 end
 if op == 'renew' then
+    if redis.call('PEXPIRE', leader, ARGV[4]) == 0 then return redis.error_reply('address lost') end
     redis.call('PEXPIRE', lease, ARGV[4])
     return {tail, h[5] - h[6], redis.call('HGET', meta, 'snapshot') or 0}
 end

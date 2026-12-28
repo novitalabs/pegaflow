@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -11,7 +9,6 @@ use log::{info, warn};
 use prometheus::{Registry, TextEncoder};
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
 use crate::ha::Metadata;
 use crate::store::Change;
@@ -52,8 +49,12 @@ async fn ready_handler(State(state): State<AppState>) -> StatusCode {
     }
 }
 
-async fn health_handler() -> &'static str {
-    "ok"
+async fn health_handler(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
+    state
+        .meta
+        .healthy()
+        .then_some("ok")
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -106,10 +107,10 @@ pub(crate) async fn serve(
     addr: std::net::SocketAddr,
     prometheus_registry: Registry,
     meta: Metadata,
-    shutdown: Arc<Notify>,
 ) -> Result<tokio::task::JoinHandle<()>, std::io::Error> {
     let listener = TcpListener::bind(addr).await?;
 
+    let mut shutdown = meta.shutdown.subscribe();
     let state = AppState {
         prometheus_registry,
         meta,
@@ -123,7 +124,7 @@ pub(crate) async fn serve(
     let handle = tokio::spawn(async move {
         let result = axum::serve(listener, public_app(state))
             .with_graceful_shutdown(async move {
-                shutdown.notified().await;
+                let _ = shutdown.changed().await;
             })
             .await;
         if let Err(err) = result {
@@ -140,6 +141,7 @@ mod tests {
     use crate::store::BlockHashStore;
     use axum::body::Body;
     use axum::http::Request;
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     #[tokio::test]
