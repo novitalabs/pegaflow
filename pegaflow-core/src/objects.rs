@@ -76,6 +76,30 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Convert object keys to [`BlockKey`]s while encoding each distinct namespace
+/// digest to hex once.
+fn object_block_keys(keys: &[ObjectKey]) -> Vec<BlockKey> {
+    let Some(first) = keys.first() else {
+        return Vec::new();
+    };
+    let first_ns = first.namespace;
+    let first_hex = hex(&first_ns);
+    let mut extra: HashMap<[u8; 32], String> = HashMap::new();
+    keys.iter()
+        .map(|k| {
+            let namespace = if k.namespace == first_ns {
+                first_hex.clone()
+            } else {
+                extra
+                    .entry(k.namespace)
+                    .or_insert_with(|| hex(&k.namespace))
+                    .clone()
+            };
+            BlockKey::new(namespace, k.prefix.to_vec())
+        })
+        .collect()
+}
+
 /// A contiguous sequence starting at page zero of one registered namespace.
 #[derive(Debug)]
 pub struct RefreshKeyGroup {
@@ -807,7 +831,7 @@ impl PegaEngine {
         let consumers = self
             .objects
             .query_consumers(instance_id, keys, prefix_search)?;
-        let keys: Vec<_> = keys.iter().map(ObjectKey::block_key).collect();
+        let keys = object_block_keys(keys);
         let tag = format!("objects:{instance_id}:{query_id}");
         let status = if prefix_search && keys.is_empty() {
             ObjectQueryStatus::Ready {
@@ -1353,5 +1377,35 @@ mod tests {
         assert!(Span::decode(&raw[..15]).is_err());
         raw.push(0);
         assert!(Span::decode(&raw).is_err());
+    }
+
+    #[test]
+    fn object_block_keys_preserves_each_namespace() {
+        assert!(object_block_keys(&[]).is_empty());
+
+        let input = [
+            ObjectKey {
+                namespace: [0x11; 32],
+                prefix: [1; 32],
+            },
+            ObjectKey {
+                namespace: [0x22; 32],
+                prefix: [2; 32],
+            },
+            ObjectKey {
+                namespace: [0x11; 32],
+                prefix: [3; 32],
+            },
+            ObjectKey {
+                namespace: [0x33; 32],
+                prefix: [4; 32],
+            },
+            ObjectKey {
+                namespace: [0x22; 32],
+                prefix: [5; 32],
+            },
+        ];
+        let expected: Vec<_> = input.iter().map(ObjectKey::block_key).collect();
+        assert_eq!(object_block_keys(&input), expected);
     }
 }
