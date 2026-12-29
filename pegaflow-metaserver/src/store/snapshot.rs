@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use anyhow::{Result, ensure};
 use bincode::{borrow_decode_from_slice, config::standard, encode_into_std_write};
 
-use super::{Arc, BlockHashStore, BlockKey, HashMap, NodeRecord, OwnerRecord, Uuid};
+use super::{Arc, BlockHashStore, BlockKey, NodeRecord, OwnerRecord, Owners, Uuid};
 
 impl BlockHashStore {
     pub(crate) fn freeze(&self, cancelled: impl Fn() -> bool) -> Result<Vec<u8>> {
@@ -35,9 +35,9 @@ impl BlockHashStore {
                 &mut out,
                 standard(),
             )?;
-            for (node, owner) in entry.value() {
+            for owner in entry.value() {
                 let record = (
-                    node.as_ref(),
+                    owner.node.as_ref(),
                     owner.node_id.as_bytes(),
                     owner.key_register_time,
                 );
@@ -71,7 +71,7 @@ impl BlockHashStore {
             let ((ns, hash, count), used): ((String, Vec<u8>, usize), _) =
                 borrow_decode_from_slice(data, standard())?;
             data = &data[used..];
-            let mut owners = HashMap::with_capacity(count);
+            let mut owners = Owners::with_capacity(count);
             for _ in 0..count {
                 let ((node, id, key_register_time), used) =
                     borrow_decode_from_slice(data, standard())?;
@@ -81,13 +81,11 @@ impl BlockHashStore {
                     .nodes
                     .get(node)
                     .map_or_else(|| Arc::from(node), |n| n.key().clone());
-                owners.insert(
-                    name,
-                    OwnerRecord {
-                        node_id: Uuid::from_bytes(id),
-                        key_register_time,
-                    },
-                );
+                owners.push(OwnerRecord {
+                    node: name,
+                    node_id: Uuid::from_bytes(id),
+                    key_register_time,
+                });
             }
             self.blocks.insert(BlockKey::new(ns, hash), owners);
             self.redundancy.adjust(0, count as u64);

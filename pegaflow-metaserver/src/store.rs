@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::{
     Arc, LazyLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -8,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dashmap::{DashMap, mapref::entry::Entry};
 use log::{info, warn};
 use pegaflow_common::BlockKey;
+use smallvec::SmallVec;
 use uuid::Uuid;
 
 pub(crate) mod command;
@@ -95,9 +95,13 @@ pub enum StoreError {
 /// with the current `NodeRecord.node_id` to filter owners left by old sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnerRecord {
+    node: Arc<str>,
     node_id: Uuid,
     key_register_time: Duration,
 }
+
+// Keep the common single-owner case inside the block entry.
+type Owners = SmallVec<[OwnerRecord; 1]>;
 
 /// Authoritative current session for a node URL. `last_seen` is bumped on
 /// heartbeat/insert/remove and gates query visibility. `idle_since` is when
@@ -190,7 +194,7 @@ impl RedundancyCounters {
 /// `blocks` maps each block key to node URL ownership records. `nodes` tracks
 /// the current MetaServer session and liveness for each node URL.
 pub struct BlockHashStore {
-    blocks: DashMap<BlockKey, HashMap<Arc<str>, OwnerRecord>>,
+    blocks: DashMap<BlockKey, Owners>,
     nodes: DashMap<Arc<str>, NodeRecord>,
     config: StoreConfig,
     reconcile_needed: AtomicBool,
@@ -316,9 +320,9 @@ impl BlockHashStore {
             return;
         };
         let now = timestamp();
-        for (node, owner) in owners.iter() {
-            if self.is_owner_visible(node, owner, now) {
-                f(node);
+        for owner in owners.iter() {
+            if self.is_owner_visible(owner, now) {
+                f(&owner.node);
             }
         }
     }
@@ -334,8 +338,8 @@ impl BlockHashStore {
             }
         }
         // A concurrent registration may already have written new owners.
-        let removed = self.retain_owners(|owner_node, owner| {
-            owner_node.as_ref() != node
+        let removed = self.retain_owners(|owner| {
+            owner.node.as_ref() != node
                 || self
                     .nodes
                     .get(node)
@@ -378,22 +382,26 @@ impl BlockHashStore {
             }
             let mut owners = entry.or_default();
             let before = owners.len();
-            let previous = owners.insert(
-                Arc::clone(&node),
-                OwnerRecord {
+            if let Some(owner) = owners.iter_mut().find(|owner| owner.node == node) {
+                owner.key_register_time = now;
+                if owner.node_id == node_id {
+                    continue;
+                }
+                owner.node_id = node_id;
+            } else {
+                owners.push(OwnerRecord {
+                    node: Arc::clone(&node),
                     node_id,
                     key_register_time: now,
-                },
-            );
-            self.redundancy.adjust(before as u64, owners.len() as u64);
+                });
+                self.redundancy.adjust(before as u64, owners.len() as u64);
+            }
             // Reclaim hints perform their own node lookups; never nest node guards.
             drop(record);
-            let is_new_owner = previous.is_none_or(|owner| owner.node_id != node_id);
-            if is_new_owner
-                && owners.len() >= self.config.min_reclaimable_owner_count
+            if owners.len() >= self.config.min_reclaimable_owner_count
                 && owners
                     .iter()
-                    .filter(|(node, owner)| self.is_owner_visible(node, owner, now))
+                    .filter(|owner| self.is_owner_visible(owner, now))
                     .take(self.config.min_reclaimable_owner_count)
                     .count()
                     == self.config.min_reclaimable_owner_count
@@ -429,12 +437,16 @@ impl BlockHashStore {
             if let Entry::Occupied(mut entry) = self.blocks.entry(key) {
                 let owners = entry.get_mut();
                 let before = owners.len();
-                if owners
-                    .get(node)
-                    .is_some_and(|owner| owner.node_id == node_id)
-                {
-                    owners.remove(node);
-                    removed += 1;
+                let Some(index) = owners
+                    .iter()
+                    .position(|owner| owner.node_id == node_id && owner.node.as_ref() == node)
+                else {
+                    continue;
+                };
+                owners.swap_remove(index);
+                removed += 1;
+                if owners.len() == 1 {
+                    owners.shrink_to_fit();
                 }
                 self.redundancy.adjust(before as u64, owners.len() as u64);
                 if owners.is_empty() {
@@ -485,8 +497,8 @@ impl BlockHashStore {
         let owners = self.blocks.get(&key)?;
         let nodes: Vec<Arc<str>> = owners
             .iter()
-            .filter(|(node, owner)| self.is_owner_visible(node, owner, now))
-            .map(|(node, _)| Arc::clone(node))
+            .filter(|owner| self.is_owner_visible(owner, now))
+            .map(|owner| Arc::clone(&owner.node))
             .collect();
         (!nodes.is_empty()).then(|| PrefixEntry {
             block_hash: hash.to_vec(),
@@ -521,9 +533,9 @@ impl BlockHashStore {
         if removed_nodes == 0 && !reconcile {
             return SweepStats::default();
         }
-        let mut stats = self.retain_owners(|node, owner| {
+        let mut stats = self.retain_owners(|owner| {
             self.nodes
-                .get(node.as_ref())
+                .get(owner.node.as_ref())
                 .is_some_and(|record| record.node_id == owner.node_id)
         });
         stats.removed_nodes = removed_nodes;
@@ -537,14 +549,14 @@ impl BlockHashStore {
     }
 
     fn remove_owners_older_than_at(&self, max_age: Duration, now: Duration) -> SweepStats {
-        self.retain_owners(|_, owner| now.saturating_sub(owner.key_register_time) <= max_age)
+        self.retain_owners(|owner| now.saturating_sub(owner.key_register_time) <= max_age)
     }
 
     /// Drop every ownership record regardless of age, keeping node sessions so
     /// live nodes keep registering without a session reset. Reserved for
     /// explicit operator maintenance.
     pub fn clear_blocks(&self) -> SweepStats {
-        self.retain_owners(|_, _| false)
+        self.retain_owners(|_| false)
     }
 
     /// Latest incrementally maintained stored-owner redundancy distribution.
@@ -609,11 +621,14 @@ impl BlockHashStore {
     }
 
     /// Owner changes and accounting share the block shard's write guard.
-    fn retain_owners(&self, mut keep: impl FnMut(&Arc<str>, &OwnerRecord) -> bool) -> SweepStats {
+    fn retain_owners(&self, mut keep: impl FnMut(&OwnerRecord) -> bool) -> SweepStats {
         let mut stats = SweepStats::default();
         self.blocks.retain(|_, owners| {
             let before = owners.len();
-            owners.retain(|node, owner| keep(node, owner));
+            owners.retain(|owner| keep(owner));
+            if before > 1 && owners.len() == 1 {
+                owners.shrink_to_fit();
+            }
             self.redundancy.adjust(before as u64, owners.len() as u64);
             stats.removed_owners += before - owners.len();
             if owners.is_empty() {
@@ -625,8 +640,8 @@ impl BlockHashStore {
         stats
     }
 
-    fn is_owner_visible(&self, node: &Arc<str>, owner: &OwnerRecord, now: Duration) -> bool {
-        let Some(record) = self.nodes.get(node.as_ref()) else {
+    fn is_owner_visible(&self, owner: &OwnerRecord, now: Duration) -> bool {
+        let Some(record) = self.nodes.get(owner.node.as_ref()) else {
             return false;
         };
         let node_age = now.saturating_sub(record.last_seen);
@@ -652,7 +667,7 @@ pub(crate) mod tests {
             .insert_hashes("ns", &[vec![1], vec![2], vec![3]], "a", a)
             .unwrap();
         for mut owners in store.blocks.iter_mut() {
-            owners.get_mut("a").unwrap().key_register_time =
+            owners[0].key_register_time =
                 timestamp() - Duration::from_secs(MANUAL_CLEANUP_AGE_SECS + 1);
         }
         // Refresh one old owner and add a fresh replica to another old key.
@@ -666,7 +681,10 @@ pub(crate) mod tests {
         for owners in &store.blocks {
             match owners.len() {
                 0 => panic!("empty key retained"),
-                1 => expected.keys_1 += 1,
+                1 => {
+                    assert!(!owners.spilled(), "single owner should be inline");
+                    expected.keys_1 += 1;
+                }
                 2 => expected.keys_2 += 1,
                 3 => expected.keys_3 += 1,
                 _ => expected.keys_4plus += 1,
@@ -707,7 +725,7 @@ pub(crate) mod tests {
                 let current = heartbeat_node(&store, "a");
                 if let Entry::Occupied(ref mut entry) = entry {
                     // Model a new-session write that wins the block lock first.
-                    entry.get_mut().get_mut("a").unwrap().node_id = current;
+                    entry.get_mut()[0].node_id = current;
                 }
                 drop(entry);
                 assert_eq!(insert.join().unwrap(), Err(StoreError::StaleSession));
@@ -757,7 +775,7 @@ pub(crate) mod tests {
             let unregister = scope.spawn(|| store.unregister_node("a", old));
             wait_until(|| !store.nodes.contains_key("a"));
             let current = heartbeat_node(&store, "a");
-            owners.get_mut("a").unwrap().node_id = current;
+            owners[0].node_id = current;
             drop(owners);
             assert_eq!(unregister.join().unwrap(), Ok(0));
         });
@@ -807,7 +825,7 @@ pub(crate) mod tests {
         store.insert_hashes("ns", &[vec![1]], "b", b).unwrap();
         let old = timestamp() - store.config.ttl - Duration::from_secs(1);
         for mut owners in store.blocks.iter_mut() {
-            for owner in owners.values_mut() {
+            for owner in owners.iter_mut() {
                 owner.key_register_time = old;
             }
         }
@@ -1361,7 +1379,8 @@ pub(crate) mod tests {
                 .blocks
                 .get_mut(&BlockKey::new("ns".into(), hash.clone()))
                 .unwrap()
-                .get_mut("node-a")
+                .iter_mut()
+                .find(|owner| owner.node.as_ref() == "node-a")
                 .unwrap()
                 .key_register_time = timestamp() - Duration::from_secs(3601);
 

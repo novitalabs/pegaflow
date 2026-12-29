@@ -1992,6 +1992,7 @@ dependencies = [
  "redis",
  "rustls",
  "serde",
+ "smallvec",
  "tokio",
  "tonic",
  "tower",
