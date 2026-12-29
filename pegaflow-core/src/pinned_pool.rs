@@ -134,6 +134,7 @@ pub(crate) struct PinnedMemoryPool {
     backing: PinnedMemory,
     allocator: Mutex<ScaledOffsetAllocator>,
     allocatable_bytes: u64,
+    max_single_alloc_bytes: u64,
 }
 
 impl PinnedMemoryPool {
@@ -235,10 +236,13 @@ impl PinnedMemoryPool {
             )
         });
 
+        let max_single_alloc_bytes = allocator.max_allocatable_bytes();
+
         Self {
             backing,
             allocator: Mutex::new(allocator),
             allocatable_bytes,
+            max_single_alloc_bytes,
         }
     }
 
@@ -517,6 +521,15 @@ impl ShardedPinnedPool {
             .unwrap_or(0)
     }
 
+    /// Largest contiguous allocation a single shard could ever satisfy (when completely empty).
+    fn max_allocation_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.max_single_alloc_bytes)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Return all backing memory regions (one per shard).
     fn memory_regions(&self) -> Vec<(NonNull<u8>, usize)> {
         self.shards.iter().map(|s| s.memory_region()).collect()
@@ -684,6 +697,17 @@ impl NumaAwarePinnedPools {
             .unwrap_or(0)
     }
 
+    /// Largest contiguous allocation a single shard on `numa_node` could ever satisfy.
+    fn max_allocation_bytes_for_node(&self, numa_node: NumaNode) -> u64 {
+        if numa_node.is_unknown() {
+            return 0;
+        }
+        self.pools
+            .get(&numa_node.0)
+            .map(|pool| pool.max_allocation_bytes())
+            .unwrap_or(0)
+    }
+
     /// Return all backing memory regions across all NUMA nodes and shards.
     fn memory_regions(&self) -> Vec<(NonNull<u8>, usize)> {
         self.pools
@@ -823,6 +847,14 @@ impl PinnedAllocator {
         match self {
             Self::Global(pool) => pool.largest_free_allocation(),
             Self::Numa(pools) => pools.largest_free_allocation_for_node(numa_node),
+        }
+    }
+
+    /// Largest contiguous allocation a single shard for `numa_node` could ever satisfy.
+    pub(crate) fn max_allocation_bytes_for_node(&self, numa_node: NumaNode) -> u64 {
+        match self {
+            Self::Global(pool) => pool.max_allocation_bytes(),
+            Self::Numa(pools) => pools.max_allocation_bytes_for_node(numa_node),
         }
     }
 

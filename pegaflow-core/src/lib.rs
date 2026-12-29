@@ -69,7 +69,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use log::{debug, info};
+use log::{debug, info, warn};
 
 use crate::backing::SSD_ALIGNMENT;
 use crate::gpu_worker::{HostBlock, LayerTransferData, LoadCompletion, LoadTask, TransferBlock};
@@ -160,6 +160,56 @@ pub struct PegaEngine {
     objects: objects::ObjectStore,
 }
 
+/// Decide which NUMA nodes get dedicated pinned pools.
+///
+/// On multi-NUMA hosts with `enable_numa_affinity`, creates pools only for the
+/// detected GPU-local NUMA nodes. When no GPU NUMA affinity could be detected,
+/// returns an empty list so `StorageEngine` falls back to a global pool
+/// instead of creating per-CPU-NUMA pools that would reject every GPU
+/// registration with unknown affinity.
+fn select_pool_numa_nodes(enable_numa_affinity: bool, topology: &NumaTopology) -> Vec<NumaNode> {
+    if !enable_numa_affinity || !topology.is_multi_numa() {
+        return Vec::new();
+    }
+    let gpu_numa_nodes = topology.gpu_numa_nodes();
+    if gpu_numa_nodes.is_empty() || topology.has_unknown_gpu_numa() {
+        warn!(
+            "Multi-NUMA host ({} CPU NUMA nodes) has incomplete GPU NUMA affinity \
+             (detected {} GPUs, {} known NUMA nodes); falling back to global pinned memory pool",
+            topology.num_nodes(),
+            topology.gpu_count(),
+            gpu_numa_nodes.len(),
+        );
+        Vec::new()
+    } else {
+        info!(
+            "Auto-enabling NUMA-aware memory allocation for {} GPU-local NUMA nodes ({} CPU NUMA nodes detected)",
+            gpu_numa_nodes.len(),
+            topology.num_nodes()
+        );
+        gpu_numa_nodes
+    }
+}
+
+/// Resolve automatic pinned pool shard count (`pool_shards == 0`).
+///
+/// - Without `--features ppu`: `1`.
+/// - With `--features ppu` and NUMA pools enabled (`!numa_nodes.is_empty()`):
+///   `topology.max_gpus_per_numa_node().max(1)` shards per NUMA pool.
+/// - With `--features ppu` and a global pool (`numa_nodes.is_empty()`):
+///   `topology.gpu_count().max(1)` shards across the single global pool so
+///   concurrent multi-GPU workers still avoid single-shard allocator contention.
+fn resolve_auto_pool_shards(topology: &NumaTopology, numa_pools_enabled: bool) -> usize {
+    if !cfg!(feature = "ppu") {
+        return 1;
+    }
+    if numa_pools_enabled {
+        topology.max_gpus_per_numa_node().max(1)
+    } else {
+        topology.gpu_count().max(1)
+    }
+}
+
 impl PegaEngine {
     /// Create an engine with full custom configuration.
     ///
@@ -174,12 +224,9 @@ impl PegaEngine {
         topology.log_summary();
 
         let mut config = storage_config;
+        let numa_nodes = select_pool_numa_nodes(config.enable_numa_affinity, &topology);
         if config.pool_shards == 0 {
-            config.pool_shards = if cfg!(feature = "ppu") {
-                topology.max_gpus_per_numa_node().max(1)
-            } else {
-                1
-            };
+            config.pool_shards = resolve_auto_pool_shards(&topology, !numa_nodes.is_empty());
             if config.pool_shards > 1 {
                 info!(
                     "Auto-selected pinned memory pool shards: {}",
@@ -187,25 +234,6 @@ impl PegaEngine {
                 );
             }
         }
-        let numa_nodes: Vec<NumaNode> = if config.enable_numa_affinity && topology.is_multi_numa() {
-            let gpu_numa_nodes = topology.gpu_numa_nodes();
-            if gpu_numa_nodes.is_empty() {
-                info!(
-                    "Auto-enabling NUMA-aware memory allocation for {} CPU NUMA nodes; no GPU NUMA affinity detected",
-                    topology.num_nodes()
-                );
-                topology.numa_nodes().to_vec()
-            } else {
-                info!(
-                    "Auto-enabling NUMA-aware memory allocation for {} GPU-local NUMA nodes ({} CPU NUMA nodes detected)",
-                    gpu_numa_nodes.len(),
-                    topology.num_nodes()
-                );
-                gpu_numa_nodes
-            }
-        } else {
-            vec![]
-        };
 
         let storage = StorageEngine::new_with_config(pool_size, use_hugepages, config, &numa_nodes)
             .map_err(EngineError::Storage)?;
@@ -1137,6 +1165,70 @@ impl PegaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_numa_without_gpu_affinity_falls_back_to_global_pool() {
+        let no_gpu_affinity = NumaTopology::from_parts(
+            HashMap::from([(0, NumaNode::UNKNOWN), (1, NumaNode::UNKNOWN)]),
+            vec![NumaNode(0), NumaNode(1)],
+        );
+        assert!(select_pool_numa_nodes(true, &no_gpu_affinity).is_empty());
+
+        let no_gpus = NumaTopology::from_parts(HashMap::new(), vec![NumaNode(0), NumaNode(1)]);
+        assert!(select_pool_numa_nodes(true, &no_gpus).is_empty());
+
+        let partial_unknown = NumaTopology::from_parts(
+            HashMap::from([(0, NumaNode(0)), (1, NumaNode::UNKNOWN)]),
+            vec![NumaNode(0), NumaNode(1)],
+        );
+        assert!(select_pool_numa_nodes(true, &partial_unknown).is_empty());
+
+        let with_gpu_affinity = NumaTopology::from_parts(
+            HashMap::from([(0, NumaNode(0)), (1, NumaNode(1))]),
+            vec![NumaNode(0), NumaNode(1), NumaNode(2)],
+        );
+        assert_eq!(
+            select_pool_numa_nodes(true, &with_gpu_affinity),
+            vec![NumaNode(0), NumaNode(1)]
+        );
+        assert!(select_pool_numa_nodes(false, &with_gpu_affinity).is_empty());
+    }
+
+    #[test]
+    fn auto_pool_shards_respects_feature_and_pool_mode() {
+        let topology = NumaTopology::from_parts(
+            HashMap::from([
+                (0, NumaNode(0)),
+                (1, NumaNode(0)),
+                (2, NumaNode(1)),
+                (3, NumaNode(1)),
+            ]),
+            vec![NumaNode(0), NumaNode(1)],
+        );
+        let expected_numa = if cfg!(feature = "ppu") { 2 } else { 1 };
+        let expected_global = if cfg!(feature = "ppu") { 4 } else { 1 };
+        assert_eq!(resolve_auto_pool_shards(&topology, true), expected_numa);
+        assert_eq!(resolve_auto_pool_shards(&topology, false), expected_global);
+
+        let partial_unknown = NumaTopology::from_parts(
+            HashMap::from([
+                (0, NumaNode(0)),
+                (1, NumaNode::UNKNOWN),
+                (2, NumaNode::UNKNOWN),
+            ]),
+            vec![NumaNode(0), NumaNode(1)],
+        );
+        let expected_partial_numa = if cfg!(feature = "ppu") { 2 } else { 1 };
+        let expected_partial_global = if cfg!(feature = "ppu") { 3 } else { 1 };
+        assert_eq!(
+            resolve_auto_pool_shards(&partial_unknown, true),
+            expected_partial_numa
+        );
+        assert_eq!(
+            resolve_auto_pool_shards(&partial_unknown, false),
+            expected_partial_global
+        );
+    }
 
     #[cfg(feature = "rdma")]
     #[test]

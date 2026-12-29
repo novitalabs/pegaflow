@@ -10,9 +10,11 @@
 //! - Thread-to-NUMA-node pinning for first-touch allocation policy
 
 use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::fs;
 use std::mem;
 use std::process::Command;
+use std::sync::OnceLock;
 
 /// Represents a NUMA node identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -326,10 +328,149 @@ fn get_device_numa_node_from_pci_sysfs(device_id: u32) -> NumaNode {
     let Some(bdf) = stdout.lines().next().and_then(normalize_pci_bus_id) else {
         return NumaNode::UNKNOWN;
     };
+    read_pci_sysfs_numa_node(&bdf)
+}
+
+fn read_pci_sysfs_numa_node(bdf: &str) -> NumaNode {
     let path = format!("/sys/bus/pci/devices/{bdf}/numa_node");
     fs::read_to_string(path)
         .map(|content| parse_sysfs_numa_node(&content))
         .unwrap_or(NumaNode::UNKNOWN)
+}
+
+type CuInitFn = unsafe extern "C" fn(c_uint) -> c_int;
+type CuDeviceGetCountFn = unsafe extern "C" fn(*mut c_int) -> c_int;
+type CuDeviceGetFn = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
+type CuDeviceGetPciBusIdFn = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
+
+struct CudaDriverPciApi {
+    cu_init: CuInitFn,
+    cu_device_get_count: CuDeviceGetCountFn,
+    cu_device_get: CuDeviceGetFn,
+    cu_device_get_pci_bus_id: CuDeviceGetPciBusIdFn,
+}
+
+fn cuda_driver_pci_api() -> Option<&'static CudaDriverPciApi> {
+    static API: OnceLock<Option<CudaDriverPciApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        const CANDIDATES: &[&CStr] = &[c"libcuda.so.1", c"libcuda.so"];
+        for &lib_name in CANDIDATES {
+            // SAFETY: `lib_name` is NUL-terminated. `RTLD_NODELETE` ensures
+            // `libcuda` is never unloaded once initialized.
+            let handle = unsafe {
+                libc::dlopen(
+                    lib_name.as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+                )
+            };
+            if handle.is_null() {
+                continue;
+            }
+            let sym = |name: &CStr| -> Option<*mut c_void> {
+                // SAFETY: `handle` is valid and `name` is NUL-terminated.
+                let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
+                (!ptr.is_null()).then_some(ptr)
+            };
+            let (Some(cu_init), Some(cu_device_get_count), Some(cu_device_get), Some(cu_pci)) = (
+                sym(c"cuInit"),
+                sym(c"cuDeviceGetCount"),
+                sym(c"cuDeviceGet"),
+                sym(c"cuDeviceGetPCIBusId"),
+            ) else {
+                continue;
+            };
+            // SAFETY: symbols resolved from `libcuda` match the CUDA Driver API signatures.
+            return Some(unsafe {
+                CudaDriverPciApi {
+                    cu_init: mem::transmute::<*mut c_void, CuInitFn>(cu_init),
+                    cu_device_get_count: mem::transmute::<*mut c_void, CuDeviceGetCountFn>(
+                        cu_device_get_count,
+                    ),
+                    cu_device_get: mem::transmute::<*mut c_void, CuDeviceGetFn>(cu_device_get),
+                    cu_device_get_pci_bus_id: mem::transmute::<*mut c_void, CuDeviceGetPciBusIdFn>(
+                        cu_pci,
+                    ),
+                }
+            });
+        }
+        None
+    })
+    .as_ref()
+}
+
+/// Probe GPU NUMA affinity directly via the CUDA driver API (`cuDeviceGetPCIBusId`)
+/// and Linux PCI sysfs (`/sys/bus/pci/devices/<bdf>/numa_node`).
+///
+/// Works even when `nvidia-smi` is absent or incompatible (e.g., minimal PPU
+/// container images).
+fn get_gpu_numa_affinity_from_cuda_sysfs() -> Vec<(u32, NumaNode)> {
+    let Some(api) = cuda_driver_pci_api() else {
+        return Vec::new();
+    };
+    // SAFETY: `cuInit(0)` is idempotent in the CUDA driver API.
+    if unsafe { (api.cu_init)(0) } != 0 {
+        return Vec::new();
+    }
+    let mut count: c_int = 0;
+    // SAFETY: `count` is a valid out-pointer.
+    if unsafe { (api.cu_device_get_count)(&mut count) } != 0 || count <= 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let mut dev: c_int = 0;
+        // SAFETY: `ordinal` is in `0..count` and `dev` is a valid out-pointer.
+        if unsafe { (api.cu_device_get)(&mut dev, ordinal) } != 0 {
+            out.push((ordinal as u32, NumaNode::UNKNOWN));
+            continue;
+        }
+        let mut buf = [0u8; 64];
+        // SAFETY: `buf` is a writable 64-byte buffer for the NUL-terminated PCI bus ID.
+        let rc = unsafe {
+            (api.cu_device_get_pci_bus_id)(
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as c_int,
+                dev,
+            )
+        };
+        let node = if rc == 0 {
+            CStr::from_bytes_until_nul(&buf)
+                .ok()
+                .and_then(|s| s.to_str().ok())
+                .and_then(normalize_pci_bus_id)
+                .map(|bdf| read_pci_sysfs_numa_node(&bdf))
+                .unwrap_or(NumaNode::UNKNOWN)
+        } else {
+            NumaNode::UNKNOWN
+        };
+        out.push((ordinal as u32, node));
+    }
+    out
+}
+
+fn merge_gpu_numa_affinity(
+    primary: Vec<(u32, NumaNode)>,
+    fallback: Vec<(u32, NumaNode)>,
+) -> Vec<(u32, NumaNode)> {
+    if primary.is_empty() {
+        return fallback;
+    }
+    if fallback.is_empty() {
+        return primary;
+    }
+    let fallback_map: HashMap<u32, NumaNode> = fallback.into_iter().collect();
+    primary
+        .into_iter()
+        .map(|(dev, node)| {
+            if node.is_valid() {
+                (dev, node)
+            } else {
+                let fb = fallback_map.get(&dev).copied().unwrap_or(NumaNode::UNKNOWN);
+                (dev, fb)
+            }
+        })
+        .collect()
 }
 
 /// Normalize an `nvidia-smi` PCI bus ID (e.g. `00000001:03:00.0` or
@@ -384,8 +525,19 @@ fn parse_closest_cpu_numa_node(output: &str) -> NumaNode {
 
 /// Get NUMA affinity for all available GPUs.
 ///
-/// Returns (device_id, numa_node) pairs. Empty if nvidia-smi is unavailable.
+/// Queries `nvidia-smi` first, then falls back to probing PCI bus IDs via
+/// `libcuda` (`cuDeviceGetPCIBusId`) and reading `/sys/bus/pci/devices/<bdf>/numa_node`
+/// when `nvidia-smi` is unavailable or leaves any GPU with unknown NUMA affinity.
 fn get_gpu_numa_affinity() -> Vec<(u32, NumaNode)> {
+    let primary = get_gpu_numa_affinity_from_nvidia_smi();
+    if !primary.is_empty() && primary.iter().all(|(_, node)| node.is_valid()) {
+        return primary;
+    }
+    let fallback = get_gpu_numa_affinity_from_cuda_sysfs();
+    merge_gpu_numa_affinity(primary, fallback)
+}
+
+fn get_gpu_numa_affinity_from_nvidia_smi() -> Vec<(u32, NumaNode)> {
     let output = match Command::new("nvidia-smi")
         .args(["--query-gpu=count", "--format=csv,noheader"])
         .output()
@@ -459,6 +611,24 @@ impl NumaTopology {
         }
     }
 
+    /// Build a topology explicitly from pre-probed GPU and CPU NUMA maps.
+    pub fn from_parts(gpu_numa_map: HashMap<i32, NumaNode>, numa_nodes: Vec<NumaNode>) -> Self {
+        Self {
+            gpu_numa_map,
+            numa_nodes,
+        }
+    }
+
+    /// Total number of detected GPUs (regardless of whether their NUMA node is known).
+    pub fn gpu_count(&self) -> usize {
+        self.gpu_numa_map.len()
+    }
+
+    /// Returns `true` if any detected GPU has unknown NUMA affinity.
+    pub fn has_unknown_gpu_numa(&self) -> bool {
+        self.gpu_numa_map.values().any(NumaNode::is_unknown)
+    }
+
     /// Get the preferred NUMA node for a GPU device.
     ///
     /// Returns `NumaNode::UNKNOWN` if the device is not found.
@@ -487,21 +657,24 @@ impl NumaTopology {
         nodes
     }
 
-    /// Maximum number of GPUs attached to any single valid NUMA node.
+    /// Maximum number of GPUs attached to any single valid NUMA node, or the
+    /// count of detected GPUs with unknown NUMA affinity if larger.
     ///
-    /// Falls back to the total detected GPU count when devices have unknown
-    /// NUMA affinity, or `0` when no GPUs were detected.
+    /// Treating unknown-affinity devices as their own group ensures that
+    /// partial or complete NUMA detection failure does not silently collapse
+    /// auto-sharding to `1` when multiple unknown-affinity GPUs are present.
+    /// Returns `0` when no GPUs were detected.
     pub fn max_gpus_per_numa_node(&self) -> usize {
         let mut per_node: HashMap<NumaNode, usize> = HashMap::new();
+        let mut unknown_count = 0usize;
         for &node in self.gpu_numa_map.values() {
             if node.is_valid() {
                 *per_node.entry(node).or_default() += 1;
+            } else {
+                unknown_count += 1;
             }
         }
-        per_node
-            .into_values()
-            .max()
-            .unwrap_or(self.gpu_numa_map.len())
+        per_node.into_values().max().unwrap_or(0).max(unknown_count)
     }
 
     /// Get the number of NUMA nodes.
@@ -703,6 +876,37 @@ mod tests {
             numa_nodes: vec![NumaNode(0)],
         };
         assert_eq!(unknown_numa.max_gpus_per_numa_node(), 2);
+
+        let partial_unknown = NumaTopology {
+            gpu_numa_map: HashMap::from([
+                (0, NumaNode(0)),
+                (1, NumaNode::UNKNOWN),
+                (2, NumaNode::UNKNOWN),
+                (3, NumaNode::UNKNOWN),
+            ]),
+            numa_nodes: vec![NumaNode(0), NumaNode(1)],
+        };
+        assert_eq!(partial_unknown.max_gpus_per_numa_node(), 3);
+        assert_eq!(partial_unknown.gpu_count(), 4);
+    }
+
+    #[test]
+    fn merge_gpu_numa_affinity_fills_missing_and_unknown_entries() {
+        assert_eq!(
+            merge_gpu_numa_affinity(vec![], vec![(0, NumaNode(1)), (1, NumaNode(0))]),
+            vec![(0, NumaNode(1)), (1, NumaNode(0))]
+        );
+        assert_eq!(
+            merge_gpu_numa_affinity(
+                vec![
+                    (0, NumaNode(0)),
+                    (1, NumaNode::UNKNOWN),
+                    (2, NumaNode::UNKNOWN)
+                ],
+                vec![(0, NumaNode(1)), (1, NumaNode(1)), (2, NumaNode::UNKNOWN)],
+            ),
+            vec![(0, NumaNode(0)), (1, NumaNode(1)), (2, NumaNode::UNKNOWN)]
+        );
     }
 
     #[test]

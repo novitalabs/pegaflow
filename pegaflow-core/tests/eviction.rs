@@ -105,3 +105,27 @@ async fn eviction_works_with_sharded_pool() {
     env.load_to_gpu(lease, new.len()).await;
     env.data().assert_gpu_matches_expected();
 }
+
+/// A single layer save larger than one shard's capacity must chunk its
+/// contiguous allocations across shards instead of exhausting eviction.
+#[tokio::test]
+async fn sharded_pool_chunks_layer_batch_larger_than_single_shard() {
+    // 4 shards × 8 KiB = 32 KiB total; a single layer save of 4 × 4 KiB = 16 KiB
+    // exceeds any single 8 KiB shard, so batch allocation must split across shards.
+    let env = TestEnvBuilder::new("inst-shard-chunk", "ns-shard-chunk")
+        .layer("layer_0", NUM_BLOCKS, BLOCK_SIZE)
+        .pool_size(POOL_SIZE)
+        .storage(StorageConfig {
+            pool_shards: 4,
+            ..eviction_storage_config()
+        })
+        .build();
+
+    let hashes = env.hashes(40);
+    env.save_and_wait(&hashes).await;
+
+    env.data().zero_gpu();
+    let lease = env.assert_all_hit_lease(&hashes).await;
+    env.load_to_gpu(lease, hashes.len()).await;
+    env.data().assert_gpu_matches_expected();
+}

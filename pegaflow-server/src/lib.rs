@@ -145,8 +145,9 @@ pub struct Cli {
 
     /// Number of shards for the pinned memory pool (reduces allocator lock contention).
     /// The pool is split into this many independent sub-pools with round-robin allocation.
-    /// Defaults to 1, or max devices per NUMA node when built with `--features ppu`.
-    #[arg(long, value_parser = parse_positive_usize)]
+    /// Defaults to 1, or auto-selected per NUMA topology when built with `--features ppu`.
+    /// Passing `0` is accepted for backwards compatibility and clamps to 1 shard.
+    #[arg(long)]
     pub pool_shards: Option<usize>,
 
     /// Allocate each block separately instead of contiguous batch allocation.
@@ -323,12 +324,20 @@ fn format_hll_window_label(duration: Duration) -> String {
     }
 }
 
-fn parse_positive_usize(s: &str) -> Result<usize, String> {
-    let v: usize = s.parse().map_err(|e| format!("{e}"))?;
-    if v == 0 {
-        return Err("value must be greater than zero".to_string());
+/// Resolve CLI `--pool-shards` into `StorageConfig::pool_shards`.
+///
+/// - `None` (omitted) -> `0` (auto-select in `PegaEngine`).
+/// - `Some(0)` -> `1` (legacy compatibility with prior `--pool-shards 0` behavior).
+/// - `Some(n)` -> `n`.
+fn resolve_cli_pool_shards(pool_shards: Option<usize>) -> usize {
+    match pool_shards {
+        None => 0,
+        Some(0) => {
+            warn!("--pool-shards 0 is deprecated; clamping to 1 shard");
+            1
+        }
+        Some(n) => n,
     }
-    Ok(v)
 }
 
 fn parse_sample_rate(s: &str) -> Result<f64, String> {
@@ -603,7 +612,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         metaserver_addr: cli.metaserver_addr.clone(),
         advertise_addr,
         metaserver_queue_depth: cli.metaserver_queue_depth,
-        pool_shards: cli.pool_shards.unwrap_or(0),
+        pool_shards: resolve_cli_pool_shards(cli.pool_shards),
         backup_reclaimable_percent: cli.backup_reclaimable_percent,
         backup_max_candidates: cli.backup_max_candidates,
         backup_pull_max_bytes: cli.backup_pull_max_bytes as u64,
@@ -790,14 +799,18 @@ mod tests {
     }
 
     #[test]
-    fn cli_pool_shards_defaults_to_auto_and_rejects_zero() {
+    fn cli_pool_shards_defaults_to_auto_and_keeps_zero_compat() {
         let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
         assert_eq!(cli.pool_shards, None);
+        assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 0);
 
         let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "4"]).unwrap();
         assert_eq!(cli.pool_shards, Some(4));
+        assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 4);
 
-        assert!(Cli::try_parse_from(["pegaflow-server", "--pool-shards", "0"]).is_err());
+        let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "0"]).unwrap();
+        assert_eq!(cli.pool_shards, Some(0));
+        assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 1);
     }
 
     #[test]

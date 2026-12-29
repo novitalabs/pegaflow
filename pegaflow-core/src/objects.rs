@@ -1025,6 +1025,7 @@ impl PegaEngine {
         }
         let numa = Some(device.numa);
         let blockwise = self.storage.blockwise_alloc();
+        let max_shard_bytes = self.storage.max_shard_allocation_bytes(numa);
         let mut keep: Vec<Arc<PinnedAllocation>> = Vec::new();
         // Pinned base and allocation of each (write, layer) slot.
         let mut slots: HashMap<(usize, usize), (MappedPinnedPtr, usize)> = HashMap::new();
@@ -1034,11 +1035,13 @@ impl PegaEngine {
         for ((first, layer), list) in &by_layer {
             let len = shapes[list[0]].slice_bytes;
             let slot_len = stride(len);
-            let groups: Vec<&[usize]> = if blockwise {
-                list.chunks(1).collect()
-            } else {
-                vec![&list[..]]
-            };
+            let chunk_size = crate::offload::max_blocks_per_contiguous_alloc(
+                slot_len as usize,
+                list.len(),
+                blockwise,
+                max_shard_bytes,
+            );
+            let groups: Vec<&[usize]> = list.chunks(chunk_size).collect();
             for group in groups {
                 let total = slot_len * group.len() as u64;
                 let alloc = NonZeroU64::new(total)

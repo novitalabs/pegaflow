@@ -340,6 +340,13 @@ impl StorageEngine {
         self.blockwise_alloc
     }
 
+    /// Maximum single contiguous allocation (in bytes) any shard for `numa_node`
+    /// can satisfy even when completely empty.
+    pub(crate) fn max_shard_allocation_bytes(&self, numa_node: Option<NumaNode>) -> u64 {
+        self.allocator
+            .max_allocation_bytes_for_node(numa_node.unwrap_or(NumaNode::UNKNOWN))
+    }
+
     /// Allocate pinned memory, returning `None` if the pool is exhausted after eviction.
     pub(crate) fn allocate(
         &self,
@@ -573,7 +580,9 @@ impl StorageEngine {
         required_bytes: u64,
         target_node: NumaNode,
     ) -> (usize, u64, u64) {
-        if required_bytes == 0 {
+        if required_bytes == 0
+            || required_bytes > self.allocator.max_allocation_bytes_for_node(target_node)
+        {
             return (
                 0,
                 0,
@@ -825,13 +834,19 @@ mod tests {
     #[tokio::test]
     async fn allocate_bounded_reclaim_terminates() {
         // With a tiny pool, allocation of a huge block should fail fast
-        // (not loop forever) thanks to MAX_RECLAIM_ROUNDS.
+        // without looping forever or evicting healthy cached blocks.
         let storage =
             StorageEngine::new_with_config(4096, false, StorageConfig::default(), &[]).unwrap();
+        let key = BlockKey::new("ns".into(), vec![7]);
+        storage.test_insert_cache(key.clone(), Arc::new(SealedBlock::from_slots(Vec::new())));
 
         // Try to allocate more than the entire pool
         let result = storage.allocate(NonZeroU64::new(1 << 30).unwrap(), None);
         assert!(result.is_none(), "should fail, not loop forever");
+        assert!(
+            storage.peek_blocks(&[key])[0].is_some(),
+            "impossible single-shard allocation must not evict cached blocks"
+        );
     }
 
     #[tokio::test]

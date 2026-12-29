@@ -140,6 +140,29 @@ fn build_hashed_insert_entries(namespace: String, layers: Vec<RawSaveLayer>) -> 
         .collect()
 }
 
+/// Compute the maximum number of `stride`-byte blocks that can be placed into
+/// one contiguous pinned allocation without exceeding a single pool shard's
+/// capacity (accounting for the offset-allocator's up-to-1/8 size-class rounding).
+pub(crate) fn max_blocks_per_contiguous_alloc(
+    stride: usize,
+    total_blocks: usize,
+    blockwise: bool,
+    max_shard_bytes: u64,
+) -> usize {
+    if blockwise || total_blocks <= 1 || stride == 0 {
+        return 1;
+    }
+    // Offset-allocator rounds requests up by at most ~1/8 to the next size class,
+    // so keep each contiguous chunk within 3/4 of a shard's capacity to avoid
+    // unfulfillable single-shard allocations when the pool is sharded.
+    let usable_shard_bytes = (max_shard_bytes / 4).saturating_mul(3);
+    if usable_shard_bytes == 0 {
+        return total_blocks;
+    }
+    let max_fit = usize::try_from(usable_shard_bytes / stride as u64).unwrap_or(usize::MAX);
+    max_fit.clamp(1, total_blocks)
+}
+
 /// Drop `(group, hash)` candidates whose group-encoded key already exists in
 /// the read cache. Filtering is per group because groups key the same content
 /// hash independently (e.g. attention block vs. recurrent checkpoint).
@@ -450,14 +473,11 @@ impl PegaEngine {
             for ctx in &mut layer_contexts {
                 let layout = &ctx.layout;
                 let num_blocks = ctx.blocks_to_save.len();
+                let max_shard_bytes = self.storage.max_shard_allocation_bytes(numa_node);
 
-                // Blockwise: allocate once per block; Batch: allocate once for all blocks
-                let alloc_count = if blockwise { num_blocks } else { 1 };
-                let blocks_per_alloc = if blockwise { 1 } else { num_blocks };
-
-                let alloc_pinned = |stride: usize, what: &str| {
+                let alloc_pinned = |stride: usize, count: usize, what: &str| {
                     let alloc_size = (stride as u64)
-                        .checked_mul(blocks_per_alloc as u64)
+                        .checked_mul(count as u64)
                         .and_then(NonZeroU64::new)
                         .ok_or_else(|| {
                             EngineError::Storage(format!("allocation size overflow for {what}"))
@@ -472,13 +492,23 @@ impl PegaEngine {
                 // Allocate pinned memory and construct the host-side RawBlocks in
                 // save order. Strides are padded (SSD-aligned); GPU copies later
                 // use actual (unpadded) sizes, leaving the padding tail unused.
+                // When the pool is sharded, split large layer batches so no single
+                // contiguous request exceeds a shard's capacity.
                 let mut raw_blocks: Vec<RawBlock> = Vec::with_capacity(num_blocks);
-                for _ in 0..alloc_count {
+                let stride = if layout.is_split() {
+                    layout.padded_segment_bytes()
+                } else {
+                    layout.padded_block_bytes()
+                };
+                let max_chunk =
+                    max_blocks_per_contiguous_alloc(stride, num_blocks, blockwise, max_shard_bytes);
+                let mut remaining = num_blocks;
+                while remaining > 0 {
+                    let chunk = remaining.min(max_chunk);
                     if layout.is_split() {
-                        let stride = layout.padded_segment_bytes();
-                        let k_alloc = alloc_pinned(stride, "K segment buffer")?;
-                        let v_alloc = alloc_pinned(stride, "V segment buffer")?;
-                        for i in 0..blocks_per_alloc {
+                        let k_alloc = alloc_pinned(stride, chunk, "K segment buffer")?;
+                        let v_alloc = alloc_pinned(stride, chunk, "V segment buffer")?;
+                        for i in 0..chunk {
                             let offset = i * stride;
                             // Safety: offsets are within the just-made allocations.
                             raw_blocks.push(RawBlock::two_segments(
@@ -495,9 +525,8 @@ impl PegaEngine {
                             ));
                         }
                     } else {
-                        let stride = layout.padded_block_bytes();
-                        let alloc = alloc_pinned(stride, "block buffer")?;
-                        for i in 0..blocks_per_alloc {
+                        let alloc = alloc_pinned(stride, chunk, "block buffer")?;
+                        for i in 0..chunk {
                             // Safety: offset is within the just-made allocation.
                             raw_blocks.push(RawBlock::single_segment(Segment::new(
                                 alloc.mapped_ptr().add(i * stride).host(),
@@ -506,6 +535,7 @@ impl PegaEngine {
                             )));
                         }
                     }
+                    remaining -= chunk;
                 }
 
                 let save_blocks: Vec<TransferBlock> = ctx
