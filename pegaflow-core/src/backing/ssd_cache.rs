@@ -616,7 +616,8 @@ async fn execute_write(task: WriteTask, io: Arc<UringIoEngine>) -> WriteResult {
         task.entry.file_offset,
         &task.block,
     )
-    .await;
+    .await
+    .inspect_err(|e| warn!("SSD cache: write error: {e}"));
 
     let duration_secs = start.elapsed().as_secs_f64();
     (key, result.is_ok(), duration_secs, block_size)
@@ -624,8 +625,7 @@ async fn execute_write(task: WriteTask, io: Arc<UringIoEngine>) -> WriteResult {
 
 /// Write a sealed block to SSD file using writev.
 ///
-/// Uses vectorized I/O to write all slots in a single syscall, reducing overhead
-/// compared to writing each slot separately.
+/// Uses vectorized I/O to reduce overhead compared to writing each slot separately.
 async fn write_block_to_ssd(
     io: &UringIoEngine,
     shard_id: usize,
@@ -633,7 +633,7 @@ async fn write_block_to_ssd(
     block: &SealedBlock,
 ) -> std::io::Result<()> {
     // Build iovecs from RawBlock segments (layout-agnostic)
-    let rx = {
+    let pending = {
         let iovecs: Vec<_> = block
             .slots()
             .iter()
@@ -643,10 +643,7 @@ async fn write_block_to_ssd(
         io.writev_at_async(shard_id, iovecs, offset)?
     };
 
-    rx.await
-        .map_err(|_| std::io::Error::other("writev recv failed"))??;
-
-    Ok(())
+    pending.wait().await
 }
 
 // ============================================================================
@@ -990,27 +987,17 @@ async fn execute_prefetch(task: PrefetchTask, io: Arc<UringIoEngine>) -> SingleP
     };
 
     // Await IO result and rebuild block
-    let expected_len = task.entry.len as usize;
+    let read_result = match read_result {
+        Ok(pending) => pending.wait().await,
+        Err(e) => Err(e),
+    };
     let block = match read_result {
-        Ok(rx) => match rx.await {
-            Ok(Ok(bytes_read)) if bytes_read == expected_len => Some(Arc::new(
-                rebuild_sealed_block_per_slot(task.slot_allocs, &task.entry.slots),
-            )),
-            Ok(Ok(n)) => {
-                warn!("SSD prefetch: short read {} of {} bytes", n, expected_len);
-                None
-            }
-            Ok(Err(e)) => {
-                warn!("SSD prefetch: read error: {}", e);
-                None
-            }
-            Err(_) => {
-                warn!("SSD prefetch: read channel closed");
-                None
-            }
-        },
+        Ok(()) => Some(Arc::new(rebuild_sealed_block_per_slot(
+            task.slot_allocs,
+            &task.entry.slots,
+        ))),
         Err(e) => {
-            warn!("SSD prefetch: failed to submit read: {}", e);
+            warn!("SSD prefetch: read error: {e}");
             None
         }
     };

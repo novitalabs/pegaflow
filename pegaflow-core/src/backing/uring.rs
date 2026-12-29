@@ -16,6 +16,7 @@
 
 use io_uring::{IoUring, opcode, types::Fd};
 use log::{info, warn};
+use smallvec::SmallVec;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::sync::mpsc;
@@ -25,6 +26,8 @@ use tokio::sync::oneshot;
 use super::SSD_ALIGNMENT;
 
 const DEFAULT_URING_THREADS: usize = 16;
+/// Most iovecs Linux accepts in one vectored request; more fail with `EINVAL`.
+const MAX_IOVECS: usize = libc::UIO_MAXIOV as usize;
 
 /// Configuration for io_uring engine.
 #[derive(Debug, Clone)]
@@ -67,6 +70,43 @@ struct IoCtx {
 // via mpsc channel. The raw pointers in iovecs reference pinned memory that
 // outlives the I/O operation (guaranteed by the caller).
 unsafe impl Send for IoCtx {}
+
+/// A submitted vectored transfer, split into parts of at most [`MAX_IOVECS`].
+#[must_use = "the buffers must stay valid until `wait` returns"]
+pub(super) struct PendingIo {
+    expected: usize,
+    parts: SmallVec<[oneshot::Receiver<io::Result<usize>>; 1]>,
+}
+
+impl PendingIo {
+    /// Wait for the whole transfer. Moving fewer bytes than requested is an error.
+    ///
+    /// Every part is awaited even after one fails, because the kernel may still
+    /// be using the caller's buffers for the others.
+    pub(super) async fn wait(self) -> io::Result<()> {
+        let mut transferred = 0;
+        let mut first_err = None;
+        for part in self.parts {
+            match part.await {
+                Ok(Ok(bytes)) => transferred += bytes,
+                Ok(Err(e)) => {
+                    first_err.get_or_insert(e);
+                }
+                Err(_) => {
+                    first_err.get_or_insert_with(|| io::Error::other("io_uring shard exited"));
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None if transferred != self.expected => Err(io::Error::other(format!(
+                "short transfer: {transferred} of {} bytes",
+                self.expected
+            ))),
+            None => Ok(()),
+        }
+    }
+}
 
 struct UringShard {
     rx: mpsc::Receiver<IoCtx>,
@@ -295,111 +335,92 @@ impl UringIoEngine {
         }
     }
 
-    /// Vectorized read (readv) - reads into multiple buffers in a single syscall.
-    ///
-    /// # Arguments
-    /// * `iovecs` - Array of (ptr, len) pairs to read into sequentially
-    /// * `offset` - File offset to start reading
+    /// Read from `offset` into `iovecs` (ptr, len), filling them sequentially.
     ///
     /// # Safety
-    /// Caller must ensure all buffer pointers remain valid until the returned receiver completes.
+    /// Caller must ensure all buffer pointers remain valid until [`PendingIo::wait`] returns.
     pub(super) fn readv_at_async(
         &self,
         shard_id: usize,
         iovecs: Vec<(*mut u8, usize)>,
         offset: u64,
-    ) -> io::Result<oneshot::Receiver<io::Result<usize>>> {
-        if iovecs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "readv requires at least one iovec",
-            ));
-        }
-        Self::validate_direct_io(
-            iovecs.iter().map(|(ptr, len)| (*ptr as usize, *len)),
-            offset,
-        )?;
-
-        let iovecs_libc: Box<[libc::iovec]> = iovecs
-            .iter()
+    ) -> io::Result<PendingIo> {
+        let iovecs = iovecs
+            .into_iter()
             .map(|(ptr, len)| libc::iovec {
-                iov_base: *ptr as *mut libc::c_void,
-                iov_len: *len,
+                iov_base: ptr.cast(),
+                iov_len: len,
             })
             .collect();
-
-        let iovec_count = iovecs_libc.len();
-        let (tx, rx) = oneshot::channel();
-        let ctx = IoCtx {
-            io_type: IoType::Readv,
-            fd: self.fd(shard_id)?,
-            len: iovec_count,
-            offset,
-            complete: tx,
-            iovecs: Some(iovecs_libc),
-        };
-
-        self.pick_tx(shard_id).send(ctx).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!("io_uring readv send failed: {e}"),
-            )
-        })?;
-        Ok(rx)
+        self.submit_vectored(IoType::Readv, shard_id, iovecs, offset)
     }
 
-    /// Vectorized write (writev) - writes multiple buffers in a single syscall.
-    ///
-    /// # Arguments
-    /// * `iovecs` - Array of (ptr, len) pairs to write sequentially
-    /// * `offset` - File offset to start writing
+    /// Write `iovecs` (ptr, len) sequentially, starting at `offset`.
     ///
     /// # Safety
-    /// Caller must ensure all buffer pointers remain valid until the returned receiver completes.
+    /// Caller must ensure all buffer pointers remain valid until [`PendingIo::wait`] returns.
     pub(super) fn writev_at_async(
         &self,
         shard_id: usize,
         iovecs: Vec<(*const u8, usize)>,
         offset: u64,
-    ) -> io::Result<oneshot::Receiver<io::Result<usize>>> {
+    ) -> io::Result<PendingIo> {
+        let iovecs = iovecs
+            .into_iter()
+            .map(|(ptr, len)| libc::iovec {
+                iov_base: ptr.cast_mut().cast(),
+                iov_len: len,
+            })
+            .collect();
+        self.submit_vectored(IoType::Writev, shard_id, iovecs, offset)
+    }
+
+    fn submit_vectored(
+        &self,
+        io_type: IoType,
+        shard_id: usize,
+        iovecs: Vec<libc::iovec>,
+        offset: u64,
+    ) -> io::Result<PendingIo> {
         if iovecs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "writev requires at least one iovec",
+                "vectored I/O requires at least one iovec",
             ));
         }
         Self::validate_direct_io(
-            iovecs.iter().map(|(ptr, len)| (*ptr as usize, *len)),
+            iovecs.iter().map(|v| (v.iov_base as usize, v.iov_len)),
             offset,
         )?;
+        let fd = self.fd(shard_id)?;
+        let shard_tx = self.pick_tx(shard_id);
 
-        // Convert to libc::iovec
-        let iovecs_libc: Box<[libc::iovec]> = iovecs
-            .iter()
-            .map(|(ptr, len)| libc::iovec {
-                iov_base: *ptr as *mut libc::c_void,
-                iov_len: *len,
-            })
-            .collect();
+        let mut expected = 0;
+        let mut parts = SmallVec::new();
+        for chunk in iovecs.chunks(MAX_IOVECS) {
+            let (complete, rx) = oneshot::channel();
+            parts.push(rx);
+            let ctx = IoCtx {
+                io_type,
+                fd,
+                len: chunk.len(),
+                offset: offset + expected as u64,
+                complete,
+                iovecs: Some(chunk.into()),
+            };
+            expected += chunk.iter().map(|v| v.iov_len).sum::<usize>();
 
-        let iovec_count = iovecs_libc.len();
-        let (tx, rx) = oneshot::channel();
-        let ctx = IoCtx {
-            io_type: IoType::Writev,
-            fd: self.fd(shard_id)?,
-            len: iovec_count, // number of iovecs
-            offset,
-            complete: tx,
-            iovecs: Some(iovecs_libc),
-        };
-
-        self.pick_tx(shard_id).send(ctx).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!("io_uring writev send failed: {e}"),
-            )
-        })?;
-        Ok(rx)
+            if let Err(mpsc::SendError(ctx)) = shard_tx.send(ctx) {
+                // Report through the receiver instead of returning: earlier parts
+                // may be in flight, so the caller still has to wait for them.
+                let _ = ctx.complete.send(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "io_uring shard is not running",
+                )));
+                break;
+            }
+        }
+        Ok(PendingIo { expected, parts })
     }
 }
 
@@ -416,6 +437,7 @@ impl Drop for UringIoEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn validate_direct_io_rejects_unaligned_offset() {
@@ -436,5 +458,72 @@ mod tests {
         let iovecs = vec![(SSD_ALIGNMENT, SSD_ALIGNMENT - 1)];
         let err = UringIoEngine::validate_direct_io(iovecs, 0).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[derive(Clone)]
+    #[repr(align(512))]
+    struct Sector([u8; SSD_ALIGNMENT]);
+
+    /// Single-threaded engine, or `None` where io_uring is blocked (e.g. seccomp).
+    fn engine(fd: RawFd) -> Option<UringIoEngine> {
+        let cfg = UringConfig {
+            threads: 1,
+            ..UringConfig::default()
+        };
+        UringIoEngine::new_multi(vec![fd], cfg)
+            .inspect_err(|e| eprintln!("Skipping test: io_uring is not available: {e}"))
+            .ok()
+    }
+
+    #[tokio::test]
+    async fn transfers_beyond_the_iovec_limit_round_trip() {
+        let file = tempfile::tempfile().unwrap();
+        let Some(io) = engine(file.as_raw_fd()) else {
+            return;
+        };
+        let offset = SSD_ALIGNMENT as u64;
+        let src: Vec<Sector> = (0..2 * MAX_IOVECS + 1)
+            .map(|i| {
+                let mut sector = Sector([0; SSD_ALIGNMENT]);
+                sector.0[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                sector
+            })
+            .collect();
+        let mut dst = vec![Sector([0; SSD_ALIGNMENT]); src.len()];
+
+        let write = src.iter().map(|s| (s.0.as_ptr(), s.0.len())).collect();
+        let write = io.writev_at_async(0, write, offset).unwrap();
+        write.wait().await.unwrap();
+        let read = dst
+            .iter_mut()
+            .map(|s| (s.0.as_mut_ptr(), s.0.len()))
+            .collect();
+        let read = io.readv_at_async(0, read, offset).unwrap();
+        read.wait().await.unwrap();
+
+        assert!(src.iter().zip(&dst).all(|(a, b)| a.0 == b.0));
+    }
+
+    #[tokio::test]
+    async fn short_write_is_an_error() {
+        // A non-blocking pipe accepts only what fits its buffer, which gives a
+        // deterministic partial write.
+        let (_reader, writer) = std::io::pipe().unwrap();
+        // SAFETY: `writer` is an open descriptor owned by this test.
+        let capacity = unsafe {
+            assert_eq!(
+                libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+                0
+            );
+            libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ)
+        };
+        let Some(io) = engine(writer.as_raw_fd()) else {
+            return;
+        };
+        let src = vec![Sector([7; SSD_ALIGNMENT]); 2 * capacity as usize / SSD_ALIGNMENT];
+        let iovecs = src.iter().map(|s| (s.0.as_ptr(), s.0.len())).collect();
+        let write = io.writev_at_async(0, iovecs, 0).unwrap();
+        let err = write.wait().await.unwrap_err();
+        assert!(err.to_string().contains("short transfer"), "{err}");
     }
 }
