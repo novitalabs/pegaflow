@@ -38,8 +38,9 @@ class TpShardQueryClient:
         wait_for_full_prefix: bool,
     ) -> ShardedQueryReady | None:
         results: list[QueryReady] = []
+        leases: list[bytes] = []
         try:
-            for client in self._clients:
+            for index, client in enumerate(self._clients):
                 result = client.query_prefetch(
                     instance_id,
                     block_hashes,
@@ -47,18 +48,22 @@ class TpShardQueryClient:
                     wait_for_full_prefix=wait_for_full_prefix,
                 )
                 if isinstance(result, QueryLoading):
-                    self.release(tuple(ready.lease for ready in results), req_id)
-                    return None
+                    leases.append(b"")
+                    continue
                 if not isinstance(result, QueryReady):
                     raise TypeError(f"query_prefetch returned unexpected outcome {type(result)!r}")
                 results.append(result)
-                self._validate_ready(result, len(block_hashes), len(results) - 1)
+                leases.append(result.lease)
+                self._validate_ready(result, len(block_hashes), index)
         except Exception:
-            self.release(tuple(ready.lease for ready in results), req_id)
+            self.release(tuple(leases), req_id)
             raise
 
+        if len(results) != len(self._clients):
+            self.release(tuple(leases), req_id)
+            return None
+
         common_blocks = min(result.num_hit_blocks for result in results)
-        leases = [result.lease for result in results]
         if common_blocks == 0:
             self.release(tuple(leases), req_id)
             return ShardedQueryReady(0, tuple(b"" for _ in results))
