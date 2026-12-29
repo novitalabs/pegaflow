@@ -19,16 +19,20 @@
 //!   `cudaHostRegister(Mapped)` backings.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::fs;
 use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
-use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg, sys};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg, sys,
+};
 use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts, sys as nvrtc_sys};
 use log::{debug, info, warn};
+use parking_lot::Mutex;
 
 use crate::EngineError;
 use crate::transfer::{CopyDesc, TransferBackend, TransferMode, quarantine_buffer};
@@ -241,6 +245,9 @@ fn resolve_nvrtc_arch(ctx: &Arc<CudaContext>, lib: &DynLib) -> Result<String, St
 
 /// Compile CUDA C source via NVRTC targeting the architecture dynamically
 /// probed for `ctx` (or `PEGAFLOW_PPU_ARCH` when explicitly set).
+///
+/// Compiled PTX is cached in-process by `(arch, src)` so spawning multiple
+/// workers across devices/instances avoids redundant NVRTC invocations.
 pub(crate) fn compile_ptx_for_device(ctx: &Arc<CudaContext>, src: &str) -> Result<Ptx, String> {
     let lib = DynLib::open_nvrtc()
         .ok_or_else(|| "PPU NVRTC unavailable: failed to load libnvrtc".to_owned())?;
@@ -248,12 +255,20 @@ pub(crate) fn compile_ptx_for_device(ctx: &Arc<CudaContext>, src: &str) -> Resul
         return Err(format!("PPU NVRTC missing required symbol: {missing}"));
     }
     let arch = resolve_nvrtc_arch(ctx, &lib)?;
+    static PTX_CACHE: OnceLock<Mutex<HashMap<(String, String), Ptx>>> = OnceLock::new();
+    let cache = PTX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (arch.clone(), src.to_owned());
+    if let Some(cached) = cache.lock().get(&key).cloned() {
+        return Ok(cached);
+    }
     let opts = CompileOptions {
         options: vec![format!("--gpu-architecture={arch}")],
         ..Default::default()
     };
-    compile_ptx_with_opts(src, opts)
-        .map_err(|e| format!("PPU NVRTC compile ({arch}) failed: {e:?}"))
+    let ptx = compile_ptx_with_opts(src, opts)
+        .map_err(|e| format!("PPU NVRTC compile ({arch}) failed: {e:?}"))?;
+    cache.lock().insert(key, ptx.clone());
+    Ok(ptx)
 }
 
 #[derive(Debug, Clone)]
@@ -672,16 +687,16 @@ impl KernelDescState {
         }
     }
 
-    fn launch<O: TransferOps>(
+    /// Prepare the mapped descriptor buffer (`wait_for_reuse`, grow/alloc if
+    /// needed, and populate descriptors) BEFORE submitting any auxiliary DMA
+    /// copies so descriptor allocation or sync errors never leave auxiliary
+    /// DMA streams in flight.
+    fn prepare<O: TransferOps>(
         &mut self,
         items: &[MergedCopy],
         host_is_src: bool,
-        main_stream: sys::CUstream,
         ops: &O,
-    ) -> Result<(), String> {
-        if items.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<(u64, i32), String> {
         let n = items.len();
         let n_arg =
             i32::try_from(n).map_err(|_| format!("PPU copy kernel batch too large: {n}"))?;
@@ -702,8 +717,16 @@ impl KernelDescState {
             .as_mut()
             .ok_or_else(|| "PPU descriptor buffer unexpectedly empty".to_owned())?;
         buf.write_descriptors(items, host_is_src);
-        let desc_dev = buf.device;
+        Ok((buf.device, n_arg))
+    }
 
+    fn launch_prepared<O: TransferOps>(
+        &mut self,
+        desc_dev: u64,
+        n_arg: i32,
+        main_stream: sys::CUstream,
+        ops: &O,
+    ) -> Result<(), String> {
         ops.launch_copy_kernel(desc_dev, n_arg)?;
 
         // Mark descriptors in flight and record a completion event on `main_stream`.
@@ -735,11 +758,26 @@ struct PpuKernel {
 }
 
 impl PpuKernel {
-    fn new(ctx: &Arc<CudaContext>) -> Result<Self, String> {
+    fn load_module_cached(ctx: &Arc<CudaContext>) -> Result<Arc<CudaModule>, String> {
+        static MODULE_CACHE: OnceLock<Mutex<HashMap<usize, Weak<CudaModule>>>> = OnceLock::new();
+        let cache = MODULE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let ctx_key = ctx.cu_ctx() as usize;
+        if let Some(module) = cache.lock().get(&ctx_key).and_then(Weak::upgrade) {
+            return Ok(module);
+        }
+
         let ptx = compile_ptx_for_device(ctx, PPU_COPY_KERNEL_SRC)?;
         let module = ctx
             .load_module(ptx)
             .map_err(|e| format!("PPU load_module failed: {e:?}"))?;
+        let mut guard = cache.lock();
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        guard.insert(ctx_key, Arc::downgrade(&module));
+        Ok(module)
+    }
+
+    fn new(ctx: &Arc<CudaContext>) -> Result<Self, String> {
+        let module = Self::load_module_cached(ctx)?;
         let func = module
             .load_function("pega_batch_copy_ppu")
             .map_err(|e| format!("PPU load_function failed: {e:?}"))?;
@@ -915,6 +953,24 @@ impl TransferCore {
             return Self::submit_dma(ops, large[0], host_is_src, main_stream);
         }
 
+        // Prepare mapped descriptors BEFORE submitting any auxiliary DMA copies
+        // so allocation/sync failures never leave partial GPU work in flight.
+        let prepared_kernel = if !small.is_empty()
+            && let Some(ref state) = self.desc_state
+        {
+            let mut guard = state.borrow_mut();
+            let prep_res = guard.prepare(&small, host_is_src, ops);
+            drop(guard);
+            match prep_res {
+                Ok(prepared) => Some(prepared),
+                Err(err) => {
+                    return Err(self.drain_submitted_on_error(ops, 0, None, err));
+                }
+            }
+        } else {
+            None
+        };
+
         let mut submitted_dma = 0usize;
         let mut submitted_main = false;
 
@@ -922,7 +978,7 @@ impl TransferCore {
         // running concurrently with the small-copy kernel on `main_stream`.
         let active_dma = if large.is_empty() {
             0
-        } else if small.is_empty() && self.dma_streams.len() <= 1 {
+        } else if prepared_kernel.is_none() && self.dma_streams.len() <= 1 {
             for m in &large {
                 if let Err(err) = Self::submit_dma(ops, *m, host_is_src, main_stream) {
                     return Err(self.drain_submitted_on_error(
@@ -957,11 +1013,11 @@ impl TransferCore {
             k
         };
 
-        if !small.is_empty()
+        if let Some((desc_dev, n_arg)) = prepared_kernel
             && let Some(ref state) = self.desc_state
         {
             let mut guard = state.borrow_mut();
-            let launch_res = guard.launch(&small, host_is_src, main_stream, ops);
+            let launch_res = guard.launch_prepared(desc_dev, n_arg, main_stream, ops);
             drop(guard);
             if let Err(err) = launch_res {
                 return Err(self.drain_submitted_on_error(
@@ -1406,6 +1462,7 @@ mod tests {
     #[derive(Default)]
     struct MockOps {
         fail_memcpy_on_call: Option<usize>,
+        fail_desc_alloc: Cell<bool>,
         fail_kernel_launch: Cell<bool>,
         fail_join_record: Cell<bool>,
         fail_stream_sync: Cell<bool>,
@@ -1507,6 +1564,9 @@ mod tests {
         }
 
         fn alloc_desc_buf(&self, min_u64: usize) -> Result<MappedDescBuf, String> {
+            if self.fail_desc_alloc.get() {
+                return Err("injected desc alloc failure".to_owned());
+            }
             let cap_u64 = min_u64.next_power_of_two().max(16);
             let boxed: Box<[MaybeUninit<u64>]> =
                 vec![MaybeUninit::uninit(); cap_u64].into_boxed_slice();
@@ -1559,6 +1619,18 @@ mod tests {
             desc(0x30_0000, base, 0x3_0000, 4096, 0, 2),
             desc(0x40_0000, base, 0x4_0000, 4096, 0, 3),
         ];
+
+        // Descriptor allocation failure must abort BEFORE submitting any DMA work.
+        let core_alloc_fail = make_core(true);
+        let ops_alloc_fail = MockOps::default();
+        ops_alloc_fail.fail_desc_alloc.set(true);
+        let err = core_alloc_fail
+            .execute(&copies, true, fake_stream(1), &ops_alloc_fail)
+            .unwrap_err();
+        assert!(err.contains("injected desc alloc failure"), "{err}");
+        assert!(ops_alloc_fail.memcpy_calls.borrow().is_empty());
+        assert!(ops_alloc_fail.synced_streams.borrow().is_empty());
+        assert!(!core_alloc_fail.is_poisoned());
 
         let err = core
             .execute(&copies, true, fake_stream(1), &ops)
@@ -1620,6 +1692,18 @@ mod tests {
             desc(0x20_0000, base, 0x2_0000, 4096, 0, 1),
             desc(0x30_0000, base, 0x3_0000, 4096, 0, 2),
         ];
+
+        // Descriptor allocation failure must abort BEFORE submitting any DMA work.
+        let core_alloc_fail = make_core(true);
+        let ops_alloc_fail = MockOps::default();
+        ops_alloc_fail.fail_desc_alloc.set(true);
+        let err = core_alloc_fail
+            .execute(&copies, true, fake_stream(1), &ops_alloc_fail)
+            .unwrap_err();
+        assert!(err.contains("injected desc alloc failure"), "{err}");
+        assert!(ops_alloc_fail.memcpy_calls.borrow().is_empty());
+        assert!(ops_alloc_fail.synced_streams.borrow().is_empty());
+        assert!(!core_alloc_fail.is_poisoned());
 
         let err = core
             .execute(&copies, true, fake_stream(1), &ops)
@@ -1773,6 +1857,27 @@ mod tests {
             .collect();
         descs.reverse();
 
+        // Also include a contiguous run within the same allocation (device_allocation=1,
+        // host_allocation=9999) shuffled out of order to exercise sort_and_merge on GPU.
+        let contig_seg = 4096usize;
+        let contig_count = 4usize;
+        let contig_base_start = offsets[0].0;
+        let mut contig_descs: Vec<CopyDesc> = (0..contig_count)
+            .map(|k| {
+                let off = contig_base_start + k * contig_seg;
+                CopyDesc {
+                    device: d_ptr + off as u64,
+                    host: unsafe { h_ptr.cast::<u8>().add(off) },
+                    host_device: h_dev + off as u64,
+                    size: contig_seg,
+                    device_allocation: 1,
+                    host_allocation: 9999,
+                }
+            })
+            .collect();
+        contig_descs.swap(0, 2);
+        contig_descs.swap(1, 3);
+
         let backends: [&dyn TransferBackend; 3] = [&ppu_direct, &ppu_kernel, &direct];
         for b in backends {
             host_slice.copy_from_slice(&pattern);
@@ -1789,6 +1894,39 @@ mod tests {
                 sys::CUresult::CUDA_SUCCESS
             );
             assert_eq!(got, pattern, "H2D mismatch for {}", b.name());
+
+            // Contiguous same-allocation shuffled H2D check.
+            let contig_len = contig_seg * contig_count;
+            let contig_zeros = vec![0u8; contig_len];
+            assert_eq!(
+                unsafe {
+                    sys::cuMemcpyHtoD_v2(
+                        d_ptr + contig_base_start as u64,
+                        contig_zeros.as_ptr().cast(),
+                        contig_len,
+                    )
+                },
+                sys::CUresult::CUDA_SUCCESS
+            );
+            b.h2d(&contig_descs, &stream).expect("contig h2d");
+            stream.synchronize().expect("contig sync");
+            let mut got_contig = vec![0u8; contig_len];
+            assert_eq!(
+                unsafe {
+                    sys::cuMemcpyDtoH_v2(
+                        got_contig.as_mut_ptr().cast(),
+                        d_ptr + contig_base_start as u64,
+                        contig_len,
+                    )
+                },
+                sys::CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                got_contig,
+                &pattern[contig_base_start..contig_base_start + contig_len],
+                "contiguous merged H2D mismatch for {}",
+                b.name()
+            );
         }
 
         for b in backends {
@@ -1800,6 +1938,18 @@ mod tests {
             b.d2h(&descs, &stream).expect("d2h");
             stream.synchronize().expect("sync");
             assert_eq!(host_slice, &pattern[..], "D2H mismatch for {}", b.name());
+
+            // Contiguous same-allocation shuffled D2H check.
+            let contig_len = contig_seg * contig_count;
+            host_slice[contig_base_start..contig_base_start + contig_len].fill(0);
+            b.d2h(&contig_descs, &stream).expect("contig d2h");
+            stream.synchronize().expect("contig d2h sync");
+            assert_eq!(
+                &host_slice[contig_base_start..contig_base_start + contig_len],
+                &pattern[contig_base_start..contig_base_start + contig_len],
+                "contiguous merged D2H mismatch for {}",
+                b.name()
+            );
         }
 
         // Overlapping H2D destination check: two distinct host sources target d_ptr + 0;
