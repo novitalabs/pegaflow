@@ -16,9 +16,7 @@ use super::oplog::{Cursor, RedisLog};
 use crate::store::BlockHashStore;
 use crate::store::snapshot::WORKERS;
 
-pub(super) static SNAPSHOT: LazyLock<Script> =
-    LazyLock::new(|| Script::new(include_str!("snapshot.lua")));
-const READ_AHEAD: usize = 4;
+static SNAPSHOT: LazyLock<Script> = LazyLock::new(|| Script::new(include_str!("snapshot.lua")));
 
 #[derive(Default)]
 pub(super) struct Builder {
@@ -120,6 +118,35 @@ impl Builder {
     }
 }
 
+// Read the generation and one complete record chunk atomically. Keeping the
+// payload out of Lua lets Redis serve writes between the small reads.
+pub(super) async fn fetch_chunk(
+    log: &RedisLog,
+    conn: &mut MultiplexedConnection,
+    previous: &mut bool,
+    upload_id: &str,
+    index: usize,
+) -> Result<Vec<u8>> {
+    loop {
+        let key = if *previous {
+            &log.previous
+        } else {
+            &log.current
+        };
+        let (id, bytes): (Option<String>, Option<Vec<u8>>) = cmd("HMGET")
+            .arg(key)
+            .arg("id")
+            .arg(index)
+            .query_async(conn)
+            .await?;
+        if id.as_deref() == Some(upload_id) {
+            return bytes.context("missing snapshot chunk");
+        }
+        ensure!(!*previous, "snapshot rotated out");
+        *previous = true;
+    }
+}
+
 async fn restore_from(
     log: &RedisLog,
     conn: &mut MultiplexedConnection,
@@ -169,30 +196,22 @@ async fn restore_from(
     let image =
         Arc::new(tokio::task::spawn_blocking(move || replica.begin_restore(&header)).await??);
     let mut workers = JoinSet::new();
-    for first in (1..checksums.len()).step_by(READ_AHEAD) {
-        let end = (first + READ_AHEAD).min(checksums.len());
-        let chunks: Vec<Vec<u8>> = log
-            .script(&SNAPSHOT, "fetch", "")
-            .arg(&upload_id)
-            .arg((first..end).collect::<Vec<_>>())
-            .invoke_async(conn)
-            .await?;
-        for (i, bytes) in (first..end).zip(chunks) {
-            if workers.len() == WORKERS
-                && let Some(done) = workers.join_next().await
-            {
-                done??;
-            }
-            let partial = image.clone();
-            let checksum = checksums[i];
-            workers.spawn_blocking(move || {
-                ensure!(
-                    crc32fast::hash(&bytes) == checksum,
-                    "invalid snapshot chunk {i}"
-                );
-                partial.decode(&bytes)
-            });
+    let mut previous = key == log.previous;
+    for (i, checksum) in checksums.into_iter().enumerate().skip(1) {
+        if workers.len() == WORKERS
+            && let Some(done) = workers.join_next().await
+        {
+            done??;
         }
+        let bytes = fetch_chunk(log, conn, &mut previous, &upload_id, i).await?;
+        let partial = image.clone();
+        workers.spawn_blocking(move || {
+            ensure!(
+                crc32fast::hash(&bytes) == checksum,
+                "invalid snapshot chunk {i}"
+            );
+            partial.decode(&bytes)
+        });
     }
     while let Some(result) = workers.join_next().await {
         result??;

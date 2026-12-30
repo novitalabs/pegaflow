@@ -169,8 +169,8 @@ the log is full. The staging key expires after 60 seconds of inactivity.
 Publication checks the lease and upload ID and atomically rotates two images.
 Normally the log retains one additional generation before the older image.
 At 75% of the write budget, trimming can advance to that older image's anchor.
-Recovery follows the same upload ID across rotation, fetches up to four chunks
-per read and overlaps downloads with up to eight parallel decode jobs. The
+Recovery reads each chunk and its upload ID together, follows the same ID
+across rotation and overlaps downloads with up to eight parallel decode jobs. The
 standby validates the manifest, anchor, checksums and key count before replacing
 its index. A standby whose cursor has fallen behind the retained log first
 releases its unusable index in parallel. It remains ineligible for promotion

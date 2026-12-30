@@ -401,21 +401,17 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         );
     }
     // A download begun before publication can continue through one rotation.
-    let read = |id: &str| {
-        let mut request = log.script(&snapshot::SNAPSHOT, "fetch", "");
-        request.arg(id).arg(0);
-        request
-    };
-    let rotated: Vec<Vec<u8>> = read(&generations[2]).invoke_async(&mut conn).await?;
-    let previous: Vec<u8> = redis::cmd("HGET")
+    let mut previous = false;
+    let rotated = snapshot::fetch_chunk(&log, &mut conn, &mut previous, &generations[2], 0).await?;
+    assert!(previous);
+    let expected: Vec<u8> = redis::cmd("HGET")
         .arg(&log.previous)
         .arg(0)
         .query_async(&mut conn)
         .await?;
-    assert_eq!(rotated, [previous]);
+    assert_eq!(rotated, expected);
     assert!(
-        read(&generations[1])
-            .invoke_async::<Vec<Vec<u8>>>(&mut conn)
+        snapshot::fetch_chunk(&log, &mut conn, &mut previous, &generations[1], 0)
             .await
             .is_err()
     );
