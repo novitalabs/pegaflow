@@ -796,6 +796,17 @@ fn chunk_slot_refs(refs: &[SlotRef], chunk_bytes: u64) -> Result<Vec<PrefetchChu
     Ok(chunks)
 }
 
+/// Cap the SSD prefetch chunk limit to what a single pinned-pool shard can
+/// satisfy so sharded pools with smaller shards never attempt unfulfillable
+/// whole-batch prefetch allocations.
+fn effective_prefetch_chunk_bytes(max_shard_bytes: u64) -> u64 {
+    if max_shard_bytes == 0 {
+        SSD_PREFETCH_CHUNK_BYTES
+    } else {
+        SSD_PREFETCH_CHUNK_BYTES.min(max_shard_bytes)
+    }
+}
+
 /// Allocate per-slot memory grouped by NUMA, build PrefetchTasks, and enqueue.
 /// Returns false if the task channel is closed (should exit).
 async fn dispatch_prefetch_batch(
@@ -817,7 +828,8 @@ async fn dispatch_prefetch_batch(
         .collect();
 
     for (numa_node, refs) in &numa_groups {
-        let chunks = match chunk_slot_refs(refs, SSD_PREFETCH_CHUNK_BYTES) {
+        let chunk_limit = effective_prefetch_chunk_bytes(store.max_shard_bytes(*numa_node));
+        let chunks = match chunk_slot_refs(refs, chunk_limit) {
             Ok(chunks) => chunks,
             Err(err) => {
                 warn!("SSD prefetch dispatcher: {err}, failing entire batch");
@@ -1441,5 +1453,30 @@ mod tests {
 
         assert_eq!(allocation_sizes, vec![200, 200]);
         assert_eq!(allocation_sizes.iter().sum::<u64>(), 400);
+    }
+
+    #[test]
+    fn test_prefetch_chunk_limit_caps_to_single_shard_capacity() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(effective_prefetch_chunk_bytes(0), SSD_PREFETCH_CHUNK_BYTES);
+        assert_eq!(
+            effective_prefetch_chunk_bytes(512 * MIB),
+            SSD_PREFETCH_CHUNK_BYTES
+        );
+        assert_eq!(effective_prefetch_chunk_bytes(128 * MIB), 128 * MIB);
+
+        // 160 MiB prefetch (10 × 16 MiB) on a pool with 128 MiB shards must
+        // split into ≤128 MiB chunks instead of requesting a single 160 MiB slab.
+        let refs = (0..10)
+            .map(|slot_idx| SlotRef {
+                block_idx: 0,
+                slot_idx,
+                size: 16 * MIB,
+            })
+            .collect::<Vec<_>>();
+        let chunk_limit = effective_prefetch_chunk_bytes(128 * MIB);
+        let chunks = chunk_slot_refs(&refs, chunk_limit).unwrap();
+        let sizes: Vec<u64> = chunks.iter().map(|c| c.size).collect();
+        assert_eq!(sizes, vec![128 * MIB, 32 * MIB]);
     }
 }

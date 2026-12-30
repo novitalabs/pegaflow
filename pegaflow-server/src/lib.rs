@@ -145,8 +145,10 @@ pub struct Cli {
 
     /// Number of shards for the pinned memory pool (reduces allocator lock contention).
     /// The pool is split into this many independent sub-pools with round-robin allocation.
-    #[arg(long, default_value_t = 1)]
-    pub pool_shards: usize,
+    /// Defaults to 1, or auto-selected per NUMA topology when built with `--features ppu`.
+    /// Passing `0` is accepted for backwards compatibility and clamps to 1 shard.
+    #[arg(long)]
+    pub pool_shards: Option<usize>,
 
     /// Allocate each block separately instead of contiguous batch allocation.
     /// Reduces memory fragmentation when blocks are freed in different order.
@@ -319,6 +321,22 @@ fn format_hll_window_label(duration: Duration) -> String {
         format!("{}m", secs / 60)
     } else {
         format!("{secs}s")
+    }
+}
+
+/// Resolve CLI `--pool-shards` into `StorageConfig::pool_shards`.
+///
+/// - `None` (omitted) -> `0` (auto-select in `PegaEngine`).
+/// - `Some(0)` -> `1` (legacy compatibility with prior `--pool-shards 0` behavior).
+/// - `Some(n)` -> `n`.
+fn resolve_cli_pool_shards(pool_shards: Option<usize>) -> usize {
+    match pool_shards {
+        None => 0,
+        Some(0) => {
+            warn!("--pool-shards 0 is deprecated; clamping to 1 shard");
+            1
+        }
+        Some(n) => n,
     }
 }
 
@@ -594,18 +612,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         metaserver_addr: cli.metaserver_addr.clone(),
         advertise_addr,
         metaserver_queue_depth: cli.metaserver_queue_depth,
-        pool_shards: cli.pool_shards,
+        pool_shards: resolve_cli_pool_shards(cli.pool_shards),
         backup_reclaimable_percent: cli.backup_reclaimable_percent,
         backup_max_candidates: cli.backup_max_candidates,
         backup_pull_max_bytes: cli.backup_pull_max_bytes as u64,
         backup_max_bandwidth: cli.backup_max_bandwidth as u64,
     };
 
-    if cli.pool_shards > 1 {
-        info!(
-            "Pinned memory pool sharding enabled: {} shards",
-            cli.pool_shards
-        );
+    if let Some(pool_shards) = cli.pool_shards
+        && pool_shards > 1
+    {
+        info!("Pinned memory pool sharding enabled: {pool_shards} shards");
     }
     if cli.enable_lfu_admission {
         info!("TinyLFU cache admission enabled");
@@ -779,6 +796,21 @@ mod tests {
             expected_hll_windows()
         );
         assert_eq!(cli.metric_hll_bucket_bits, 16);
+    }
+
+    #[test]
+    fn cli_pool_shards_defaults_to_auto_and_keeps_zero_compat() {
+        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
+        assert_eq!(cli.pool_shards, None);
+        assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 0);
+
+        let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "4"]).unwrap();
+        assert_eq!(cli.pool_shards, Some(4));
+        assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 4);
+
+        let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "0"]).unwrap();
+        assert_eq!(cli.pool_shards, Some(0));
+        assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 1);
     }
 
     #[test]

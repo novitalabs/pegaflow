@@ -13,6 +13,7 @@ cuda-12 = ["pegaflow-core/cuda-12"]
 cuda-13 = ["pegaflow-core/cuda-13"]
 rdma = ["pegaflow-core/rdma"]
 tracing = ["fastrace", "pegaflow-core/tracing"]
+ppu = ["pegaflow-core/ppu"]
 
 [lib]
 name = "pegaflow_server"

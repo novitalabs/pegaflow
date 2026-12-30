@@ -13,7 +13,9 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use crate::backing::{AllocateFn, DEFAULT_MAX_PREFETCH_BLOCKS, SsdBackingStore, SsdCacheConfig};
+use crate::backing::{
+    AllocateFn, DEFAULT_MAX_PREFETCH_BLOCKS, MaxShardBytesFn, SsdBackingStore, SsdCacheConfig,
+};
 #[cfg(feature = "rdma")]
 use crate::backing::{AllocateManyFn, RdmaFetchStore, RdmaTransport};
 use crate::block::{BlockKey, PrefetchStatus, SealedBlock};
@@ -72,6 +74,8 @@ pub struct StorageConfig {
     /// MetaServer registration queue depth.
     pub metaserver_queue_depth: usize,
     /// Number of shards for the pinned memory pool (reduces allocator lock contention).
+    /// `0` auto-selects based on the build target and NUMA topology (`1` by default,
+    /// max devices per NUMA node under feature `ppu`).
     pub pool_shards: usize,
     /// Share of the cache, in percent, that decode backups keep reclaimable.
     pub backup_reclaimable_percent: u64,
@@ -223,6 +227,8 @@ impl StorageEngine {
         }
 
         let is_numa = allocator.is_numa();
+        #[cfg(feature = "rdma")]
+        let local_numa_nodes = allocator.numa_nodes();
         let engine = Arc::new_cyclic(move |weak_engine: &Weak<Self>| {
             // Build shared allocate_fn for backing stores.
             let alloc_weak = weak_engine.clone();
@@ -231,9 +237,22 @@ impl StorageEngine {
                     .upgrade()
                     .and_then(|engine| engine.allocate(NonZeroU64::new(size)?, numa_node))
             });
+            let shard_weak = weak_engine.clone();
+            let max_shard_bytes_fn: MaxShardBytesFn = Arc::new(move |numa_node| {
+                shard_weak
+                    .upgrade()
+                    .map(|engine| engine.max_shard_allocation_bytes(numa_node))
+                    .unwrap_or(0)
+            });
 
-            let ssd_store = ssd_cache_config
-                .map(|cfg| crate::backing::new_ssd(cfg, allocate_fn.clone(), is_numa));
+            let ssd_store = ssd_cache_config.map(|cfg| {
+                crate::backing::new_ssd(
+                    cfg,
+                    allocate_fn.clone(),
+                    Arc::clone(&max_shard_bytes_fn),
+                    is_numa,
+                )
+            });
 
             #[cfg(feature = "rdma")]
             let allocate_many_fn: AllocateManyFn = {
@@ -256,6 +275,8 @@ impl StorageEngine {
                     Arc::clone(ms),
                     Arc::clone(rdma),
                     allocate_many_fn,
+                    Arc::clone(&max_shard_bytes_fn),
+                    local_numa_nodes,
                     advertise,
                 )))
             });
@@ -338,8 +359,17 @@ impl StorageEngine {
         self.blockwise_alloc
     }
 
-    /// Allocate pinned memory, returning `None` if the pool is exhausted after eviction.
-    pub(crate) fn allocate(
+    /// Maximum single contiguous allocation (in bytes) any shard for `numa_node`
+    /// can satisfy even when completely empty.
+    pub(crate) fn max_shard_allocation_bytes(&self, numa_node: Option<NumaNode>) -> u64 {
+        self.allocator
+            .max_allocation_bytes_for_node(numa_node.unwrap_or(NumaNode::UNKNOWN))
+    }
+
+    /// Allocate pinned memory with eviction, without logging exhaustion or
+    /// bumping the exhaustion metric when callers intend to retry with a
+    /// smaller chunk size.
+    pub(crate) fn try_allocate(
         &self,
         size: NonZeroU64,
         numa_node: Option<NumaNode>,
@@ -357,18 +387,26 @@ impl StorageEngine {
 
             if freed_blocks == 0 && largest_free < requested_bytes {
                 // Final retry: absorb concurrent frees that may have raced with reclaim probing.
-                if let Some(alloc) = self.allocator.allocate(size, node) {
-                    return Some(alloc);
-                }
-                break;
+                return self.allocator.allocate(size, node);
             }
+        }
+    }
+
+    /// Allocate pinned memory, returning `None` if the pool is exhausted after eviction.
+    pub(crate) fn allocate(
+        &self,
+        size: NonZeroU64,
+        numa_node: Option<NumaNode>,
+    ) -> Option<Arc<PinnedAllocation>> {
+        if let Some(alloc) = self.try_allocate(size, numa_node) {
+            return Some(alloc);
         }
 
         let (used, total) = self.allocator.usage();
         log::error!(
             "Pinned memory pool exhausted; cannot satisfy allocation: \
              requested={} used={} total={} numa={:?}",
-            ByteSize(requested_bytes),
+            ByteSize(size.get()),
             ByteSize(used),
             ByteSize(total),
             numa_node
@@ -571,7 +609,9 @@ impl StorageEngine {
         required_bytes: u64,
         target_node: NumaNode,
     ) -> (usize, u64, u64) {
-        if required_bytes == 0 {
+        if required_bytes == 0
+            || required_bytes > self.allocator.max_allocation_bytes_for_node(target_node)
+        {
             return (
                 0,
                 0,
@@ -823,13 +863,19 @@ mod tests {
     #[tokio::test]
     async fn allocate_bounded_reclaim_terminates() {
         // With a tiny pool, allocation of a huge block should fail fast
-        // (not loop forever) thanks to MAX_RECLAIM_ROUNDS.
+        // without looping forever or evicting healthy cached blocks.
         let storage =
             StorageEngine::new_with_config(4096, false, StorageConfig::default(), &[]).unwrap();
+        let key = BlockKey::new("ns".into(), vec![7]);
+        storage.test_insert_cache(key.clone(), Arc::new(SealedBlock::from_slots(Vec::new())));
 
         // Try to allocate more than the entire pool
         let result = storage.allocate(NonZeroU64::new(1 << 30).unwrap(), None);
         assert!(result.is_none(), "should fail, not loop forever");
+        assert!(
+            storage.peek_blocks(&[key])[0].is_some(),
+            "impossible single-shard allocation must not evict cached blocks"
+        );
     }
 
     #[tokio::test]

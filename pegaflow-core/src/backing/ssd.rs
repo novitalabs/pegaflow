@@ -17,7 +17,7 @@ use super::ssd_cache::{
     ssd_prefetch_loop, ssd_writer_loop,
 };
 use super::uring::{UringConfig, UringIoEngine};
-use super::{AllocateFn, PrefetchResult};
+use super::{AllocateFn, MaxShardBytesFn, PrefetchResult};
 
 struct SsdInner {
     ring: SsdRingBuffer,
@@ -31,6 +31,7 @@ pub(crate) struct SsdBackingStore {
     prefetch_tx: tokio::sync::mpsc::Sender<PrefetchBatch>,
     inner: Mutex<SsdInner>,
     allocate_fn: AllocateFn,
+    max_shard_bytes_fn: MaxShardBytesFn,
     is_numa: bool,
 }
 
@@ -38,6 +39,7 @@ impl SsdBackingStore {
     pub(super) fn new(
         config: SsdCacheConfig,
         allocate_fn: AllocateFn,
+        max_shard_bytes_fn: MaxShardBytesFn,
         is_numa: bool,
     ) -> std::io::Result<Arc<Self>> {
         use std::fs::OpenOptions;
@@ -85,6 +87,7 @@ impl SsdBackingStore {
                 ring: SsdRingBuffer::new_sharded(vec![shard_capacity; total_shards]),
             }),
             allocate_fn,
+            max_shard_bytes_fn,
             is_numa,
         });
 
@@ -109,6 +112,10 @@ impl SsdBackingStore {
         numa_node: Option<NumaNode>,
     ) -> Option<Arc<PinnedAllocation>> {
         (self.allocate_fn)(size, numa_node)
+    }
+
+    pub(super) fn max_shard_bytes(&self, numa_node: Option<NumaNode>) -> u64 {
+        (self.max_shard_bytes_fn)(numa_node)
     }
 
     pub(super) fn prepare_batch(
@@ -335,9 +342,10 @@ fn open_cache_files(
 pub(crate) fn new_ssd(
     config: SsdCacheConfig,
     allocate_fn: AllocateFn,
+    max_shard_bytes_fn: MaxShardBytesFn,
     is_numa: bool,
 ) -> Arc<SsdBackingStore> {
-    SsdBackingStore::new(config, allocate_fn, is_numa)
+    SsdBackingStore::new(config, allocate_fn, max_shard_bytes_fn, is_numa)
         .unwrap_or_else(|e| panic!("failed to initialise SSD backing store: {e}"))
 }
 

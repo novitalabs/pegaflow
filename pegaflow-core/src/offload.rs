@@ -140,6 +140,99 @@ fn build_hashed_insert_entries(namespace: String, layers: Vec<RawSaveLayer>) -> 
         .collect()
 }
 
+/// Compute the maximum number of `stride`-byte blocks that can be placed into
+/// one contiguous pinned allocation without exceeding a single pool shard's
+/// maximum allocatable size (which already accounts for offset-allocator
+/// size-class rounding).
+pub(crate) fn max_blocks_per_contiguous_alloc(
+    stride: usize,
+    total_blocks: usize,
+    blockwise: bool,
+    max_shard_bytes: u64,
+) -> usize {
+    if blockwise || total_blocks <= 1 || stride == 0 {
+        return 1;
+    }
+    if max_shard_bytes == 0 {
+        return total_blocks;
+    }
+    let max_fit = usize::try_from(max_shard_bytes / stride as u64).unwrap_or(usize::MAX);
+    max_fit.clamp(1, total_blocks)
+}
+
+/// Allocate up to `max_blocks` contiguous `stride`-byte blocks from `storage`.
+///
+/// Starts at `max_blocks` (already bounded by a single shard's capacity) and,
+/// when no shard has enough contiguous free space (for example, because earlier
+/// layers in the same save partially filled multiple shards), halves the chunk
+/// size down to 1 block so remaining space spread across shards can be used.
+pub(crate) fn allocate_contiguous_blocks(
+    storage: &crate::storage::StorageEngine,
+    stride: u64,
+    max_blocks: usize,
+    numa_node: Option<NumaNode>,
+    what: &str,
+) -> Result<(usize, Arc<PinnedAllocation>), EngineError> {
+    let mut chunk = max_blocks.max(1);
+    loop {
+        let alloc_size = stride
+            .checked_mul(chunk as u64)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| EngineError::Storage(format!("allocation size overflow for {what}")))?;
+        let alloc = if chunk > 1 {
+            storage.try_allocate(alloc_size, numa_node)
+        } else {
+            storage.allocate(alloc_size, numa_node)
+        };
+        if let Some(alloc) = alloc {
+            return Ok((chunk, alloc));
+        }
+        if chunk == 1 {
+            return Err(EngineError::Storage(format!(
+                "pinned pool exhausted while allocating {what}"
+            )));
+        }
+        chunk = (chunk / 2).max(1);
+    }
+}
+
+/// Allocate matching contiguous K and V segment buffers for up to `max_blocks`
+/// blocks, halving the chunk size when partially occupied shards cannot fit a
+/// full multi-block pair.
+fn allocate_split_contiguous_blocks(
+    storage: &crate::storage::StorageEngine,
+    stride: u64,
+    max_blocks: usize,
+    numa_node: Option<NumaNode>,
+) -> Result<(usize, Arc<PinnedAllocation>, Arc<PinnedAllocation>), EngineError> {
+    let mut chunk = max_blocks.max(1);
+    loop {
+        let (k_chunk, k_alloc) =
+            allocate_contiguous_blocks(storage, stride, chunk, numa_node, "K segment buffer")?;
+        let v_size = stride
+            .checked_mul(k_chunk as u64)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| {
+                EngineError::Storage("allocation size overflow for V segment buffer".into())
+            })?;
+        let v_alloc = if k_chunk > 1 {
+            storage.try_allocate(v_size, numa_node)
+        } else {
+            storage.allocate(v_size, numa_node)
+        };
+        if let Some(v_alloc) = v_alloc {
+            return Ok((k_chunk, k_alloc, v_alloc));
+        }
+        drop(k_alloc);
+        if k_chunk == 1 {
+            return Err(EngineError::Storage(
+                "pinned pool exhausted while allocating V segment buffer".into(),
+            ));
+        }
+        chunk = (k_chunk / 2).max(1);
+    }
+}
+
 /// Drop `(group, hash)` candidates whose group-encoded key already exists in
 /// the read cache. Filtering is per group because groups key the same content
 /// hash independently (e.g. attention block vs. recurrent checkpoint).
@@ -450,35 +543,33 @@ impl PegaEngine {
             for ctx in &mut layer_contexts {
                 let layout = &ctx.layout;
                 let num_blocks = ctx.blocks_to_save.len();
-
-                // Blockwise: allocate once per block; Batch: allocate once for all blocks
-                let alloc_count = if blockwise { num_blocks } else { 1 };
-                let blocks_per_alloc = if blockwise { 1 } else { num_blocks };
-
-                let alloc_pinned = |stride: usize, what: &str| {
-                    let alloc_size = (stride as u64)
-                        .checked_mul(blocks_per_alloc as u64)
-                        .and_then(NonZeroU64::new)
-                        .ok_or_else(|| {
-                            EngineError::Storage(format!("allocation size overflow for {what}"))
-                        })?;
-                    self.storage.allocate(alloc_size, numa_node).ok_or_else(|| {
-                        EngineError::Storage(format!(
-                            "pinned pool exhausted while allocating {what}"
-                        ))
-                    })
-                };
+                let max_shard_bytes = self.storage.max_shard_allocation_bytes(numa_node);
 
                 // Allocate pinned memory and construct the host-side RawBlocks in
                 // save order. Strides are padded (SSD-aligned); GPU copies later
                 // use actual (unpadded) sizes, leaving the padding tail unused.
+                // When the pool is sharded, split large layer batches so no single
+                // contiguous request exceeds a shard's capacity, and adaptively
+                // halve chunks when earlier layers partially occupy every shard.
                 let mut raw_blocks: Vec<RawBlock> = Vec::with_capacity(num_blocks);
-                for _ in 0..alloc_count {
-                    if layout.is_split() {
-                        let stride = layout.padded_segment_bytes();
-                        let k_alloc = alloc_pinned(stride, "K segment buffer")?;
-                        let v_alloc = alloc_pinned(stride, "V segment buffer")?;
-                        for i in 0..blocks_per_alloc {
+                let stride = if layout.is_split() {
+                    layout.padded_segment_bytes()
+                } else {
+                    layout.padded_block_bytes()
+                };
+                let max_chunk =
+                    max_blocks_per_contiguous_alloc(stride, num_blocks, blockwise, max_shard_bytes);
+                let mut remaining = num_blocks;
+                while remaining > 0 {
+                    let want = remaining.min(max_chunk);
+                    let chunk = if layout.is_split() {
+                        let (chunk, k_alloc, v_alloc) = allocate_split_contiguous_blocks(
+                            &self.storage,
+                            stride as u64,
+                            want,
+                            numa_node,
+                        )?;
+                        for i in 0..chunk {
                             let offset = i * stride;
                             // Safety: offsets are within the just-made allocations.
                             raw_blocks.push(RawBlock::two_segments(
@@ -494,10 +585,16 @@ impl PegaEngine {
                                 ),
                             ));
                         }
+                        chunk
                     } else {
-                        let stride = layout.padded_block_bytes();
-                        let alloc = alloc_pinned(stride, "block buffer")?;
-                        for i in 0..blocks_per_alloc {
+                        let (chunk, alloc) = allocate_contiguous_blocks(
+                            &self.storage,
+                            stride as u64,
+                            want,
+                            numa_node,
+                            "block buffer",
+                        )?;
+                        for i in 0..chunk {
                             // Safety: offset is within the just-made allocation.
                             raw_blocks.push(RawBlock::single_segment(Segment::new(
                                 alloc.mapped_ptr().add(i * stride).host(),
@@ -505,7 +602,9 @@ impl PegaEngine {
                                 Arc::clone(&alloc),
                             )));
                         }
-                    }
+                        chunk
+                    };
+                    remaining -= chunk;
                 }
 
                 let save_blocks: Vec<TransferBlock> = ctx
