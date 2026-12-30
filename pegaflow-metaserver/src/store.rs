@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use uuid::Uuid;
 
 pub(crate) mod command;
-mod snapshot;
+pub(crate) mod snapshot;
 pub(crate) use command::Change;
 
 pub const DEFAULT_NODE_STALE_SECS: u64 = 30;

@@ -348,6 +348,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
     let owner = "writer";
     let active = Arc::new(BlockHashStore::new());
     let mut cursor = start.clone();
+    let mut generations = Vec::new();
     assert_eq!(
         log.acquire(&mut conn, owner, &cursor, "http://test:50056")
             .await?
@@ -389,7 +390,33 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
             }
         })
         .await?;
+        generations.push(
+            redis::cmd("HGET")
+                .arg(&log.current)
+                .arg("id")
+                .query_async::<String>(&mut conn)
+                .await?,
+        );
     }
+    // A download begun before publication can continue through one rotation.
+    let read = |id: &str| {
+        let mut request = log.script(&snapshot::SNAPSHOT, "fetch", "");
+        request.arg(id).arg(0);
+        request
+    };
+    let rotated: Vec<Vec<u8>> = read(&generations[1]).invoke_async(&mut conn).await?;
+    let previous: Vec<u8> = redis::cmd("HGET")
+        .arg(&log.previous)
+        .arg(0)
+        .query_async(&mut conn)
+        .await?;
+    assert_eq!(rotated, [previous]);
+    assert!(
+        read(&generations[0])
+            .invoke_async::<Vec<Vec<u8>>>(&mut conn)
+            .await
+            .is_err()
+    );
     log.renew(&mut conn, owner).await?;
     let floor = log
         .acquire(&mut conn, "observer", &start, "http://test:50056")
@@ -424,7 +451,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         .arg(&log.current)
         .arg("manifest")
         .arg(manifest)
-        .arg(0)
+        .arg(1)
         .arg("corrupt")
         .query_async::<()>(&mut conn)
         .await?;

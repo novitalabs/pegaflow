@@ -78,7 +78,7 @@ impl RedisLog {
         };
         let mut conn = log.connect().await?;
         let format = format!(
-            "v2:{}:{}:{}",
+            "v3:{}:{}:{}",
             config.node_stale_after.as_secs(),
             config.ttl.as_secs(),
             config.min_reclaimable_owner_count

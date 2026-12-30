@@ -632,6 +632,7 @@ dependencies = [
  "lock_api",
  "once_cell",
  "parking_lot_core",
+ "rayon",
 ]
 
 [[package]]
@@ -1989,6 +1990,7 @@ dependencies = [
  "pegaflow-common",
  "pegaflow-proto",
  "prometheus",
+ "rayon",
  "redis",
  "rustls",
  "serde",

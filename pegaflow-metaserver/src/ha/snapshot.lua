@@ -1,5 +1,15 @@
 local stream, lease, meta, pending, current, previous = unpack(KEYS)
 local op, history, token, id = unpack(ARGV, 1, 4)
+-- Resolve the immutable upload ID on each read. A publication can move
+-- the image from current to previous while the replica is decoding it.
+if op == 'fetch' then
+    for _, key in ipairs({current, previous}) do
+        if redis.call('HGET', key, 'id') == id then
+            return redis.call('HMGET', key, unpack(ARGV, 5))
+        end
+    end
+    return redis.error_reply('snapshot rotated out')
+end
 if redis.call('GET', lease) ~= token or redis.call('HGET', meta, 'history') ~= history then
     return redis.error_reply('snapshot term ended')
 end

@@ -22,7 +22,8 @@ tonic.workspace = true
 tokio.workspace = true
 clap.workspace = true
 log.workspace = true
-dashmap.workspace = true
+dashmap = { workspace = true, features = ["raw-api", "rayon"] }
+rayon = "1.11"
 smallvec.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 opentelemetry.workspace = true

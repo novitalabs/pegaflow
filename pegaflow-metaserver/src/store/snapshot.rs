@@ -1,96 +1,230 @@
-//! Only the standby apply loop may freeze or install an image. Serialize
-//! directly to bytes so a snapshot never needs a second copy of the maps.
+//! A snapshot starts with a node dictionary. Each subsequent chunk contains
+//! complete block records and can be installed in any order on a standby.
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bincode::{borrow_decode_from_slice, config::standard, encode_into_std_write};
+use dashmap::DashMap;
+use rayon::prelude::*;
 
 use super::{Arc, BlockHashStore, BlockKey, NodeRecord, OwnerRecord, Owners, Uuid};
 
+const CHUNK_BYTES: usize = 1024 * 1024;
+pub(crate) const WORKERS: usize = 8;
+
 impl BlockHashStore {
-    pub(crate) fn freeze(&self, cancelled: impl Fn() -> bool) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let header = (
-            self.reconcile_needed.load(Ordering::Acquire),
-            self.nodes.len(),
-            self.blocks.len(),
-        );
-        encode_into_std_write(header, &mut out, standard())?;
+    pub(crate) fn freeze(&self, cancelled: impl Fn() -> bool + Sync) -> Result<Vec<Vec<u8>>> {
+        let mut header = Vec::new();
+        let mut nodes = HashMap::new();
+        encode_into_std_write(
+            (
+                self.reconcile_needed.load(Ordering::Acquire),
+                self.nodes.len(),
+                self.blocks.len(),
+            ),
+            &mut header,
+            standard(),
+        )?;
         for node in &self.nodes {
+            nodes.insert(node.key().clone(), nodes.len());
             let record = (
                 node.key().as_ref(),
                 node.node_id.as_bytes(),
                 node.last_seen,
                 node.idle_since,
             );
-            encode_into_std_write(record, &mut out, standard())?;
+            encode_into_std_write(record, &mut header, standard())?;
         }
-        for (i, entry) in self.blocks.iter().enumerate() {
-            if i % 8192 == 0 {
-                ensure!(!cancelled(), "snapshot cancelled");
-            }
-            let key = entry.key();
-            encode_into_std_write(
-                (&key.namespace, &key.hash, entry.len()),
-                &mut out,
-                standard(),
-            )?;
-            for owner in entry.value() {
-                let record = (
-                    owner.node.as_ref(),
-                    owner.node_id.as_bytes(),
-                    owner.key_register_time,
-                );
-                encode_into_std_write(record, &mut out, standard())?;
-            }
-        }
-        Ok(out)
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(WORKERS)
+            .build()?;
+        let parts: Vec<Vec<Vec<u8>>> = pool.install(|| {
+            self.blocks
+                .par_iter()
+                .try_fold(Vec::new, |mut parts: Vec<Vec<u8>>, entry| -> Result<_> {
+                    if parts.last().is_none_or(|chunk| chunk.len() >= CHUNK_BYTES) {
+                        ensure!(!cancelled(), "snapshot cancelled");
+                        parts.push(Vec::with_capacity(CHUNK_BYTES + 1024));
+                    }
+                    let chunk = parts.last_mut().unwrap();
+                    let key = entry.key();
+                    encode_into_std_write(
+                        (&key.namespace, &key.hash, entry.len()),
+                        chunk,
+                        standard(),
+                    )?;
+                    for owner in entry.value() {
+                        let node = nodes
+                            .get(&owner.node)
+                            .context("snapshot owner without node")?;
+                        // Takeovers leave old session IDs behind until reconciliation.
+                        encode_into_std_write(
+                            (node, owner.node_id.as_bytes(), owner.key_register_time),
+                            chunk,
+                            standard(),
+                        )?;
+                    }
+                    Ok(parts)
+                })
+                .collect::<Result<_>>()
+        })?;
+        Ok(std::iter::once(header)
+            .chain(parts.into_iter().flatten())
+            .collect())
     }
 
-    pub(crate) fn install(&self, mut data: &[u8]) -> Result<()> {
-        self.clear_blocks();
-        self.nodes.clear();
-        let ((reconcile, nodes, blocks), used): ((bool, usize, usize), _) =
+    pub(crate) fn begin_restore(&self, mut data: &[u8]) -> Result<Restoring> {
+        let ((reconcile, count, expected), used): ((bool, usize, usize), _) =
             borrow_decode_from_slice(data, standard())?;
         data = &data[used..];
-        self.reconcile_needed.store(reconcile, Ordering::Release);
-        for _ in 0..nodes {
+        let mut nodes = Vec::with_capacity(count);
+        for _ in 0..count {
             let ((node, id, last_seen, idle_since), used) =
                 borrow_decode_from_slice(data, standard())?;
             data = &data[used..];
-            self.nodes.insert(
+            nodes.push((
                 node,
                 NodeRecord {
                     node_id: Uuid::from_bytes(id),
                     last_seen,
                     idle_since,
                 },
-            );
+            ));
         }
-        for _ in 0..blocks {
+        ensure!(data.is_empty(), "trailing snapshot header");
+        // Matching the destination's hasher and shard count lets us move the
+        // completed tables into place without rehashing every key.
+        let blocks = DashMap::with_capacity_and_hasher_and_shard_amount(
+            expected,
+            self.blocks.hasher().clone(),
+            self.blocks.shards().len(),
+        );
+        Ok(Restoring {
+            reconcile,
+            nodes,
+            blocks,
+            expected,
+            counts: Default::default(),
+        })
+    }
+
+    // The standby apply loop is the only writer. Failed downloads never touch it.
+    pub(crate) fn install(&self, image: Restoring) -> Result<()> {
+        ensure!(
+            image.blocks.len() == image.expected,
+            "incomplete snapshot index"
+        );
+        for (dst, src) in self
+            .blocks
+            .shards()
+            .iter()
+            .zip(image.blocks.into_shards().into_vec())
+        {
+            *dst.write() = src.into_inner().into_inner();
+        }
+        self.nodes.clear();
+        for (node, record) in image.nodes {
+            self.nodes.insert(node, record);
+        }
+        self.reconcile_needed
+            .store(image.reconcile, Ordering::Release);
+        let counts = &self.redundancy;
+        for (dst, value) in [
+            &counts.keys_1,
+            &counts.keys_2,
+            &counts.keys_3,
+            &counts.keys_4plus,
+            &counts.copies,
+        ]
+        .into_iter()
+        .zip(image.counts)
+        {
+            dst.store(value.into_inner(), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Restoring {
+    reconcile: bool,
+    nodes: Vec<(Arc<str>, NodeRecord)>,
+    blocks: DashMap<BlockKey, Owners>,
+    expected: usize,
+    counts: [std::sync::atomic::AtomicU64; 5],
+}
+
+impl Restoring {
+    pub(crate) fn decode(&self, mut data: &[u8]) -> Result<()> {
+        let mut counts = [0u64; 5];
+        while !data.is_empty() {
             let ((ns, hash, count), used): ((String, Vec<u8>, usize), _) =
                 borrow_decode_from_slice(data, standard())?;
             data = &data[used..];
+            ensure!(
+                count > 0 && count <= self.nodes.len(),
+                "invalid snapshot owner count"
+            );
             let mut owners = Owners::with_capacity(count);
             for _ in 0..count {
-                let ((node, id, key_register_time), used) =
+                let ((index, id, key_register_time), used) =
                     borrow_decode_from_slice(data, standard())?;
                 data = &data[used..];
-                let node: &str = node;
-                let name = self
-                    .nodes
-                    .get(node)
-                    .map_or_else(|| Arc::from(node), |n| n.key().clone());
+                let index: usize = index;
+                let (node, _) = self.nodes.get(index).context("invalid snapshot node")?;
                 owners.push(OwnerRecord {
-                    node: name,
+                    node: node.clone(),
                     node_id: Uuid::from_bytes(id),
                     key_register_time,
                 });
             }
-            self.blocks.insert(BlockKey::new(ns, hash), owners);
-            self.redundancy.adjust(0, count as u64);
+            ensure!(
+                self.blocks
+                    .insert(BlockKey::new(ns, hash), owners)
+                    .is_none(),
+                "duplicate snapshot key"
+            );
+            counts[count.min(4) - 1] += 1;
+            counts[4] += count as u64;
         }
-        ensure!(data.is_empty(), "trailing snapshot data");
+        for (dst, value) in self.counts.iter().zip(counts) {
+            dst.fetch_add(value, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_image_leaves_the_live_index_untouched() -> Result<()> {
+        let id = Uuid::new_v4();
+        let src = BlockHashStore::new();
+        src.heartbeat_node("a", id).unwrap();
+        let hashes: Vec<_> = (0..=255).map(|n| vec![n; 8192]).collect();
+        src.insert_hashes("ns", &hashes, "a", id).unwrap();
+        let chunks = src.freeze(|| false)?;
+        assert!(chunks.len() >= 3);
+        let dest = BlockHashStore::new();
+        dest.heartbeat_node("b", id).unwrap();
+        dest.insert_hashes("ns", &[vec![1]], "b", id).unwrap();
+        let partial = dest.begin_restore(&chunks[0])?;
+        partial.decode(&chunks[1])?;
+        assert!(dest.install(partial).is_err());
+        assert_eq!(
+            dest.query_prefix("ns", &[vec![1]])[0].nodes[0].as_ref(),
+            "b"
+        );
+        let image = dest.begin_restore(&chunks[0])?;
+        for chunk in chunks[1..].iter().rev() {
+            image.decode(chunk)?;
+        }
+        dest.install(image)?;
+        assert_eq!(dest.redundancy_snapshot(), src.redundancy_snapshot());
+        assert_eq!(dest.query_prefix("ns", &hashes).len(), hashes.len());
         Ok(())
     }
 }

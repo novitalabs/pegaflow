@@ -14,9 +14,11 @@ use uuid::Uuid;
 
 use super::oplog::{Cursor, RedisLog};
 use crate::store::BlockHashStore;
+use crate::store::snapshot::{Restoring, WORKERS};
 
-static SNAPSHOT: LazyLock<Script> = LazyLock::new(|| Script::new(include_str!("snapshot.lua")));
-const CHUNK: usize = 1024 * 1024;
+pub(super) static SNAPSHOT: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("snapshot.lua")));
+const READ_AHEAD: usize = 4;
 
 #[derive(Default)]
 pub(super) struct Builder {
@@ -79,15 +81,15 @@ impl Builder {
         info!(
             "HA snapshot frozen at {} ({} bytes) in {:?}",
             cursor.seq,
-            data.len(),
+            data.iter().map(Vec::len).sum::<usize>(),
             start.elapsed()
         );
         let (log, owner, cursor) = (log.clone(), owner.to_owned(), cursor.clone());
         self.upload.spawn(async move {
             let mut conn = log.connect().await?;
             let mut checksums = Vec::new();
-            for (i, chunk) in data.chunks(CHUNK).enumerate() {
-                checksums.push(crc32fast::hash(chunk));
+            for (i, chunk) in data.into_iter().enumerate() {
+                checksums.push(crc32fast::hash(&chunk));
                 log.script(&SNAPSHOT, "chunk", &owner)
                     .arg(&id)
                     .arg(i)
@@ -123,13 +125,15 @@ async fn download(
     conn: &mut MultiplexedConnection,
     key: &str,
     floor: u64,
-) -> Result<(Cursor, Vec<u8>)> {
-    let manifest: Option<Vec<u8>> = cmd("HGET")
+    store: &Arc<BlockHashStore>,
+) -> Result<(Cursor, Restoring)> {
+    let (upload_id, manifest, header): (String, Vec<u8>, Vec<u8>) = cmd("HMGET")
         .arg(key)
+        .arg("id")
         .arg("manifest")
+        .arg(0)
         .query_async(conn)
         .await?;
-    let manifest = manifest.context("missing snapshot")?;
     let (manifest, crc) = manifest.split_at(manifest.len().saturating_sub(4));
     ensure!(
         crc == crc32fast::hash(manifest).to_le_bytes(),
@@ -157,16 +161,44 @@ async fn download(
             == Some(&batch),
         "snapshot cursor mismatch"
     );
-    let mut data = Vec::with_capacity(checksums.len() * CHUNK);
-    for (i, checksum) in checksums.into_iter().enumerate() {
-        let bytes: Vec<u8> = cmd("HGET").arg(key).arg(i).query_async(conn).await?;
-        ensure!(
-            crc32fast::hash(&bytes) == checksum,
-            "invalid snapshot chunk {i}"
-        );
-        data.extend_from_slice(&bytes);
+    ensure!(
+        crc32fast::hash(&header) == checksums[0],
+        "invalid snapshot header"
+    );
+    let replica = store.clone();
+    let image =
+        Arc::new(tokio::task::spawn_blocking(move || replica.begin_restore(&header)).await??);
+    let mut workers = JoinSet::new();
+    for first in (1..checksums.len()).step_by(READ_AHEAD) {
+        let end = (first + READ_AHEAD).min(checksums.len());
+        let chunks: Vec<Vec<u8>> = log
+            .script(&SNAPSHOT, "fetch", "")
+            .arg(&upload_id)
+            .arg((first..end).collect::<Vec<_>>())
+            .invoke_async(conn)
+            .await?;
+        for (i, bytes) in (first..end).zip(chunks) {
+            if workers.len() == WORKERS
+                && let Some(done) = workers.join_next().await
+            {
+                done??;
+            }
+            let partial = image.clone();
+            let checksum = checksums[i];
+            workers.spawn_blocking(move || {
+                ensure!(
+                    crc32fast::hash(&bytes) == checksum,
+                    "invalid snapshot chunk {i}"
+                );
+                partial.decode(&bytes)
+            });
+        }
     }
-    Ok((Cursor { seq, batch }, data))
+    while let Some(result) = workers.join_next().await {
+        result??;
+    }
+    let image = Arc::into_inner(image).context("snapshot worker still active")?;
+    Ok((Cursor { seq, batch }, image))
 }
 
 pub(super) async fn restore(
@@ -177,18 +209,17 @@ pub(super) async fn restore(
 ) -> Result<Cursor> {
     let start = Instant::now();
     for key in [&log.current, &log.previous] {
-        let (cursor, data) = match download(log, conn, key, floor).await {
+        let (cursor, image) = match download(log, conn, key, floor, store).await {
             Ok(image) => image,
             Err(e) => {
                 warn!("Cannot read {key}: {e:#}");
                 continue;
             }
         };
-        let downloaded = start.elapsed();
         let replica = store.clone();
-        tokio::task::spawn_blocking(move || replica.install(&data)).await??;
+        tokio::task::spawn_blocking(move || replica.install(image)).await??;
         info!(
-            "HA snapshot installed at {}, download {downloaded:?}, total {:?}",
+            "HA snapshot installed at {} in {:?}",
             cursor.seq,
             start.elapsed()
         );

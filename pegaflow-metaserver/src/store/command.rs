@@ -189,7 +189,12 @@ mod tests {
             Err(StoreError::StaleSession)
         );
 
-        replay.install(&live.freeze(|| false).unwrap()).unwrap();
+        let chunks = live.freeze(|| false).unwrap();
+        let image = replay.begin_restore(&chunks[0]).unwrap();
+        for chunk in chunks[1..].iter().rev() {
+            image.decode(chunk).unwrap();
+        }
+        replay.install(image).unwrap();
         assert_same_state(&live, &replay);
         for store in [&live, &replay] {
             assert!(store.reconcile_needed.load(Ordering::Acquire));
