@@ -31,7 +31,7 @@ async fn unpublished_expired_and_replaced_terms_cannot_serve() {
     let (queue, mut requests) = mpsc::channel(1);
     for term in [
         Role::Standby,
-        Role::Primary(Leader::new(lease_now(), queue.clone(), None)),
+        Role::Primary(Leader::new(monotonic_now(), queue.clone(), None)),
     ] {
         state.send_replace(term);
         assert!(!meta.ready());
@@ -41,7 +41,13 @@ async fn unpublished_expired_and_replaced_terms_cannot_serve() {
             Code::Unavailable
         );
     }
-    let term = |queue| Role::Primary(Leader::new(lease_now() + TTL, queue, Some(Duration::ZERO)));
+    let term = |queue| {
+        Role::Primary(Leader::new(
+            monotonic_now() + TTL,
+            queue,
+            Some(Duration::ZERO),
+        ))
+    };
     state.send_replace(term(queue));
     let old_planner = meta.access().unwrap().backup.unwrap();
     let (new_queue, _rx) = mpsc::channel(1);

@@ -2,7 +2,7 @@ use std::sync::{
     Arc, LazyLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use log::{info, warn};
@@ -19,19 +19,30 @@ pub const DEFAULT_TTL_MINUTES: u64 = 120;
 pub const MANUAL_CLEANUP_AGE_SECS: u64 = 60 * 60;
 pub const DEFAULT_MIN_RECLAIMABLE_OWNER_COUNT: usize = 3;
 
+// Linux MONOTONIC stops on suspend. Both leases and replicated metadata age while asleep.
+pub(crate) fn monotonic_now() -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+    #[cfg(target_os = "linux")]
+    let clock = ClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = ClockId::Monotonic;
+    let now = clock_gettime(clock);
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
 // Anchor monotonic elapsed time to the Unix epoch once. Commands carry this
 // timestamp across processes, while local clock adjustments cannot change ages.
 fn timestamp() -> Duration {
-    static ORIGIN: LazyLock<(Instant, Duration)> = LazyLock::new(|| {
+    static ORIGIN: LazyLock<(Duration, Duration)> = LazyLock::new(|| {
         (
-            Instant::now(),
+            monotonic_now(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default(),
         )
     });
     let (start, epoch) = *ORIGIN;
-    epoch + start.elapsed()
+    epoch + (monotonic_now() - start)
 }
 
 /// A prefix query result: one block hash and all live nodes that own it.
@@ -657,6 +668,8 @@ impl Default for BlockHashStore {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     pub(crate) fn manual_cleanup_fixture() -> BlockHashStore {

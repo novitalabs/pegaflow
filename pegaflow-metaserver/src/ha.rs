@@ -16,7 +16,7 @@ use self::oplog::{Cursor, RedisLog, TTL};
 use crate::backup::BackupPlanner;
 use crate::metric::REPLICATION;
 use crate::store::command::{Command, Reply};
-use crate::store::{BlockHashStore, Change, StoreError};
+use crate::store::{BlockHashStore, Change, StoreError, monotonic_now};
 
 const MAX_COMMANDS: usize = 32;
 const BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -38,17 +38,6 @@ impl Committed {
         REPLICATION.applied.record(self.cursor.seq, &[]);
         self.cursor
     }
-}
-
-// Linux MONOTONIC stops on suspend, but an external Redis lease keeps aging.
-fn lease_now() -> Duration {
-    use rustix::time::{ClockId, clock_gettime};
-    #[cfg(target_os = "linux")]
-    let clock = ClockId::Boottime;
-    #[cfg(not(target_os = "linux"))]
-    let clock = ClockId::Monotonic;
-    let now = clock_gettime(clock);
-    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 struct Leader {
@@ -150,7 +139,7 @@ impl Metadata {
         let (queue, backup) = match &self.mode {
             Mode::Standalone(planner) => (None, planner.clone()),
             Mode::Replicated(state) => match &*state.borrow() {
-                Role::Primary(l) if lease_now() < l.deadline && !l.queue.is_closed() => {
+                Role::Primary(l) if monotonic_now() < l.deadline && !l.queue.is_closed() => {
                     (Some(l.queue.clone()), l.backup.clone())
                 }
                 _ => return Err(unavailable()),
@@ -288,7 +277,7 @@ async fn follow(
     let token = Uuid::new_v4().to_string();
     let mut builder = snapshot::Builder::default();
     while !state.stopping() {
-        let sent = lease_now();
+        let sent = monotonic_now();
         let oplog::Progress {
             owner,
             floor,
@@ -353,7 +342,7 @@ async fn lead(
     let mut control = log.connect().await?;
     let writer = log.connect().await?;
     ensure!(
-        !state.stopping() && lease_now() < deadline,
+        !state.stopping() && monotonic_now() < deadline,
         "lease no longer needed or expired during acquisition"
     );
     let (queue, requests) = mpsc::channel(128);
@@ -374,10 +363,10 @@ async fn lead(
             let mut until = deadline;
             loop {
                 tokio::time::sleep(TTL / 3).await;
-                let sent = lease_now();
+                let sent = monotonic_now();
                 ensure!(sent < until, "local lease expired");
                 log.renew(&mut control, token).await?;
-                ensure!(lease_now() < until, "late lease renewal");
+                ensure!(monotonic_now() < until, "late lease renewal");
                 until = sent + TTL - LEASE_MARGIN;
                 state.role.send_modify(|l| {
                     if let Role::Primary(leader) = l { leader.deadline = until; }
