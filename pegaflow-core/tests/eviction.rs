@@ -175,3 +175,33 @@ async fn two_shards_fill_exact_capacity_without_over_splitting() {
     env.load_to_gpu(lease, hashes.len()).await;
     env.data().assert_gpu_matches_expected();
 }
+
+/// Regression test: multi-layer save on a sharded pool whose earlier layers
+/// leave every shard with less contiguous space than a full layer (e.g.
+/// 2 × 16 KiB shards saving 3 layers × 5 × 2 KiB = 30 KiB total) must adaptively
+/// halve chunks to use the remaining space across shards instead of failing.
+#[tokio::test]
+async fn sharded_pool_multi_layer_save_halves_chunks_across_partially_filled_shards() {
+    let env = TestEnvBuilder::new("inst-multi-layer-shard", "ns-multi-layer-shard")
+        .layer("layer_0", 5, 2048)
+        .layer("layer_1", 5, 2048)
+        .layer("layer_2", 5, 2048)
+        .pool_size(32 * 1024)
+        .storage(StorageConfig {
+            pool_shards: 2,
+            ..eviction_storage_config()
+        })
+        .build();
+
+    let hashes = make_block_hashes(5, 43);
+    env.save_all_layers_one_batch(&hashes).await;
+
+    for layer in &env.layers {
+        layer.data.zero_gpu();
+    }
+    let lease = env.assert_all_hit_lease(&hashes).await;
+    env.load_to_gpu(lease, hashes.len()).await;
+    for layer in &env.layers {
+        layer.data.assert_gpu_matches_expected();
+    }
+}

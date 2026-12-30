@@ -141,7 +141,7 @@ impl PinnedMemoryPool {
     /// Upper bound for simultaneous allocations in the pinned pool.
     const MAX_ALLOCS: u32 = 4_000_000;
     /// Alignment for unit size (512 bytes for Direct I/O compatibility)
-    const UNIT_ALIGNMENT: u64 = 512;
+    pub(crate) const UNIT_ALIGNMENT: u64 = 512;
 
     /// Calculate unit size that fits pool_size into u32 range
     fn compute_unit_size(pool_size: u64, hint: Option<NonZeroU64>) -> u64 {

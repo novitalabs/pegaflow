@@ -194,20 +194,38 @@ fn select_pool_numa_nodes(enable_numa_affinity: bool, topology: &NumaTopology) -
 /// Resolve automatic pinned pool shard count (`pool_shards == 0`).
 ///
 /// - Without `--features ppu`: `1`.
-/// - With `--features ppu` and NUMA pools enabled (`!numa_nodes.is_empty()`):
+/// - With `--features ppu` and NUMA pools enabled (`numa_node_count > 0`):
 ///   `topology.max_gpus_per_numa_node().max(1)` shards per NUMA pool.
-/// - With `--features ppu` and a global pool (`numa_nodes.is_empty()`):
+/// - With `--features ppu` and a global pool (`numa_node_count == 0`):
 ///   `topology.gpu_count().max(1)` shards across the single global pool so
 ///   concurrent multi-GPU workers still avoid single-shard allocator contention.
-fn resolve_auto_pool_shards(topology: &NumaTopology, numa_pools_enabled: bool) -> usize {
+///
+/// Always caps the shard count so each shard can fit at least one allocator
+/// unit (`unit_size_hint`, aligned to `PinnedMemoryPool::UNIT_ALIGNMENT`).
+fn resolve_auto_pool_shards(
+    topology: &NumaTopology,
+    pool_size: usize,
+    numa_node_count: usize,
+    unit_size_hint: Option<std::num::NonZeroU64>,
+) -> usize {
     if !cfg!(feature = "ppu") {
         return 1;
     }
-    if numa_pools_enabled {
+    let desired = if numa_node_count > 0 {
         topology.max_gpus_per_numa_node().max(1)
     } else {
         topology.gpu_count().max(1)
-    }
+    };
+    let nodes = numa_node_count.max(1) as u64;
+    let per_node_bytes = (pool_size as u64) / nodes;
+    let align = pinned_pool::PinnedMemoryPool::UNIT_ALIGNMENT;
+    let min_unit = unit_size_hint
+        .map(|h| h.get().div_ceil(align).saturating_mul(align))
+        .unwrap_or(align);
+    let max_shards_for_capacity = usize::try_from(per_node_bytes / min_unit)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    desired.min(max_shards_for_capacity)
 }
 
 impl PegaEngine {
@@ -226,7 +244,11 @@ impl PegaEngine {
         let mut config = storage_config;
         let numa_nodes = select_pool_numa_nodes(config.enable_numa_affinity, &topology);
         if config.pool_shards == 0 {
-            config.pool_shards = resolve_auto_pool_shards(&topology, !numa_nodes.is_empty());
+            let unit_size_hint = config
+                .hint_value_size_bytes
+                .and_then(|size| std::num::NonZeroU64::new(size as u64));
+            config.pool_shards =
+                resolve_auto_pool_shards(&topology, pool_size, numa_nodes.len(), unit_size_hint);
             if config.pool_shards > 1 {
                 info!(
                     "Auto-selected pinned memory pool shards: {}",
@@ -1196,6 +1218,8 @@ mod tests {
 
     #[test]
     fn auto_pool_shards_respects_feature_and_pool_mode() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
         let topology = NumaTopology::from_parts(
             HashMap::from([
                 (0, NumaNode(0)),
@@ -1207,8 +1231,14 @@ mod tests {
         );
         let expected_numa = if cfg!(feature = "ppu") { 2 } else { 1 };
         let expected_global = if cfg!(feature = "ppu") { 4 } else { 1 };
-        assert_eq!(resolve_auto_pool_shards(&topology, true), expected_numa);
-        assert_eq!(resolve_auto_pool_shards(&topology, false), expected_global);
+        assert_eq!(
+            resolve_auto_pool_shards(&topology, GIB, 2, None),
+            expected_numa
+        );
+        assert_eq!(
+            resolve_auto_pool_shards(&topology, GIB, 0, None),
+            expected_global
+        );
 
         let partial_unknown = NumaTopology::from_parts(
             HashMap::from([
@@ -1221,12 +1251,29 @@ mod tests {
         let expected_partial_numa = if cfg!(feature = "ppu") { 2 } else { 1 };
         let expected_partial_global = if cfg!(feature = "ppu") { 3 } else { 1 };
         assert_eq!(
-            resolve_auto_pool_shards(&partial_unknown, true),
+            resolve_auto_pool_shards(&partial_unknown, GIB, 2, None),
             expected_partial_numa
         );
         assert_eq!(
-            resolve_auto_pool_shards(&partial_unknown, false),
+            resolve_auto_pool_shards(&partial_unknown, GIB, 0, None),
             expected_partial_global
+        );
+
+        // Small pool with a large unit_size_hint must cap auto shards so each
+        // shard still fits at least one allocator unit.
+        let hint_20m = std::num::NonZeroU64::new(20 * MIB as u64);
+        assert_eq!(
+            resolve_auto_pool_shards(&topology, 32 * MIB, 0, hint_20m),
+            1
+        );
+        let expected_3_shards = if cfg!(feature = "ppu") { 3 } else { 1 };
+        assert_eq!(
+            resolve_auto_pool_shards(&topology, 64 * MIB, 0, hint_20m),
+            expected_3_shards
+        );
+        assert_eq!(
+            resolve_auto_pool_shards(&topology, 64 * MIB, 2, hint_20m),
+            1
         );
     }
 

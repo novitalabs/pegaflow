@@ -246,7 +246,12 @@ impl StorageEngine {
             });
 
             let ssd_store = ssd_cache_config.map(|cfg| {
-                crate::backing::new_ssd(cfg, allocate_fn.clone(), max_shard_bytes_fn, is_numa)
+                crate::backing::new_ssd(
+                    cfg,
+                    allocate_fn.clone(),
+                    Arc::clone(&max_shard_bytes_fn),
+                    is_numa,
+                )
             });
 
             #[cfg(feature = "rdma")]
@@ -270,6 +275,7 @@ impl StorageEngine {
                     Arc::clone(ms),
                     Arc::clone(rdma),
                     allocate_many_fn,
+                    Arc::clone(&max_shard_bytes_fn),
                     local_numa_nodes,
                     advertise,
                 )))
@@ -360,8 +366,10 @@ impl StorageEngine {
             .max_allocation_bytes_for_node(numa_node.unwrap_or(NumaNode::UNKNOWN))
     }
 
-    /// Allocate pinned memory, returning `None` if the pool is exhausted after eviction.
-    pub(crate) fn allocate(
+    /// Allocate pinned memory with eviction, without logging exhaustion or
+    /// bumping the exhaustion metric when callers intend to retry with a
+    /// smaller chunk size.
+    pub(crate) fn try_allocate(
         &self,
         size: NonZeroU64,
         numa_node: Option<NumaNode>,
@@ -379,18 +387,26 @@ impl StorageEngine {
 
             if freed_blocks == 0 && largest_free < requested_bytes {
                 // Final retry: absorb concurrent frees that may have raced with reclaim probing.
-                if let Some(alloc) = self.allocator.allocate(size, node) {
-                    return Some(alloc);
-                }
-                break;
+                return self.allocator.allocate(size, node);
             }
+        }
+    }
+
+    /// Allocate pinned memory, returning `None` if the pool is exhausted after eviction.
+    pub(crate) fn allocate(
+        &self,
+        size: NonZeroU64,
+        numa_node: Option<NumaNode>,
+    ) -> Option<Arc<PinnedAllocation>> {
+        if let Some(alloc) = self.try_allocate(size, numa_node) {
+            return Some(alloc);
         }
 
         let (used, total) = self.allocator.usage();
         log::error!(
             "Pinned memory pool exhausted; cannot satisfy allocation: \
              requested={} used={} total={} numa={:?}",
-            ByteSize(requested_bytes),
+            ByteSize(size.get()),
             ByteSize(used),
             ByteSize(total),
             numa_node

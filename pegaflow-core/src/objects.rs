@@ -21,7 +21,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1035,22 +1034,24 @@ impl PegaEngine {
         for ((first, layer), list) in &by_layer {
             let len = shapes[list[0]].slice_bytes;
             let slot_len = stride(len);
-            let chunk_size = crate::offload::max_blocks_per_contiguous_alloc(
+            let max_chunk = crate::offload::max_blocks_per_contiguous_alloc(
                 slot_len as usize,
                 list.len(),
                 blockwise,
                 max_shard_bytes,
             );
-            let groups: Vec<&[usize]> = list.chunks(chunk_size).collect();
-            for group in groups {
-                let total = slot_len * group.len() as u64;
-                let alloc = NonZeroU64::new(total)
-                    .and_then(|n| self.storage.allocate(n, numa))
-                    .ok_or_else(|| {
-                        EngineError::Storage(format!(
-                            "pinned pool exhausted while allocating {total} bytes of object layer {layer}"
-                        ))
-                    })?;
+            let what = format!("object layer {layer}");
+            let mut offset = 0usize;
+            while offset < list.len() {
+                let want = (list.len() - offset).min(max_chunk);
+                let (chunk, alloc) = crate::offload::allocate_contiguous_blocks(
+                    &self.storage,
+                    slot_len,
+                    want,
+                    numa,
+                    &what,
+                )?;
+                let group = &list[offset..offset + chunk];
                 for (j, &i) in group.iter().enumerate() {
                     let base = alloc.mapped_ptr().add(j * slot_len as usize);
                     if slot_len > len {
@@ -1088,6 +1089,7 @@ impl PegaEngine {
                     padded += slot_len;
                 }
                 keep.push(alloc);
+                offset += chunk;
             }
         }
         let mut copies = Vec::new();

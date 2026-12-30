@@ -457,6 +457,16 @@ fn get_gpu_numa_affinity_from_cuda_sysfs() -> Vec<ProbedGpuNuma> {
     out
 }
 
+fn has_visible_devices_override() -> bool {
+    ["CUDA_VISIBLE_DEVICES", "PPU_VISIBLE_DEVICES"]
+        .iter()
+        .any(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|val| !val.trim().eq_ignore_ascii_case("all"))
+        })
+}
+
 /// Correlate `nvidia-smi` and `libcuda` GPU probes by normalized PCI bus ID.
 ///
 /// When `libcuda` is available, CUDA ordinals are authoritative (they follow
@@ -464,11 +474,25 @@ fn get_gpu_numa_affinity_from_cuda_sysfs() -> Vec<ProbedGpuNuma> {
 /// Each CUDA device takes its NUMA node from the `nvidia-smi` entry matching
 /// the same PCI bus ID when available and valid, falling back to its own
 /// sysfs probe otherwise. Never joins across probes by integer device index.
+///
+/// When `libcuda` fails to enumerate devices and `CUDA_VISIBLE_DEVICES` or
+/// `PPU_VISIBLE_DEVICES` is set, physical `nvidia-smi` indices may not match
+/// CUDA ordinals; return an empty list so callers fall back to a global pool
+/// instead of binding a device to the wrong NUMA node.
 fn merge_gpu_numa_affinity(
     smi: Vec<ProbedGpuNuma>,
     cuda: Vec<ProbedGpuNuma>,
+    visible_devices_override: bool,
 ) -> Vec<(u32, NumaNode)> {
     if cuda.is_empty() {
+        if visible_devices_override && !smi.is_empty() {
+            log::warn!(
+                "libcuda GPU PCI probe returned no devices while CUDA_VISIBLE_DEVICES / \
+                 PPU_VISIBLE_DEVICES is set; ignoring nvidia-smi physical indices to avoid \
+                 misbinding GPU NUMA affinity"
+            );
+            return Vec::new();
+        }
         return smi
             .into_iter()
             .map(|entry| (entry.device_id, entry.numa_node))
@@ -552,7 +576,7 @@ fn parse_closest_cpu_numa_node(output: &str) -> NumaNode {
 fn get_gpu_numa_affinity() -> Vec<(u32, NumaNode)> {
     let cuda = get_gpu_numa_affinity_from_cuda_sysfs();
     let smi = get_gpu_numa_affinity_from_nvidia_smi();
-    merge_gpu_numa_affinity(smi, cuda)
+    merge_gpu_numa_affinity(smi, cuda, has_visible_devices_override())
 }
 
 fn get_gpu_numa_affinity_from_nvidia_smi() -> Vec<ProbedGpuNuma> {
@@ -928,11 +952,12 @@ mod tests {
                     probed(0, Some("0000:81:00.0"), NumaNode(1)),
                     probed(1, Some("0000:01:00.0"), NumaNode(0)),
                 ],
+                false,
             ),
             vec![(0, NumaNode(1)), (1, NumaNode(0))]
         );
 
-        // No libcuda: fall back to nvidia-smi entries.
+        // No libcuda without visible-devices override: fall back to nvidia-smi entries.
         assert_eq!(
             merge_gpu_numa_affinity(
                 vec![
@@ -940,8 +965,24 @@ mod tests {
                     probed(1, Some("0000:81:00.0"), NumaNode(1)),
                 ],
                 vec![],
+                false,
             ),
             vec![(0, NumaNode(0)), (1, NumaNode(1))]
+        );
+
+        // No libcuda with CUDA_VISIBLE_DEVICES / PPU_VISIBLE_DEVICES set:
+        // do not trust physical nvidia-smi indices; return empty so callers
+        // fall back to a global pool instead of binding the wrong NUMA node.
+        assert_eq!(
+            merge_gpu_numa_affinity(
+                vec![
+                    probed(0, Some("0000:01:00.0"), NumaNode(0)),
+                    probed(1, Some("0000:81:00.0"), NumaNode(1)),
+                ],
+                vec![],
+                true,
+            ),
+            Vec::<(u32, NumaNode)>::new()
         );
 
         // CUDA_VISIBLE_DEVICES=1,0 reorders CUDA ordinals relative to nvidia-smi:
@@ -959,6 +1000,7 @@ mod tests {
                     probed(0, Some("0000:81:00.0"), NumaNode::UNKNOWN),
                     probed(1, Some("0000:01:00.0"), NumaNode(0)),
                 ],
+                true,
             ),
             vec![(0, NumaNode(1)), (1, NumaNode(0))]
         );
