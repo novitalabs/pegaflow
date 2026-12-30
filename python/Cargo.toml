@@ -25,6 +25,7 @@ default = ["cuda-12", "rdma"]
 cuda-12 = ["pegaflow-core/cuda-12", "pegaflow-server/cuda-12", "pegaflow-transfer?/cuda-12"]
 cuda-13 = ["pegaflow-core/cuda-13", "pegaflow-server/cuda-13", "pegaflow-transfer?/cuda-13"]
 rdma = ["dep:pegaflow-transfer", "dep:pegaflow-pd-wire", "pegaflow-core/rdma", "pegaflow-server/rdma"]
+ppu = ["pegaflow-core/ppu", "pegaflow-server/ppu"]
 
 [dependencies]
 pyo3 = { workspace = true, features = ["extension-module"] }

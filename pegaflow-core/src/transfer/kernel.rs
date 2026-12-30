@@ -14,6 +14,7 @@ use std::sync::Arc;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
+#[cfg(not(feature = "ppu"))]
 use cudarc::nvrtc::compile_ptx;
 
 use super::{CopyDesc, TransferBackend};
@@ -61,6 +62,9 @@ pub struct KernelBackend {
 impl KernelBackend {
     /// Compile and load the copy kernel into `ctx`.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, String> {
+        #[cfg(feature = "ppu")]
+        let ptx = crate::ppu::compile_ptx_for_device(ctx, KERNEL_SRC)?;
+        #[cfg(not(feature = "ppu"))]
         let ptx = compile_ptx(KERNEL_SRC).map_err(|e| format!("nvrtc compile failed: {e:?}"))?;
         let module = ctx
             .load_module(ptx)

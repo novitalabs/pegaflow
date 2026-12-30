@@ -134,13 +134,14 @@ pub(crate) struct PinnedMemoryPool {
     backing: PinnedMemory,
     allocator: Mutex<ScaledOffsetAllocator>,
     allocatable_bytes: u64,
+    max_single_alloc_bytes: u64,
 }
 
 impl PinnedMemoryPool {
     /// Upper bound for simultaneous allocations in the pinned pool.
     const MAX_ALLOCS: u32 = 4_000_000;
     /// Alignment for unit size (512 bytes for Direct I/O compatibility)
-    const UNIT_ALIGNMENT: u64 = 512;
+    pub(crate) const UNIT_ALIGNMENT: u64 = 512;
 
     /// Calculate unit size that fits pool_size into u32 range
     fn compute_unit_size(pool_size: u64, hint: Option<NonZeroU64>) -> u64 {
@@ -184,6 +185,14 @@ impl PinnedMemoryPool {
             );
             PinnedMemory::allocate_regular(pool_size, node)
                 .expect("Failed to allocate regular pinned memory pool")
+        } else if cfg!(feature = "ppu") {
+            #[cfg(feature = "ppu")]
+            let thp = crate::ppu::thp_available();
+            #[cfg(not(feature = "ppu"))]
+            let thp = false;
+            info!("Allocating PPU regular pinned memory pool on {node} (thp={thp})");
+            PinnedMemory::allocate_regular(pool_size, node)
+                .expect("Failed to allocate PPU regular pinned memory pool")
         } else {
             info!("Allocating pinned memory pool with cudaHostAlloc mapped pages");
             PinnedMemory::allocate_cuda_host_alloc(pool_size)
@@ -227,10 +236,13 @@ impl PinnedMemoryPool {
             )
         });
 
+        let max_single_alloc_bytes = allocator.max_allocatable_bytes();
+
         Self {
             backing,
             allocator: Mutex::new(allocator),
             allocatable_bytes,
+            max_single_alloc_bytes,
         }
     }
 
@@ -509,6 +521,15 @@ impl ShardedPinnedPool {
             .unwrap_or(0)
     }
 
+    /// Largest contiguous allocation a single shard could ever satisfy (when completely empty).
+    fn max_allocation_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.max_single_alloc_bytes)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Return all backing memory regions (one per shard).
     fn memory_regions(&self) -> Vec<(NonNull<u8>, usize)> {
         self.shards.iter().map(|s| s.memory_region()).collect()
@@ -676,6 +697,24 @@ impl NumaAwarePinnedPools {
             .unwrap_or(0)
     }
 
+    /// Largest contiguous allocation a single shard on `numa_node` could ever satisfy.
+    fn max_allocation_bytes_for_node(&self, numa_node: NumaNode) -> u64 {
+        if numa_node.is_unknown() {
+            return 0;
+        }
+        self.pools
+            .get(&numa_node.0)
+            .map(|pool| pool.max_allocation_bytes())
+            .unwrap_or(0)
+    }
+
+    /// Sorted list of NUMA nodes backed by pools.
+    fn numa_nodes(&self) -> Vec<NumaNode> {
+        let mut nodes: Vec<u32> = self.pools.keys().copied().collect();
+        nodes.sort_unstable();
+        nodes.into_iter().map(NumaNode).collect()
+    }
+
     /// Return all backing memory regions across all NUMA nodes and shards.
     fn memory_regions(&self) -> Vec<(NonNull<u8>, usize)> {
         self.pools
@@ -818,9 +857,29 @@ impl PinnedAllocator {
         }
     }
 
+    /// Largest contiguous allocation a single shard for `numa_node` could ever satisfy.
+    pub(crate) fn max_allocation_bytes_for_node(&self, numa_node: NumaNode) -> u64 {
+        match self {
+            Self::Global(pool) => pool.max_allocation_bytes(),
+            Self::Numa(pools) => pools.max_allocation_bytes_for_node(numa_node),
+        }
+    }
+
     /// Check if this is a NUMA allocator.
     pub(crate) fn is_numa(&self) -> bool {
         matches!(self, Self::Numa(_))
+    }
+
+    /// Sorted list of NUMA nodes backed by pools (empty for global pools).
+    #[cfg_attr(
+        not(feature = "rdma"),
+        allow(dead_code, reason = "only RDMA fetch maps remote NUMA nodes")
+    )]
+    pub(crate) fn numa_nodes(&self) -> Vec<NumaNode> {
+        match self {
+            Self::Global(_) => Vec::new(),
+            Self::Numa(pools) => pools.numa_nodes(),
+        }
     }
 
     /// Return all backing memory regions as `(ptr, len)` pairs.

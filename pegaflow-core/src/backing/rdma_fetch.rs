@@ -21,7 +21,7 @@ use pegaflow_common::NumaNode;
 use opentelemetry::KeyValue;
 
 use super::transfer_lock_guard::TransferLockGuard;
-use super::{AllocateManyFn, PrefetchResult, RdmaTransport};
+use super::{AllocateManyFn, MaxShardBytesFn, PrefetchResult, RdmaTransport};
 use crate::block::{BlockKey, RawBlock, SealedBlock, Segment};
 use crate::internode::MetaServerClient;
 use crate::internode::metaserver_client::ClientError;
@@ -90,6 +90,10 @@ pub(crate) struct RdmaFetchStore {
     metaserver_client: Arc<MetaServerClient>,
     rdma_transport: Arc<RdmaTransport>,
     allocate_fn: AllocateManyFn,
+    max_shard_bytes_fn: MaxShardBytesFn,
+    /// Sorted local NUMA pools (empty when using a global pool). Used to map
+    /// remote `NumaNode::UNKNOWN` or unavailable NUMA IDs to a valid local pool.
+    local_numa_nodes: Vec<NumaNode>,
     advertise_addr: String,
     /// Lazy gRPC channel cache keyed by remote address. Tonic channels multiplex
     /// requests over a single HTTP/2 connection; cloning is cheap.
@@ -262,6 +266,8 @@ impl RdmaFetchStore {
         metaserver_client: Arc<MetaServerClient>,
         rdma_transport: Arc<RdmaTransport>,
         allocate_fn: AllocateManyFn,
+        max_shard_bytes_fn: MaxShardBytesFn,
+        local_numa_nodes: Vec<NumaNode>,
         advertise_addr: String,
     ) -> Self {
         info!("RDMA remote fetch enabled (advertise={})", advertise_addr);
@@ -269,6 +275,8 @@ impl RdmaFetchStore {
             metaserver_client,
             rdma_transport,
             allocate_fn,
+            max_shard_bytes_fn,
+            local_numa_nodes,
             advertise_addr,
             grpc_channels: Arc::new(DashMap::new()),
             connect_group: Arc::new(Group::new()),
@@ -404,6 +412,8 @@ impl RdmaFetchStore {
         rdma_fetch_task(
             &self.rdma_transport,
             &self.allocate_fn,
+            &self.max_shard_bytes_fn,
+            &self.local_numa_nodes,
             &self.grpc_channels,
             &self.connect_group,
             remote_addr,
@@ -430,6 +440,8 @@ impl RdmaFetchStore {
 async fn rdma_fetch_task(
     rdma: &RdmaTransport,
     allocate_fn: &AllocateManyFn,
+    max_shard_bytes_fn: &MaxShardBytesFn,
+    local_numa_nodes: &[NumaNode],
     grpc_channels: &DashMap<String, EngineClient<Channel>>,
     connect_group: &Group<String, ()>,
     remote_addr: &str,
@@ -502,6 +514,8 @@ async fn rdma_fetch_task(
     let (result, transfer_timing) = match fetch_blocks_via_rdma(
         rdma,
         allocate_fn,
+        max_shard_bytes_fn,
+        local_numa_nodes,
         namespace,
         remote_addr,
         &blocks,
@@ -617,9 +631,15 @@ type StagedSlot = (Vec<SegmentAlloc>, NumaNode);
 type StagedBlock = (Vec<u8>, Vec<StagedSlot>);
 
 /// Allocate local memory, build TransferDescs, execute RDMA READ, build SealedBlocks.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "RDMA staging helper receives the per-fetch transport, allocator, and shard bounds"
+)]
 async fn fetch_blocks_via_rdma(
     rdma: &RdmaTransport,
     allocate_fn: &AllocateManyFn,
+    max_shard_bytes_fn: &MaxShardBytesFn,
+    local_numa_nodes: &[NumaNode],
     namespace: &str,
     remote_addr: &str,
     blocks: &[TransferBlockInfo],
@@ -637,7 +657,11 @@ async fn fetch_blocks_via_rdma(
 
     let plans = blocks
         .iter()
-        .map(|b| plan_block_allocations(&b.slots))
+        .map(|b| {
+            plan_block_allocations(&b.slots, local_numa_nodes, |numa| {
+                (max_shard_bytes_fn)(Some(numa))
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let (mut staged, alloc_batches) = allocate_staging(allocate_fn, &plans)?;
     let alloc_count = staged.len();
@@ -690,8 +714,18 @@ async fn fetch_blocks_via_rdma(
             let slot_allocs = slot_allocs
                 .into_iter()
                 .zip(&block_info.slots)
-                .map(|(staged, slot)| {
-                    staged.unwrap_or_else(|| (Vec::new(), NumaNode(slot.numa_node)))
+                .enumerate()
+                .map(|(slot_idx, (staged, slot))| {
+                    staged.unwrap_or_else(|| {
+                        (
+                            Vec::new(),
+                            resolve_local_numa(
+                                NumaNode(slot.numa_node),
+                                local_numa_nodes,
+                                slot_idx,
+                            ),
+                        )
+                    })
                 })
                 .collect();
             block_allocs.push((block_info.block_hash.clone(), slot_allocs));
@@ -785,16 +819,43 @@ struct SlotGroup {
     slots: Vec<usize>,
 }
 
+/// Resolve a remote slot's NUMA node to a local pool target.
+///
+/// When the receiver runs with a global pool (`local_numa_nodes` is empty),
+/// the remote NUMA value is kept as-is (the global allocator ignores it).
+/// When the receiver has NUMA-aware pools, a remote `NumaNode::UNKNOWN` (for
+/// example, from a peer whose NUMA probe fell back to a global pool) or a
+/// node ID that does not exist locally is mapped deterministically to a valid
+/// local pool so staging allocations succeed and balance across local nodes.
+fn resolve_local_numa(
+    remote: NumaNode,
+    local_numa_nodes: &[NumaNode],
+    slot_idx: usize,
+) -> NumaNode {
+    if local_numa_nodes.is_empty() {
+        return remote;
+    }
+    if remote.is_valid() && local_numa_nodes.contains(&remote) {
+        return remote;
+    }
+    local_numa_nodes[slot_idx % local_numa_nodes.len()]
+}
+
 /// Decide how a fetched block's slots map onto pinned allocations.
 ///
 /// Every allocation belongs to exactly one block, so evicting the block frees
 /// its memory. Slots of at least `PER_SLOT_ALLOC_MIN_BYTES` (page-first pages)
 /// get one allocation each, matching the save path's page size. Smaller slots
-/// are coalesced into one allocation per NUMA node. Slots with nothing to read
-/// are left out.
-fn plan_block_allocations(slots: &[TransferSlotInfo]) -> Result<Vec<SlotGroup>, String> {
+/// are coalesced per NUMA node without exceeding a single pool shard's maximum
+/// allocatable bytes (when `max_shard_bytes_for_numa` returns a non-zero cap).
+/// Slots with nothing to read are left out.
+fn plan_block_allocations(
+    slots: &[TransferSlotInfo],
+    local_numa_nodes: &[NumaNode],
+    max_shard_bytes_for_numa: impl Fn(NumaNode) -> u64,
+) -> Result<Vec<SlotGroup>, String> {
     let mut groups: Vec<SlotGroup> = Vec::new();
-    // Index into `groups` of the coalesced small-slot group per NUMA node.
+    // Index into `groups` of the current coalesced small-slot group per NUMA node.
     let mut small: HashMap<NumaNode, usize> = HashMap::new();
 
     for (slot_idx, slot) in slots.iter().enumerate() {
@@ -806,7 +867,7 @@ fn plan_block_allocations(slots: &[TransferSlotInfo]) -> Result<Vec<SlotGroup>, 
         if bytes == 0 {
             continue;
         }
-        let numa = NumaNode(slot.numa_node);
+        let numa = resolve_local_numa(NumaNode(slot.numa_node), local_numa_nodes, slot_idx);
         if bytes >= PER_SLOT_ALLOC_MIN_BYTES {
             groups.push(SlotGroup {
                 numa,
@@ -815,14 +876,29 @@ fn plan_block_allocations(slots: &[TransferSlotInfo]) -> Result<Vec<SlotGroup>, 
             });
             continue;
         }
-        let idx = *small.entry(numa).or_insert_with(|| {
+        let max_shard = max_shard_bytes_for_numa(numa);
+        let need_new_group = match small.get(&numa) {
+            None => true,
+            Some(&idx) => {
+                let existing = groups[idx].bytes;
+                let next = existing
+                    .checked_add(bytes)
+                    .ok_or_else(|| format!("block staging bytes overflow on {numa}"))?;
+                max_shard > 0 && existing > 0 && next > max_shard
+            }
+        };
+        let idx = if need_new_group {
+            let new_idx = groups.len();
             groups.push(SlotGroup {
                 numa,
                 bytes: 0,
                 slots: Vec::new(),
             });
-            groups.len() - 1
-        });
+            small.insert(numa, new_idx);
+            new_idx
+        } else {
+            small[&numa]
+        };
         let group = &mut groups[idx];
         group.bytes = group
             .bytes
@@ -1193,7 +1269,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                plan_block_allocations(&slots).expect(name),
+                plan_block_allocations(&slots, &[], |_| 0).expect(name),
                 expected,
                 "{name}"
             );
@@ -1201,10 +1277,61 @@ mod tests {
     }
 
     #[test]
+    fn small_slot_coalescing_caps_groups_to_max_shard_bytes() {
+        let slots = vec![
+            slot(0, 64 * 1024, 0),
+            slot(0, 64 * 1024, 0),
+            slot(0, 64 * 1024, 0),
+            slot(0, 64 * 1024, 0),
+            slot(1, 32 * 1024, 32 * 1024),
+            slot(1, 32 * 1024, 32 * 1024),
+        ];
+
+        let plan = plan_block_allocations(&slots, &[], |numa| match numa.0 {
+            0 => 128 * 1024,
+            1 => 64 * 1024,
+            _ => 0,
+        })
+        .unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                group(0, 128 * 1024, &[0, 1]),
+                group(0, 128 * 1024, &[2, 3]),
+                group(1, 64 * 1024, &[4]),
+                group(1, 64 * 1024, &[5]),
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_unknown_or_missing_numa_maps_to_valid_local_pool() {
+        let local_nodes = [NumaNode(0), NumaNode(2)];
+        let page = PER_SLOT_ALLOC_MIN_BYTES;
+        let slots = vec![
+            slot(NumaNode::UNKNOWN.0, page, 0),
+            slot(NumaNode::UNKNOWN.0, page, 0),
+            slot(1, 512, 512), // NUMA1 does not exist locally -> slot_idx=2 -> NUMA0
+            slot(2, 512, 512), // NUMA2 exists locally -> preserved
+        ];
+
+        let plan = plan_block_allocations(&slots, &local_nodes, |_| 0).unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                group(0, page, &[0]),
+                group(2, page, &[1]),
+                group(0, 1024, &[2]),
+                group(2, 1024, &[3]),
+            ]
+        );
+    }
+
+    #[test]
     fn split_slot_counts_both_segments_but_skips_null_v() {
         let mut no_v_ptr = slot(0, 512, 512);
         no_v_ptr.v_ptr = 0;
-        let plan = plan_block_allocations(&[slot(0, 512, 512), no_v_ptr]).unwrap();
+        let plan = plan_block_allocations(&[slot(0, 512, 512), no_v_ptr], &[], |_| 0).unwrap();
         assert_eq!(plan, vec![group(0, 1536, &[0, 1])]);
     }
 

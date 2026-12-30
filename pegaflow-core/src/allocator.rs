@@ -143,6 +143,12 @@ impl ScaledOffsetAllocator {
         self.unit_size.get() * self.total_units as u64
     }
 
+    /// Largest single request (in bytes) that can ever succeed in this allocator,
+    /// accounting for `offset-allocator`'s size-class rounding.
+    pub(crate) fn max_allocatable_bytes(&self) -> u64 {
+        u64::from(max_size_class_units_at_most(self.total_units)) * self.unit_size.get()
+    }
+
     /// Return a storage report converted to bytes.
     pub(crate) fn storage_report(&self) -> StorageReportBytes {
         let report = self.inner.storage_report();
@@ -162,6 +168,15 @@ fn size_class_units(units: u32) -> Option<u32> {
     let shift = (u32::BITS - units.leading_zeros()).saturating_sub(SIZE_CLASS_MANTISSA_BITS + 1);
     let rounded = u64::from(units).div_ceil(1 << shift) << shift;
     u32::try_from(rounded).ok()
+}
+
+/// Largest `offset-allocator` size-class boundary `<= units`.
+fn max_size_class_units_at_most(units: u32) -> u32 {
+    if units == 0 {
+        return 0;
+    }
+    let shift = (u32::BITS - units.leading_zeros()).saturating_sub(SIZE_CLASS_MANTISSA_BITS + 1);
+    (units >> shift) << shift
 }
 
 /// Storage report expressed in bytes.
@@ -317,5 +332,29 @@ mod tests {
         let err = ScaledOffsetAllocator::new_with_unit_size_and_max_allocs(1024, 0, 128 * 1024)
             .unwrap_err();
         assert_eq!(err, AllocatorError::InvalidUnitSize);
+    }
+
+    #[test]
+    fn max_allocatable_bytes_matches_largest_fulfillable_size_class() {
+        for total_units in [15u64, 16, 17, 18, 300 * 1024, 512 * 1024] {
+            let unit = 512u64;
+            let mut allocator = ScaledOffsetAllocator::new_with_unit_size_and_max_allocs(
+                total_units * unit,
+                unit,
+                1024,
+            )
+            .unwrap();
+            let max_bytes = allocator.max_allocatable_bytes();
+            assert!(max_bytes > 0 && max_bytes <= total_units * unit);
+            let alloc = allocator
+                .allocate(max_bytes)
+                .unwrap()
+                .expect("max_allocatable_bytes must succeed on an empty allocator");
+            allocator.free(&alloc);
+            assert!(
+                allocator.allocate(max_bytes + 1).unwrap().is_none(),
+                "exceeding max_allocatable_bytes ({max_bytes}) for {total_units} units must not fit"
+            );
+        }
     }
 }
