@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::oplog::{Cursor, RedisLog};
 use crate::store::BlockHashStore;
-use crate::store::snapshot::{Restoring, WORKERS};
+use crate::store::snapshot::WORKERS;
 
 pub(super) static SNAPSHOT: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("snapshot.lua")));
@@ -120,13 +120,13 @@ impl Builder {
     }
 }
 
-async fn download(
+async fn restore_from(
     log: &RedisLog,
     conn: &mut MultiplexedConnection,
     key: &str,
     floor: u64,
     store: &Arc<BlockHashStore>,
-) -> Result<(Cursor, Restoring)> {
+) -> Result<Cursor> {
     let (upload_id, manifest, header): (String, Vec<u8>, Vec<u8>) = cmd("HMGET")
         .arg(key)
         .arg("id")
@@ -198,7 +198,9 @@ async fn download(
         result??;
     }
     let image = Arc::into_inner(image).context("snapshot worker still active")?;
-    Ok((Cursor { seq, batch }, image))
+    let replica = store.clone();
+    tokio::task::spawn_blocking(move || replica.install(image)).await??;
+    Ok(Cursor { seq, batch })
 }
 
 pub(super) async fn restore(
@@ -209,15 +211,14 @@ pub(super) async fn restore(
 ) -> Result<Cursor> {
     let start = Instant::now();
     for key in [&log.current, &log.previous] {
-        let (cursor, image) = match download(log, conn, key, floor, store).await {
-            Ok(image) => image,
+        let cursor = match restore_from(log, conn, key, floor, store).await {
+            Ok(cursor) => cursor,
+            Err(e) if e.is::<tokio::task::JoinError>() => return Err(e),
             Err(e) => {
-                warn!("Cannot read {key}: {e:#}");
+                warn!("Cannot restore {key}: {e:#}");
                 continue;
             }
         };
-        let replica = store.clone();
-        tokio::task::spawn_blocking(move || replica.install(image)).await??;
         info!(
             "HA snapshot installed at {} in {:?}",
             cursor.seq,

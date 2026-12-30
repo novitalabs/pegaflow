@@ -435,18 +435,36 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         .arg("manifest")
         .query_async(&mut conn)
         .await?;
-    let mut bad = manifest.clone();
-    bad[40] ^= 1;
-    redis::cmd("HSET")
+    // The manifest can pass CRC validation but still omit a block chunk.
+    let header: Vec<u8> = redis::cmd("HGET")
         .arg(&log.current)
-        .arg("manifest")
-        .arg(bad)
-        .query_async::<()>(&mut conn)
+        .arg(0)
+        .query_async(&mut conn)
         .await?;
-    assert_eq!(
-        snapshot::restore(&log, &mut conn, &empty, floor).await?,
-        first
-    );
+    let mut incomplete = bincode::encode_to_vec(
+        (
+            &log.history,
+            second.seq,
+            &second.batch,
+            vec![crc32fast::hash(&header)],
+        ),
+        bincode::config::standard(),
+    )?;
+    incomplete.extend_from_slice(&crc32fast::hash(&incomplete).to_le_bytes());
+    let mut corrupt = manifest.clone();
+    corrupt[40] ^= 1;
+    for bad in [corrupt, incomplete] {
+        redis::cmd("HSET")
+            .arg(&log.current)
+            .arg("manifest")
+            .arg(bad)
+            .query_async::<()>(&mut conn)
+            .await?;
+        assert_eq!(
+            snapshot::restore(&log, &mut conn, &empty, floor).await?,
+            first
+        );
+    }
     redis::cmd("HSET")
         .arg(&log.current)
         .arg("manifest")
