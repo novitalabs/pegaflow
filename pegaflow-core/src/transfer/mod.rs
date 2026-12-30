@@ -71,9 +71,15 @@ pub trait TransferBackend: Send {
     /// Short name for logging (matches the CLI value that selects it).
     fn name(&self) -> &'static str;
     /// Returns `true` if a prior transfer failed and could not establish that
-    /// all submitted GPU work completed. Callers must quarantine referenced
-    /// buffers instead of returning them to the allocator.
+    /// all submitted GPU work completed.
     fn is_poisoned(&self) -> bool {
+        false
+    }
+    /// Returns `true` if the most recent `h2d`/`d2h` call submitted GPU work
+    /// and could not confirm its completion. Callers must quarantine ONLY the
+    /// buffers from that call, rather than quarantining subsequent tasks that
+    /// were rejected before submission.
+    fn last_error_unconfirmed(&self) -> bool {
         false
     }
 }

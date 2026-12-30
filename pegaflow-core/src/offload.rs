@@ -516,6 +516,10 @@ impl PegaEngine {
             return Ok(());
         }
 
+        // Fail fast before allocating pinned memory if the save worker is
+        // already poisoned after an unconfirmed GPU transfer failure.
+        gpu_context.worker_pool().check_save_healthy()?;
+
         // ── Phase 2: Allocate pinned memory + build SaveBlocks for all layers ──
 
         trace_scope!("save.pinned_alloc", _s);

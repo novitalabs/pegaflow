@@ -243,11 +243,75 @@ fn resolve_nvrtc_arch(ctx: &Arc<CudaContext>, lib: &DynLib) -> Result<String, St
     Ok(format!("compute_{target}"))
 }
 
+/// Coalesce concurrent cold-start initialization per cache key so parallel
+/// workers requesting the same key invoke `init` only once.
+///
+/// The outer map lock is held only to look up or insert the per-key entry
+/// mutex; `init` runs under that per-key mutex, leaving unrelated keys
+/// uncontended. Failed initializations are not cached.
+fn get_or_try_init_cached<K, V, E>(
+    cache: &Mutex<HashMap<K, Arc<Mutex<Option<V>>>>>,
+    key: K,
+    init: impl FnOnce() -> Result<V, E>,
+) -> Result<V, E>
+where
+    K: Eq + std::hash::Hash,
+    V: Clone,
+{
+    let entry = {
+        let mut guard = cache.lock();
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    };
+    let mut slot = entry.lock();
+    if let Some(cached) = slot.as_ref() {
+        return Ok(cached.clone());
+    }
+    let value = init()?;
+    *slot = Some(value.clone());
+    Ok(value)
+}
+
+/// Coalesce concurrent cold-start initialization for weakly-cached `Arc<V>`
+/// values (such as per-context `CudaModule` handles).
+fn get_or_try_init_weak_cached<K, V, E>(
+    cache: &Mutex<HashMap<K, Arc<Mutex<Weak<V>>>>>,
+    key: K,
+    init: impl FnOnce() -> Result<Arc<V>, E>,
+) -> Result<Arc<V>, E>
+where
+    K: Eq + std::hash::Hash,
+{
+    let entry = {
+        let mut guard = cache.lock();
+        // Prune dead entries only when their per-key mutex is not held by another worker.
+        guard.retain(|_, cell| {
+            Arc::strong_count(cell) > 1
+                || cell.try_lock().is_none_or(|weak| weak.strong_count() > 0)
+        });
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(Weak::new()))),
+        )
+    };
+    let mut slot = entry.lock();
+    if let Some(existing) = slot.upgrade() {
+        return Ok(existing);
+    }
+    let value = init()?;
+    *slot = Arc::downgrade(&value);
+    Ok(value)
+}
+
 /// Compile CUDA C source via NVRTC targeting the architecture dynamically
 /// probed for `ctx` (or `PEGAFLOW_PPU_ARCH` when explicitly set).
 ///
-/// Compiled PTX is cached in-process by `(arch, src)` so spawning multiple
-/// workers across devices/instances avoids redundant NVRTC invocations.
+/// Compiled PTX is cached in-process by `(arch, src)` with per-key coalescing
+/// so concurrent cold-start workers compile each `(arch, src)` at most once.
 pub(crate) fn compile_ptx_for_device(ctx: &Arc<CudaContext>, src: &str) -> Result<Ptx, String> {
     let lib = DynLib::open_nvrtc()
         .ok_or_else(|| "PPU NVRTC unavailable: failed to load libnvrtc".to_owned())?;
@@ -255,20 +319,18 @@ pub(crate) fn compile_ptx_for_device(ctx: &Arc<CudaContext>, src: &str) -> Resul
         return Err(format!("PPU NVRTC missing required symbol: {missing}"));
     }
     let arch = resolve_nvrtc_arch(ctx, &lib)?;
-    static PTX_CACHE: OnceLock<Mutex<HashMap<(String, String), Ptx>>> = OnceLock::new();
+    type PtxCache = Mutex<HashMap<(String, String), Arc<Mutex<Option<Ptx>>>>>;
+    static PTX_CACHE: OnceLock<PtxCache> = OnceLock::new();
     let cache = PTX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (arch.clone(), src.to_owned());
-    if let Some(cached) = cache.lock().get(&key).cloned() {
-        return Ok(cached);
-    }
-    let opts = CompileOptions {
-        options: vec![format!("--gpu-architecture={arch}")],
-        ..Default::default()
-    };
-    let ptx = compile_ptx_with_opts(src, opts)
-        .map_err(|e| format!("PPU NVRTC compile ({arch}) failed: {e:?}"))?;
-    cache.lock().insert(key, ptx.clone());
-    Ok(ptx)
+    get_or_try_init_cached(cache, key, || {
+        let opts = CompileOptions {
+            options: vec![format!("--gpu-architecture={arch}")],
+            ..Default::default()
+        };
+        compile_ptx_with_opts(src, opts)
+            .map_err(|e| format!("PPU NVRTC compile ({arch}) failed: {e:?}"))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -400,8 +462,7 @@ fn merge_sorted(copies: &[CopyDesc]) -> Vec<MergedCopy> {
             let same_allocations = start.device_allocation == next.device_allocation
                 && start.host_allocation == next.host_allocation;
             let device_contiguous = start.device + size as u64 == next.device;
-            // SAFETY: pointer arithmetic for address comparison only; never dereferenced.
-            let host_contiguous = unsafe { start.host.add(size) } == next.host;
+            let host_contiguous = start.host.wrapping_add(size) == next.host;
             let host_device_contiguous = start.host_device + size as u64 == next.host_device;
             if same_allocations && device_contiguous && host_contiguous && host_device_contiguous {
                 size += next.size;
@@ -759,21 +820,15 @@ struct PpuKernel {
 
 impl PpuKernel {
     fn load_module_cached(ctx: &Arc<CudaContext>) -> Result<Arc<CudaModule>, String> {
-        static MODULE_CACHE: OnceLock<Mutex<HashMap<usize, Weak<CudaModule>>>> = OnceLock::new();
+        type ModuleCache = Mutex<HashMap<usize, Arc<Mutex<Weak<CudaModule>>>>>;
+        static MODULE_CACHE: OnceLock<ModuleCache> = OnceLock::new();
         let cache = MODULE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let ctx_key = ctx.cu_ctx() as usize;
-        if let Some(module) = cache.lock().get(&ctx_key).and_then(Weak::upgrade) {
-            return Ok(module);
-        }
-
-        let ptx = compile_ptx_for_device(ctx, PPU_COPY_KERNEL_SRC)?;
-        let module = ctx
-            .load_module(ptx)
-            .map_err(|e| format!("PPU load_module failed: {e:?}"))?;
-        let mut guard = cache.lock();
-        guard.retain(|_, weak| weak.strong_count() > 0);
-        guard.insert(ctx_key, Arc::downgrade(&module));
-        Ok(module)
+        get_or_try_init_weak_cached(cache, ctx_key, || {
+            let ptx = compile_ptx_for_device(ctx, PPU_COPY_KERNEL_SRC)?;
+            ctx.load_module(ptx)
+                .map_err(|e| format!("PPU load_module failed: {e:?}"))
+        })
     }
 
     fn new(ctx: &Arc<CudaContext>) -> Result<Self, String> {
@@ -829,11 +884,19 @@ struct TransferCore {
     desc_state: Option<RefCell<KernelDescState>>,
     kernel_threshold: usize,
     poisoned: Cell<bool>,
+    /// True only when the most recent `execute()` submitted GPU work for THAT
+    /// call and could not confirm completion. Reset at the start of every call
+    /// so subsequent fail-fast rejections never quarantine fresh buffers.
+    last_error_unconfirmed: Cell<bool>,
 }
 
 impl TransferCore {
     fn is_poisoned(&self) -> bool {
         self.poisoned.get()
+    }
+
+    fn last_error_unconfirmed(&self) -> bool {
+        self.last_error_unconfirmed.get()
     }
 
     fn submit_dma<O: TransferOps>(
@@ -858,7 +921,9 @@ impl TransferCore {
 
     /// Synchronize every stream that has already received work during a failed
     /// submission so callers never release or reuse buffers while DMA/kernel
-    /// transfers are still in flight. Poisons the backend if any drain fails.
+    /// transfers are still in flight. Poisons the backend if any drain fails,
+    /// and marks `last_error_unconfirmed` only when THIS call had submitted
+    /// work whose completion could not be confirmed.
     fn drain_submitted_on_error<O: TransferOps>(
         &self,
         ops: &O,
@@ -885,8 +950,15 @@ impl TransferCore {
             .desc_state
             .as_ref()
             .is_some_and(|s| s.borrow().poisoned);
+        let had_submitted_work = submitted_dma > 0 || main_stream.is_some();
         if drain_failed || desc_poisoned {
             self.poisoned.set(true);
+            // Only quarantine THIS batch's buffers if this call actually
+            // submitted GPU work (including a kernel launch whose desc_done
+            // event_record + fallback stream_synchronize failed).
+            if drain_failed || had_submitted_work {
+                self.last_error_unconfirmed.set(true);
+            }
             format!("{err} (failed to confirm in-flight GPU completion; backend poisoned)")
         } else {
             // If draining main_stream succeeded, any in-flight kernel descriptors finished too.
@@ -909,6 +981,7 @@ impl TransferCore {
         main_stream: sys::CUstream,
         ops: &O,
     ) -> Result<(), String> {
+        self.last_error_unconfirmed.set(false);
         if self.poisoned.get() {
             return Err(
                 "PPU transfer backend is poisoned after an unconfirmed GPU failure".to_owned(),
@@ -1018,8 +1091,12 @@ impl TransferCore {
         {
             let mut guard = state.borrow_mut();
             let launch_res = guard.launch_prepared(desc_dev, n_arg, main_stream, ops);
+            let kernel_unconfirmed = guard.poisoned;
             drop(guard);
             if let Err(err) = launch_res {
+                if kernel_unconfirmed {
+                    self.last_error_unconfirmed.set(true);
+                }
                 return Err(self.drain_submitted_on_error(
                     ops,
                     submitted_dma,
@@ -1180,6 +1257,7 @@ impl PpuTransferBackend {
                 desc_state,
                 kernel_threshold: cfg.kernel_threshold_bytes,
                 poisoned: Cell::new(false),
+                last_error_unconfirmed: Cell::new(false),
             },
             kernel,
             name,
@@ -1246,6 +1324,10 @@ impl TransferBackend for PpuTransferBackend {
 
     fn is_poisoned(&self) -> bool {
         self.core.is_poisoned()
+    }
+
+    fn last_error_unconfirmed(&self) -> bool {
+        self.core.last_error_unconfirmed()
     }
 }
 
@@ -1593,6 +1675,10 @@ mod tests {
         }
     }
 
+    fn fake_host_ptr(addr: usize) -> *mut u8 {
+        std::ptr::without_provenance_mut(addr)
+    }
+
     fn make_core(with_kernel: bool) -> TransferCore {
         TransferCore {
             dma_streams: vec![fake_stream(10), fake_stream(11), fake_stream(12)],
@@ -1601,6 +1687,7 @@ mod tests {
             desc_state: with_kernel.then(|| RefCell::new(KernelDescState::new(fake_event(300)))),
             kernel_threshold: DEFAULT_KERNEL_THRESHOLD_BYTES,
             poisoned: Cell::new(false),
+            last_error_unconfirmed: Cell::new(false),
         }
     }
 
@@ -1610,14 +1697,26 @@ mod tests {
         let ops = MockOps::default();
         ops.fail_kernel_launch.set(true);
 
-        let mut buf = [0u8; 64];
-        let base = buf.as_mut_ptr();
         // 2 large ranges (submitted on dma_streams 10 & 11) + 2 small ranges (sent to kernel).
         let copies = [
-            desc(0x10_0000, base, 0x1_0000, 128 * 1024, 0, 0),
-            desc(0x20_0000, base, 0x2_0000, 128 * 1024, 0, 1),
-            desc(0x30_0000, base, 0x3_0000, 4096, 0, 2),
-            desc(0x40_0000, base, 0x4_0000, 4096, 0, 3),
+            desc(
+                0x10_0000,
+                fake_host_ptr(0x100_0000),
+                0x1_0000,
+                128 * 1024,
+                0,
+                0,
+            ),
+            desc(
+                0x20_0000,
+                fake_host_ptr(0x200_0000),
+                0x2_0000,
+                128 * 1024,
+                0,
+                1,
+            ),
+            desc(0x30_0000, fake_host_ptr(0x300_0000), 0x3_0000, 4096, 0, 2),
+            desc(0x40_0000, fake_host_ptr(0x400_0000), 0x4_0000, 4096, 0, 3),
         ];
 
         // Descriptor allocation failure must abort BEFORE submitting any DMA work.
@@ -1631,6 +1730,7 @@ mod tests {
         assert!(ops_alloc_fail.memcpy_calls.borrow().is_empty());
         assert!(ops_alloc_fail.synced_streams.borrow().is_empty());
         assert!(!core_alloc_fail.is_poisoned());
+        assert!(!core_alloc_fail.last_error_unconfirmed());
 
         let err = core
             .execute(&copies, true, fake_stream(1), &ops)
@@ -1639,16 +1739,36 @@ mod tests {
         // Both DMA streams that received work must be synchronized before returning Err.
         assert_eq!(*ops.synced_streams.borrow(), vec![10, 11]);
         assert!(!core.is_poisoned());
+        assert!(!core.last_error_unconfirmed());
     }
 
     #[test]
     fn partial_dma_and_join_failures_drain_only_submitted_streams() {
-        let mut buf = [0u8; 64];
-        let base = buf.as_mut_ptr();
         let copies = [
-            desc(0x10_0000, base, 0x1_0000, 128 * 1024, 0, 0),
-            desc(0x20_0000, base, 0x2_0000, 128 * 1024, 0, 1),
-            desc(0x30_0000, base, 0x3_0000, 128 * 1024, 0, 2),
+            desc(
+                0x10_0000,
+                fake_host_ptr(0x100_0000),
+                0x1_0000,
+                128 * 1024,
+                0,
+                0,
+            ),
+            desc(
+                0x20_0000,
+                fake_host_ptr(0x200_0000),
+                0x2_0000,
+                128 * 1024,
+                0,
+                1,
+            ),
+            desc(
+                0x30_0000,
+                fake_host_ptr(0x300_0000),
+                0x3_0000,
+                128 * 1024,
+                0,
+                2,
+            ),
         ];
 
         // Fail on the 3rd memcpy (index 2): streams 10 and 11 had work submitted.
@@ -1658,16 +1778,31 @@ mod tests {
         assert!(core.execute(&copies, true, fake_stream(1), &ops).is_err());
         assert_eq!(*ops.synced_streams.borrow(), vec![10, 11]);
         assert!(!core.is_poisoned());
+        assert!(!core.last_error_unconfirmed());
 
-        // Fail during join after DMA + kernel submitted: all 3 DMA streams + main_stream drained.
+        // Fail during join after DMA + kernel submitted: both DMA streams + main_stream drained.
         let core_hybrid = make_core(true);
         let ops_join = MockOps::default();
         ops_join.fail_join_record.set(true);
         let hybrid_copies = [
-            desc(0x10_0000, base, 0x1_0000, 128 * 1024, 0, 0),
-            desc(0x20_0000, base, 0x2_0000, 128 * 1024, 0, 1),
-            desc(0x30_0000, base, 0x3_0000, 4096, 0, 2),
-            desc(0x40_0000, base, 0x4_0000, 4096, 0, 3),
+            desc(
+                0x10_0000,
+                fake_host_ptr(0x100_0000),
+                0x1_0000,
+                128 * 1024,
+                0,
+                0,
+            ),
+            desc(
+                0x20_0000,
+                fake_host_ptr(0x200_0000),
+                0x2_0000,
+                128 * 1024,
+                0,
+                1,
+            ),
+            desc(0x30_0000, fake_host_ptr(0x300_0000), 0x3_0000, 4096, 0, 2),
+            desc(0x40_0000, fake_host_ptr(0x400_0000), 0x4_0000, 4096, 0, 3),
         ];
         assert!(
             core_hybrid
@@ -1676,61 +1811,60 @@ mod tests {
         );
         assert_eq!(*ops_join.synced_streams.borrow(), vec![10, 11, 1]);
         assert!(!core_hybrid.is_poisoned());
+        assert!(!core_hybrid.last_error_unconfirmed());
     }
 
     #[test]
-    fn failed_drain_poisons_backend_and_rejects_further_work() {
+    fn failed_drain_poisons_backend_and_only_marks_submitted_batch_unconfirmed() {
         let core = make_core(true);
         let ops = MockOps::default();
         ops.fail_kernel_launch.set(true);
         ops.fail_stream_sync.set(true);
 
-        let mut buf = [0u8; 64];
-        let base = buf.as_mut_ptr();
         let copies = [
-            desc(0x10_0000, base, 0x1_0000, 128 * 1024, 0, 0),
-            desc(0x20_0000, base, 0x2_0000, 4096, 0, 1),
-            desc(0x30_0000, base, 0x3_0000, 4096, 0, 2),
+            desc(
+                0x10_0000,
+                fake_host_ptr(0x100_0000),
+                0x1_0000,
+                128 * 1024,
+                0,
+                0,
+            ),
+            desc(0x20_0000, fake_host_ptr(0x200_0000), 0x2_0000, 4096, 0, 1),
+            desc(0x30_0000, fake_host_ptr(0x300_0000), 0x3_0000, 4096, 0, 2),
         ];
 
-        // Descriptor allocation failure must abort BEFORE submitting any DMA work.
-        let core_alloc_fail = make_core(true);
-        let ops_alloc_fail = MockOps::default();
-        ops_alloc_fail.fail_desc_alloc.set(true);
-        let err = core_alloc_fail
-            .execute(&copies, true, fake_stream(1), &ops_alloc_fail)
-            .unwrap_err();
-        assert!(err.contains("injected desc alloc failure"), "{err}");
-        assert!(ops_alloc_fail.memcpy_calls.borrow().is_empty());
-        assert!(ops_alloc_fail.synced_streams.borrow().is_empty());
-        assert!(!core_alloc_fail.is_poisoned());
-
+        // First call submits DMA and fails to drain -> poisoned AND last_error_unconfirmed.
         let err = core
             .execute(&copies, true, fake_stream(1), &ops)
             .unwrap_err();
         assert!(err.contains("poisoned"), "{err}");
         assert!(core.is_poisoned());
+        assert!(core.last_error_unconfirmed());
 
-        // Subsequent calls must fail immediately without touching CUDA.
+        // Subsequent calls fail immediately without touching CUDA, so their
+        // buffers were never submitted and must NOT be marked unconfirmed.
         ops.memcpy_calls.borrow_mut().clear();
-        let err2 = core
-            .execute(&copies, true, fake_stream(1), &ops)
-            .unwrap_err();
-        assert!(err2.contains("poisoned"), "{err2}");
-        assert!(ops.memcpy_calls.borrow().is_empty());
+        for _ in 0..3 {
+            let err2 = core
+                .execute(&copies, true, fake_stream(1), &ops)
+                .unwrap_err();
+            assert!(err2.contains("poisoned"), "{err2}");
+            assert!(ops.memcpy_calls.borrow().is_empty());
+            assert!(core.is_poisoned());
+            assert!(!core.last_error_unconfirmed());
+        }
     }
 
     #[test]
     fn descriptor_reuse_and_growth_wait_when_prior_sync_was_skipped() {
         let core = make_core(true);
         let ops = MockOps::default();
-        let mut buf = [0u8; 64];
-        let base = buf.as_mut_ptr();
 
         // Launch 1 succeeds; worker hypothetically fails record_event and skips sync.
         let small2 = [
-            desc(0x10_0000, base, 0x1_0000, 4096, 0, 0),
-            desc(0x20_0000, base, 0x2_0000, 4096, 0, 1),
+            desc(0x10_0000, fake_host_ptr(0x100_0000), 0x1_0000, 4096, 0, 0),
+            desc(0x20_0000, fake_host_ptr(0x200_0000), 0x2_0000, 4096, 0, 1),
         ];
         core.execute(&small2, true, fake_stream(1), &ops).unwrap();
 
@@ -1738,7 +1872,16 @@ mod tests {
         ops.event_query_result
             .set(Some(sys::cudaError_enum::CUDA_ERROR_NOT_READY));
         let small8: Vec<CopyDesc> = (0..8)
-            .map(|i| desc(0x10_0000 + (i as u64) * 8192, base, 0x1_0000, 4096, 0, i))
+            .map(|i| {
+                desc(
+                    0x10_0000 + (i as u64) * 8192,
+                    fake_host_ptr(0x100_0000 + i * 8192),
+                    0x1_0000 + (i as u64) * 8192,
+                    4096,
+                    0,
+                    i,
+                )
+            })
             .collect();
         core.execute(&small8, true, fake_stream(1), &ops).unwrap();
 
@@ -1747,7 +1890,9 @@ mod tests {
         assert_eq!(ops.freed_desc_bufs.get(), 1);
         assert!(!core.is_poisoned());
 
-        // Launch 3: if event_synchronize fails, buffer must NOT be freed or overwritten, and backend is poisoned.
+        // Launch 3: if event_synchronize fails BEFORE submitting any new work,
+        // old descriptor buffer is not freed and backend is poisoned, while THIS
+        // unsubmitted batch's buffers are NOT marked unconfirmed.
         ops.fail_event_sync.set(true);
         let err = core
             .execute(&small2, true, fake_stream(1), &ops)
@@ -1755,6 +1900,58 @@ mod tests {
         assert!(err.contains("poisoned"), "{err}");
         assert_eq!(ops.freed_desc_bufs.get(), 1);
         assert!(core.is_poisoned());
+        assert!(!core.last_error_unconfirmed());
+    }
+
+    #[test]
+    fn concurrent_cold_start_cache_coalesces_initializer_per_key() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type StrongCache = Mutex<HashMap<u32, Arc<Mutex<Option<u32>>>>>;
+        type WeakCache = Mutex<HashMap<u32, Arc<Mutex<Weak<u32>>>>>;
+
+        let strong_cache: Arc<StrongCache> = Arc::new(Mutex::new(HashMap::new()));
+        let weak_cache: Arc<WeakCache> = Arc::new(Mutex::new(HashMap::new()));
+        let strong_inits = Arc::new(AtomicUsize::new(0));
+        let weak_inits = Arc::new(AtomicUsize::new(0));
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let strong_cache = Arc::clone(&strong_cache);
+            let weak_cache = Arc::clone(&weak_cache);
+            let strong_inits = Arc::clone(&strong_inits);
+            let weak_inits = Arc::clone(&weak_inits);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let s = get_or_try_init_cached(&strong_cache, 7u32, || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    strong_inits.fetch_add(1, Ordering::SeqCst);
+                    Ok::<u32, ()>(42)
+                })
+                .unwrap();
+                let w = get_or_try_init_weak_cached(&weak_cache, 9u32, || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    weak_inits.fetch_add(1, Ordering::SeqCst);
+                    Ok::<Arc<u32>, ()>(Arc::new(99))
+                })
+                .unwrap();
+                (s, w)
+            }));
+        }
+
+        let results: Vec<(u32, Arc<u32>)> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(strong_inits.load(Ordering::SeqCst), 1);
+        assert_eq!(weak_inits.load(Ordering::SeqCst), 1);
+        for (s, w) in &results {
+            assert_eq!(*s, 42);
+            assert_eq!(**w, 99);
+            assert!(Arc::ptr_eq(w, &results[0].1));
+        }
     }
 
     #[test]
