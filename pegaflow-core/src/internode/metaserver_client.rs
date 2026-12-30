@@ -874,6 +874,7 @@ mod tests {
     #[derive(Default)]
     struct FakeMetaServerState {
         heartbeat_count: AtomicUsize,
+        heartbeat_reports: Mutex<Vec<bool>>,
         unavailable: AtomicBool,
         stall_next_query: AtomicBool,
         stall_next_heartbeat: AtomicBool,
@@ -908,7 +909,13 @@ mod tests {
             if self.state.unavailable.load(Ordering::SeqCst) {
                 return Err(Status::unavailable("standby"));
             }
-            *self.state.session.lock().unwrap() = request.into_inner().node_id;
+            let request = request.into_inner();
+            self.state
+                .heartbeat_reports
+                .lock()
+                .unwrap()
+                .push(!request.backup_candidates.is_empty());
+            *self.state.session.lock().unwrap() = request.node_id;
             self.state.heartbeat_count.fetch_add(1, Ordering::SeqCst);
             self.state.heartbeat_notify.notify_waiters();
             if self
@@ -1085,6 +1092,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn discovery_recovers_without_repeating_a_stalled_backup_report() {
+        let (addr, service, _stop) = start_fake_metaserver().await;
+        let cache = Arc::new(ReadCache::new(1 << 20, false, None));
+        for i in 0..2 {
+            cache.insert_retained_for_test(
+                BlockKey::new("ns".into(), vec![i]),
+                Arc::new(SealedBlock::from_slots(Vec::new())),
+            );
+        }
+        cache.remove_lru_batch_for_test(1);
+        let client = MetaServerClient::new(
+            MetaServerClientConfig::new(addr, "node-a".into()),
+            Arc::downgrade(&cache),
+        );
+        client.leader.wait().await;
+        client.set_has_instance(true);
+        client.backup.enabled.store(true, Ordering::Relaxed);
+        service.stall_next_heartbeat.store(true, Ordering::SeqCst);
+        client.request_backup_report();
+        wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 3).await;
+        assert_eq!(
+            *service.heartbeat_reports.lock().unwrap(),
+            [false, true, false]
+        );
+        client.leader.wait().await;
+        client
+            .query_plan("ns", &[vec![1]], "node-a", false)
+            .await
+            .unwrap();
+        client.shutdown().await;
     }
 
     #[tokio::test]

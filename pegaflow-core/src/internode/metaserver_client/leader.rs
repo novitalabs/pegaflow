@@ -316,7 +316,13 @@ impl LeaderChannel {
             let result = async {
                 let active = active?;
                 last_heartbeat = Some(active.clone());
-                let backup_candidates = backup.candidates(node, node_id);
+                // Discovery must work even when processing a candidate report
+                // consistently exceeds the heartbeat deadline.
+                let backup_candidates = if previous.is_some() {
+                    backup.candidates(node, node_id)
+                } else {
+                    Vec::new()
+                };
                 backup
                     .state
                     .start_report(backup_candidates.iter().map(|g| g.block_hashes.len()).sum());

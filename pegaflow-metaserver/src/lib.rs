@@ -19,7 +19,7 @@ use pegaflow_common::grpc::{
 use pegaflow_proto::proto::engine::meta_server_server::MetaServerServer;
 use prometheus::Registry;
 use std::error::Error;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
@@ -147,11 +147,16 @@ async fn shutdown_signal(shutdown: watch::Sender<bool>) {
 
 fn validate_advertisement(addr: &str) -> Result<(), Box<dyn Error>> {
     let uri: tonic::codegen::http::Uri = addr.parse()?;
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
     if uri.scheme_str() != Some("http")
-        || uri.host().is_none_or(str::is_empty)
+        || host.is_empty()
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified())
         || uri.port_u16().is_none_or(|port| port == 0)
     {
-        return Err("expected --ha-advertise-addr http://host:port with a nonzero port".into());
+        return Err(
+            "expected --ha-advertise-addr http://host:port with a concrete host and nonzero port"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -322,11 +327,17 @@ async fn serve(
 
 #[test]
 fn ha_advertisement_requires_a_host_and_a_nonzero_port() {
-    for addr in ["http://meta:50056", "http://[::1]:50056"] {
+    for addr in [
+        "http://meta:50056",
+        "http://127.0.0.1:50056",
+        "http://[::1]:50056",
+    ] {
         assert!(validate_advertisement(addr).is_ok(), "{addr}");
     }
     for addr in [
         "http://:50056",
+        "http://0.0.0.0:50056",
+        "http://[::]:50056",
         "http://meta",
         "http://127.0.0.1:0",
         "http://meta:65536",

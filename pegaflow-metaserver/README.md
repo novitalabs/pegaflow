@@ -126,6 +126,7 @@ instead and leave the Redis settings unset.
 A single background task looks up the leader at startup and when a channel
 fails. It retries with jittered backoff during elections. Normal reads, writes
 and heartbeats reuse the cached gRPC channel without polling Redis.
+Discovery omits backup candidates so a slow report cannot prevent reconnection.
 A successful heartbeat publishes the connection for both reads and writes.
 Prefix and membership queries use one 50 ms RPC. If a read times out, the
 caller returns immediately and the channel stays available. The background
