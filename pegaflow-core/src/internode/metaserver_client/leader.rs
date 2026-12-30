@@ -192,10 +192,14 @@ impl LeaderChannel {
         let active = tokio::time::timeout_at(deadline, self.wait())
             .await
             .map_err(|_| Status::unavailable("no MetaServer leader"))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Status::deadline_exceeded("MetaServer drain timed out"));
+        }
         let first = self
             .call(
                 &active,
-                Rpc::Write(WRITE_TIMEOUT),
+                Rpc::Write(remaining.min(WRITE_TIMEOUT)),
                 request(active.client.clone()),
             )
             .await;
@@ -314,6 +318,27 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[tokio::test]
+    async fn shared_deadline_limits_the_first_write_even_with_a_ready_channel() {
+        let channel = LeaderChannel::new();
+        let active = Active::new("http://a:50056", false).unwrap();
+        channel.0.send_replace(Some(Arc::new(active)));
+        let expired = channel
+            .write::<(), _>(Instant::now(), |_| async {
+                panic!("expired write started")
+            })
+            .await;
+        assert_eq!(expired.unwrap_err().code(), Code::DeadlineExceeded);
+        let stalled = channel.write::<(), _>(Instant::now() + Duration::from_millis(20), |_| {
+            std::future::pending()
+        });
+        let error = timeout(Duration::from_secs(1), stalled)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), Code::DeadlineExceeded);
+    }
 
     #[tokio::test]
     async fn retry_only_once_after_a_change_of_primary() {
