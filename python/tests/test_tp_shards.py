@@ -223,15 +223,31 @@ def test_scheduler_uses_common_prefix_and_exact_per_shard_leases():
     second.release.assert_not_called()
 
 
-def test_scheduler_releases_ready_shards_when_another_shard_is_loading():
+def test_scheduler_polls_all_shards_and_releases_ready_leases_around_loading_shard():
     first = MagicMock()
     second = MagicMock()
+    third = MagicMock()
     first.query_prefetch.return_value = QueryReady(2, b"first")
     second.query_prefetch.return_value = QueryLoading()
-    scheduler = SchedulerConnector(_context(), engine_clients=(first, second))
+    third.query_prefetch.return_value = QueryReady(1, b"third")
+    topology = TpShardTopology.from_config(
+        default_endpoint="http://unused:50055",
+        configured_endpoints=[f"http://node-{i}:50055" for i in range(3)],
+        global_tp_size=6,
+        global_world_size=6,
+    )
+    context = _context(tp_shards=topology, tp_size=6, world_size=6)
+    scheduler = SchedulerConnector(context, engine_clients=(first, second, third))
+    hashes = [b"h0", b"h1"]
 
-    assert scheduler._count_available_block_prefix([b"h0", b"h1"], "request") is None
+    assert scheduler._count_available_block_prefix(hashes, "request") is None
+    for client in (first, second, third):
+        client.query_prefetch.assert_called_once_with(
+            "instance", hashes, req_id="request", wait_for_full_prefix=False
+        )
     first.release.assert_called_once_with(b"first")
+    second.release.assert_not_called()
+    third.release.assert_called_once_with(b"third")
 
 
 def test_scheduler_discards_drifted_prefetch_before_querying_new_hashes():
@@ -242,7 +258,11 @@ def test_scheduler_discards_drifted_prefetch_before_querying_new_hashes():
         QueryReady(4, b"first-old"),
         QueryLoading(),
     ]
-    second.query_prefetch.return_value = QueryReady(4, b"second-old")
+    second.query_prefetch.side_effect = [
+        QueryReady(4, b"second-old"),
+        QueryReady(4, b"second-old"),
+        QueryReady(2, b"second-current"),
+    ]
     scheduler = SchedulerConnector(_context(), engine_clients=(first, second))
     request = SimpleNamespace(
         request_id="request",
@@ -277,7 +297,11 @@ def test_scheduler_discards_drifted_prefetch_before_querying_new_hashes():
         ),
     ]
     first.release.assert_called_once_with(b"first-old")
-    second.release.assert_called_once_with(b"second-old")
+    assert second.release.call_args_list == [
+        call(b"second-old"),
+        call(b"second-old"),
+        call(b"second-current"),
+    ]
 
 
 @pytest.mark.parametrize(
