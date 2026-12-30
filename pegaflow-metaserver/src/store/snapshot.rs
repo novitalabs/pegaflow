@@ -1,7 +1,7 @@
 //! A snapshot starts with a node dictionary. Each subsequent chunk contains
 //! complete block records and can be installed in any order on a standby.
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use bincode::{borrow_decode_from_slice, config::standard, encode_into_std_write};
@@ -12,6 +12,12 @@ use super::{Arc, BlockHashStore, BlockKey, NodeRecord, OwnerRecord, Owners, Uuid
 
 const CHUNK_BYTES: usize = 1024 * 1024;
 pub(crate) const WORKERS: usize = 8;
+
+fn worker_pool() -> Result<rayon::ThreadPool> {
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(WORKERS)
+        .build()?)
+}
 
 impl BlockHashStore {
     pub(crate) fn freeze(&self, cancelled: impl Fn() -> bool + Sync) -> Result<Vec<Vec<u8>>> {
@@ -37,10 +43,7 @@ impl BlockHashStore {
             encode_into_std_write(record, &mut header, standard())?;
         }
 
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(WORKERS)
-            .build()?;
-        let parts: Vec<Vec<Vec<u8>>> = pool.install(|| {
+        let parts: Vec<Vec<Vec<u8>>> = worker_pool()?.install(|| {
             self.blocks
                 .par_iter()
                 .try_fold(Vec::new, |mut parts: Vec<Vec<u8>>, entry| -> Result<_> {
@@ -48,7 +51,7 @@ impl BlockHashStore {
                         ensure!(!cancelled(), "snapshot cancelled");
                         parts.push(Vec::with_capacity(CHUNK_BYTES + 1024));
                     }
-                    let chunk = parts.last_mut().unwrap();
+                    let chunk = parts.last_mut().context("missing snapshot chunk")?;
                     let key = entry.key();
                     encode_into_std_write(
                         (&key.namespace, &key.hash, entry.len()),
@@ -73,6 +76,19 @@ impl BlockHashStore {
         Ok(std::iter::once(header)
             .chain(parts.into_iter().flatten())
             .collect())
+    }
+
+    // Only after trimming has made the standby's whole index unusable.
+    pub(crate) fn discard_stale_index(&self) -> Result<()> {
+        worker_pool()?.install(|| {
+            self.blocks.shards().par_iter().for_each(|shard| {
+                *shard.write() = Default::default();
+            });
+        });
+        self.nodes.clear();
+        self.reconcile_needed.store(false, Ordering::Release);
+        self.replace_counts([0; 5]);
+        Ok(())
     }
 
     pub(crate) fn begin_restore(&self, mut data: &[u8]) -> Result<Restoring> {
@@ -130,6 +146,11 @@ impl BlockHashStore {
         }
         self.reconcile_needed
             .store(image.reconcile, Ordering::Release);
+        self.replace_counts(image.counts.map(AtomicU64::into_inner));
+        Ok(())
+    }
+
+    fn replace_counts(&self, values: [u64; 5]) {
         let counts = &self.redundancy;
         for (dst, value) in [
             &counts.keys_1,
@@ -139,11 +160,10 @@ impl BlockHashStore {
             &counts.copies,
         ]
         .into_iter()
-        .zip(image.counts)
+        .zip(values)
         {
-            dst.store(value.into_inner(), Ordering::Relaxed);
+            dst.store(value, Ordering::Relaxed);
         }
-        Ok(())
     }
 }
 
@@ -152,7 +172,7 @@ pub(crate) struct Restoring {
     nodes: Vec<(Arc<str>, NodeRecord)>,
     blocks: DashMap<BlockKey, Owners>,
     expected: usize,
-    counts: [std::sync::atomic::AtomicU64; 5],
+    counts: [AtomicU64; 5],
 }
 
 impl Restoring {
@@ -218,6 +238,9 @@ mod tests {
             dest.query_prefix("ns", &[vec![1]])[0].nodes[0].as_ref(),
             "b"
         );
+        dest.discard_stale_index()?;
+        assert_eq!(dest.entry_count(), 0);
+        assert_eq!(dest.node_counts(), (0, 0));
         let image = dest.begin_restore(&chunks[0])?;
         for chunk in chunks[1..].iter().rev() {
             image.decode(chunk)?;

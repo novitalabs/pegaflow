@@ -172,8 +172,9 @@ At 75% of the write budget, trimming can advance to that older image's anchor.
 Recovery follows the same upload ID across rotation, fetches up to four chunks
 per read and overlaps downloads with up to eight parallel decode jobs. The
 standby validates the manifest, anchor, checksums and key count before replacing
-its index. Provision memory for two indexes during replacement of a populated
-replica. An empty replica builds only one. No local volume is required.
+its index. A standby whose cursor has fallen behind the retained log first
+releases its unusable index in parallel. It remains ineligible for promotion
+until the new index is installed and replay catches up. No local volume is required.
 
 A damaged or rotated-out image can fall back to the previous generation or
 the complete stream when available. If trimming overtakes replay, the replica

@@ -235,7 +235,15 @@ async fn follow(
             }
             return result;
         }
-        if applied.seq < floor || (applied.seq == 1 && snapshot > 1) {
+        if applied.seq > 1 && applied.seq < floor {
+            // This cursor can no longer replay. Free the old index before
+            // allocating its replacement and stay unpromotable on failure.
+            let stale = store.clone();
+            tokio::task::spawn_blocking(move || stale.discard_stale_index()).await??;
+            *applied = log.start();
+            REPLICATION.applied.record(applied.seq, &[]);
+        }
+        if applied.seq == 1 && (snapshot > 1 || floor > 1) {
             *applied = snapshot::restore(log, &mut conn, store, floor).await?;
             REPLICATION.applied.record(applied.seq, &[]);
             if applied.seq > 1 {
