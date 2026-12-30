@@ -108,7 +108,7 @@ Use the same node timeout, TTL and reclaim threshold on all replicas. Startup
 requires an existing, compatible log. Never reinitialize a lost history. Each
 replica loads a baseline and replays its own log suffix and may acquire the
 three-second lease only at the log tail. The leader renews every second and
-stops serving before its local deadline. On Linux, the lease clock includes
+stops serving before its local deadline. On Linux, lease and metadata clocks include
 time spent in system suspend. Route traffic to the replica with a
 successful `GET /ready`. When binding a wildcard address, set a reachable
 `--ha-advertise-addr http://meta-a:50056` per replica. Standbys return
@@ -140,8 +140,11 @@ The background sender keeps its node ID across failover. After a transport
 failure or timeout, it can retry an insert or remove chunk once, in order,
 only on a different Redis-discovered address validated by a heartbeat. Each
 replica must advertise a unique, stable address. Reconnecting to the same
-address, overload and stale sessions do not trigger retries. Discovery and
-retry share the drain's five-second budget. A lost reply can lead to a repeated
+address, overload and stale sessions do not trigger retries. HA discovery and
+write attempts share the drain's five-second budget. In standalone mode, the
+background sender waits for each dispatched insert or remove to finish so a
+local deadline cannot let a later update overtake it. A slow standalone write
+can delay a flush and fill the bounded queue. A lost reply can lead to a repeated
 insert refreshing its timestamp. Reclaim hints from the first attempt may be
 lost. Queue overflow and failed attempts can still drop updates. A flush
 waits for attempts to finish and does not guarantee delivery.

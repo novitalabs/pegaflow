@@ -23,6 +23,7 @@ pub(super) enum Rpc {
     #[cfg(feature = "rdma")]
     Read(Duration),
     Write(Duration),
+    StandaloneWrite,
 }
 
 pub(super) struct Active {
@@ -81,10 +82,13 @@ impl From<String> for MetaServerDiscovery {
 impl MetaServerDiscovery {
     pub fn redis(url: &str, cluster: &str) -> Result<Self, &'static str> {
         let key = metaserver_leader_key(cluster)?;
-        if url.starts_with("rediss://") {
+        let client = redis::Client::open(url).map_err(|_| "invalid MetaServer Redis endpoint")?;
+        if matches!(
+            client.get_connection_info().addr,
+            redis::ConnectionAddr::TcpTls { .. }
+        ) {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
-        let client = redis::Client::open(url).map_err(|_| "invalid MetaServer Redis endpoint")?;
         Ok(Self::Redis { client, key })
     }
 
@@ -154,12 +158,16 @@ impl LeaderChannel {
     ) -> Result<tonic::Response<T>, Status> {
         let (limit, read) = match kind {
             #[cfg(feature = "rdma")]
-            Rpc::Read(limit) => (limit, true),
-            Rpc::Write(limit) => (limit, false),
+            Rpc::Read(limit) => (Some(limit), true),
+            Rpc::Write(limit) => (Some(limit), false),
+            Rpc::StandaloneWrite => (None, false),
         };
-        let result = timeout(limit, rpc)
-            .await
-            .unwrap_or_else(|_| Err(Status::deadline_exceeded("MetaServer RPC timed out")));
+        let result = match limit {
+            Some(limit) => timeout(limit, rpc)
+                .await
+                .unwrap_or_else(|_| Err(Status::deadline_exceeded("MetaServer RPC timed out"))),
+            None => rpc.await,
+        };
         if let Err(e) = &result {
             match e.code() {
                 Code::FailedPrecondition => {
@@ -192,6 +200,17 @@ impl LeaderChannel {
         let active = tokio::time::timeout_at(deadline, self.wait())
             .await
             .map_err(|_| Status::unavailable("no MetaServer leader"))?;
+        // A direct server has no term fence. A locally cancelled insert could
+        // finish after a later remove, so keep the sender ordered until reply.
+        if !active.can_fail_over {
+            return self
+                .call(
+                    &active,
+                    Rpc::StandaloneWrite,
+                    request(active.client.clone()),
+                )
+                .await;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Status::deadline_exceeded("MetaServer drain timed out"));
@@ -204,12 +223,10 @@ impl LeaderChannel {
             )
             .await;
         let Err(ref error) = first else { return first };
-        if !active.can_fail_over
-            || !matches!(
-                error.code(),
-                Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
-            )
-        {
+        if !matches!(
+            error.code(),
+            Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
+        ) {
             return first;
         }
         // A reconnect alone cannot fence an in-flight RPC. Only a different
@@ -293,6 +310,9 @@ impl LeaderChannel {
                 }
                 Err(err) => {
                     core_metrics().metaserver_heartbeat_failures.add(1, &[]);
+                    if err.code() == Code::FailedPrecondition {
+                        core_metrics().metaserver_session_resets.add(1, &[]);
+                    }
                     if failed == 0 {
                         warn!("MetaServer discovery or heartbeat failed: {err}");
                     }
@@ -319,10 +339,33 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn tls_discovery_initializes_the_provider_for_normalized_urls() {
+        for url in ["REDISS://localhost", "valkeys://localhost"] {
+            assert!(MetaServerDiscovery::redis(url, "test").is_ok());
+            assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        }
+    }
+
     #[tokio::test]
-    async fn shared_deadline_limits_the_first_write_even_with_a_ready_channel() {
+    async fn standalone_does_not_cancel_an_in_flight_write_at_the_ha_deadline() {
         let channel = LeaderChannel::new();
         let active = Active::new("http://a:50056", false).unwrap();
+        channel.0.send_replace(Some(Arc::new(active)));
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let reply = channel
+            .write(deadline, |_| async {
+                sleep_until(deadline + Duration::from_millis(20)).await;
+                Ok(tonic::Response::new(()))
+            })
+            .await;
+        assert!(reply.is_ok());
+    }
+
+    #[tokio::test]
+    async fn shared_deadline_limits_the_first_ha_write_even_with_a_ready_channel() {
+        let channel = LeaderChannel::new();
+        let active = Active::new("http://a:50056", true).unwrap();
         channel.0.send_replace(Some(Arc::new(active)));
         let expired = channel
             .write::<(), _>(Instant::now(), |_| async {

@@ -67,11 +67,15 @@ impl RedisLog {
         let leader =
             pegaflow_common::grpc::metaserver_leader_key(cluster).map_err(anyhow::Error::msg)?;
         let key = |suffix| format!("pf:{{{cluster}}}:{suffix}");
-        if url.starts_with("rediss://") {
+        let client = Client::open(url).map_err(|_| anyhow::anyhow!("invalid Redis endpoint"))?;
+        if matches!(
+            client.get_connection_info().addr,
+            redis::ConnectionAddr::TcpTls { .. }
+        ) {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         let mut log = Self {
-            client: Client::open(url).map_err(|_| anyhow::anyhow!("invalid Redis endpoint"))?,
+            client,
             stream: key("oplog"),
             lease: key("lease"),
             meta: key("meta"),
