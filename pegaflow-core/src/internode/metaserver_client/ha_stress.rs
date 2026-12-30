@@ -11,7 +11,7 @@ use pegaflow_proto::proto::engine::QueryPrefixBlocksRequest;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-use super::{MetaServerClient, MetaServerClientConfig, MetaServerDiscovery};
+use super::{ClientError, MetaServerClient, MetaServerClientConfig, MetaServerDiscovery};
 
 struct Server {
     addr: String,
@@ -225,6 +225,9 @@ async fn metaserver_ha_stress() {
     timeout(Duration::from_secs(5), writer.leader.wait())
         .await
         .unwrap();
+    timeout(Duration::from_secs(5), reader.leader.wait())
+        .await
+        .unwrap();
     let begin = Instant::now();
     for i in (0..=keys).step_by(16384) {
         writer.try_register_namespace("ha".into(), hashes(i, (keys + 1 - i).min(16384)));
@@ -238,6 +241,7 @@ async fn metaserver_ha_stress() {
     timeout(Duration::from_secs(5), observer.leader.wait())
         .await
         .unwrap();
+    println!("steady_start cluster={cluster}");
     load(&writer, &reader, &observer, keys, seconds).await;
     if !ha {
         return;
@@ -247,7 +251,7 @@ async fn metaserver_ha_stress() {
         .get_multiplexed_async_connection()
         .await
         .unwrap();
-    timeout(Duration::from_secs(20), async {
+    timeout(Duration::from_secs(300), async {
         loop {
             let floor = redis::cmd("HGET")
                 .arg(format!("pf:{{{cluster}}}:meta"))
@@ -265,6 +269,7 @@ async fn metaserver_ha_stress() {
     .await
     .expect("no log trim, lower HA_MIB or increase HA_SECONDS");
     let mut recovery = vec![];
+    let mut no_leader = vec![];
     let mut attempted = 0;
     let mut delivered = 0;
     let probe = vec![hashes(0, 1).pop().unwrap(), hashes(keys, 1).pop().unwrap()];
@@ -289,8 +294,11 @@ async fn metaserver_ha_stress() {
         };
         let probe_leader = timeout(Duration::from_secs(10), async {
             loop {
-                if let Ok(r) = reader.query_plan("ha", &probe, "reader", true).await {
-                    break r;
+                let call = Instant::now();
+                match reader.query_plan("ha", &probe, "reader", true).await {
+                    Ok(r) => break r,
+                    Err(ClientError::NoLeader) => no_leader.push(call.elapsed().as_nanos()),
+                    Err(ClientError::RpcFailed(_)) => {}
                 }
                 sleep(Duration::from_millis(25)).await;
             }
@@ -327,6 +335,11 @@ async fn metaserver_ha_stress() {
             .await
             .unwrap();
         delivered += result.found.len();
+        println!(
+            "window round={round} sent={} visible={}",
+            sent.len(),
+            result.found.len()
+        );
         let update = hashes(keys + 1024 + round, 1);
         writer.try_register_namespace("ha".into(), update.clone());
         writer.flush().await;
@@ -335,6 +348,9 @@ async fn metaserver_ha_stress() {
     }
     println!("unconfirmed_during_failover attempted={attempted} visible={delivered}");
     report("recovery_ms", recovery);
+    if !no_leader.is_empty() {
+        report("no_leader_ns", no_leader);
+    }
     let markers = hashes(keys + 1024, rounds);
     check(&reader, &markers, rounds).await;
     audit(&reader, keys).await;
@@ -342,10 +358,25 @@ async fn metaserver_ha_stress() {
     let start = Instant::now();
     let _cold = Server::start(name);
     let fresh = client("fresh");
-    timeout(Duration::from_secs(60), fresh.leader.wait())
+    timeout(Duration::from_secs(300), fresh.leader.wait())
         .await
         .unwrap();
     println!("cold_ms={}", start.elapsed().as_millis());
+    // After a long restart the writer may need to refresh its session first.
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(reply) = fresh.query_plan("ha", &probe, "fresh", true).await
+                && reply.found == [0]
+                && reply.segments[0].node == "writer"
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    println!("cold_data_ms={}", start.elapsed().as_millis());
     audit(&fresh, keys).await;
     check(&fresh, &markers, rounds).await;
 }

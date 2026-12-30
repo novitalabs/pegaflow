@@ -126,10 +126,20 @@ A single background task looks up the leader at startup and when a channel
 fails. It retries with jittered backoff during elections. Normal reads, writes
 and heartbeats reuse the cached gRPC channel without polling Redis.
 A successful heartbeat publishes the connection for both reads and writes.
-Queries share a 100 ms budget including one retry. The background sender keeps
-the node ID across failover and allows up to five seconds per drain for discovery.
-Queue overflow, failed RPCs and timeouts can still drop updates. An ambiguous
-write is never automatically resent.
+Prefix and membership queries use one 50 ms RPC. Without a validated channel
+they skip remote lookup immediately and increment
+`pegaflow_metaserver_queries_without_leader`. Explicit full-prefix waits keep
+their caller-level timeout.
+
+The background sender keeps its node ID across failover. After a transport
+failure or timeout, it can retry an insert or remove chunk once, in order,
+only on a different Redis-discovered address validated by a heartbeat. Each
+replica must advertise a unique, stable address. Reconnecting to the same
+address, overload and stale sessions do not trigger retries. Discovery and
+retry share the drain's five-second budget. A lost reply can lead to a repeated
+insert refreshing its timestamp. Reclaim hints from the first attempt may be
+lost. Queue overflow and failed attempts can still drop updates. A flush
+waits for attempts to finish and does not guarantee delivery.
 Only the leader runs sweeps and accepts administrative writes.
 
 The leader groups up to 32 queued commands without a batching timer, targeting
@@ -146,14 +156,28 @@ a mismatched predecessor prevents promotion. Monitor
 
 #### Snapshots and replacement
 
-A standby pauses its apply loop to encode a consistent image, resumes replay
-and uploads 1 MiB chunks on another connection. The leader keeps serving.
-The first standby to claim the staging key wins. The staging key expires
-after 60 seconds of inactivity. Publication verifies the lease and upload ID,
-then atomically rotates the two generations. Only the log prefix strictly
-before the older anchor is trimmed. A new or far-behind replica validates
-the manifest, cursor and chunk checksums. It can fall back to the previous
-image or the full stream if still present. No local volume is required.
+HA format v3 requires a fresh history. Replicas reject v2 histories. Use a
+new cluster namespace when changing formats. An empty namespace starts with
+no registrations.
+
+A standby pauses replay to encode a node dictionary and independent chunks
+of complete block records (target 1 MiB) in parallel. It resumes replay while
+uploading on another connection. The first eligible standby to claim the staging
+key wins. A standby more than one log interval behind defers to others unless
+the log is full. The staging key expires after 60 seconds of inactivity.
+
+Publication checks the lease and upload ID and atomically rotates two images.
+Normally the log retains one additional generation before the older image.
+At 75% of the write budget, trimming can advance to that older image's anchor.
+Recovery follows the same upload ID across rotation, fetches up to four chunks
+per read and overlaps downloads with up to eight parallel decode jobs. The
+standby validates the manifest, anchor, checksums and key count before replacing
+its index. Provision memory for two indexes during replacement of a populated
+replica. An empty replica builds only one. No local volume is required.
+
+A damaged or rotated-out image can fall back to the previous generation or
+the complete stream when available. If trimming overtakes replay, the replica
+loads a newer image. Promotion requires a continuous history up to the log tail.
 
 Initialize with `--ha-snapshot-mib 256` (default) to snapshot after 256 MiB of
 new log data or five minutes of changes. Budget for three images, the stream,
@@ -213,13 +237,15 @@ of 256 inserts per second, verifies visibility and removes them, and runs
 1,000 prefix queries per second. It checks the complete initial owner set
 and deletion after failover and after an empty-process restart. The
 unconfirmed updates sent throughout each outage are counted separately.
+The driver reports no-leader query latency separately from failover time.
 A cold restart includes discovery, lease expiry and replay. Server logs
-report snapshot download and installation separately.
+report combined streaming download and installation time. The driver also
+times the first correct owner lookup after restart.
 
 Set `HA_DISCOVERY_URL` to exercise a separate read-only Redis account.
 The harness uses random cluster names. For 5 million keys, set
 `HA_KEYS=5000000 HA_MIB=64`. Keep the snapshot interval small enough for
-at least two snapshots during the run. The test requires a trimmed log.
+at least three snapshots during the run. The test requires a trimmed log.
 
 ### Decode backup
 
