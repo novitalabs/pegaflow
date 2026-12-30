@@ -1142,6 +1142,23 @@ def test_worker_reports_failed_loads_by_block_with_one_group():
     w.shutdown()
 
 
+def test_worker_raises_on_fatal_unconfirmed_dma_load_without_recompute_blocks():
+    layout = Layout((NsSpec(0, FULL4, 1, ("a",), b"N" * 32, 64, 1, ((0, True),)),))
+    w = Worker(layout, _Rpc(), "inst", 0, 0, lambda: _State(-2), _Ready, block_errors=True)
+    w.register({"a": "A"}, {"a": 64}, lambda t: Region(b"h" * 64, 10_000, 0))
+    w.start(
+        StepPlan(
+            loads=[
+                LoadPlan("r1", [(0, b"l1")], [(0, b"x" * 32, 1), (0, b"y" * 32, 2)]),
+            ]
+        )
+    )
+    with pytest.raises(RuntimeError, match="fatal load error"):
+        w.poll()
+    assert w.block_errors() == set()
+    w.shutdown()
+
+
 # --------------------------------------------------------- prefix eviction
 def test_eviction_alpha_parsing_and_keep_step_derivation():
     assert parse_eviction_alpha(None) == DEFAULT_EVICTION_ALPHA

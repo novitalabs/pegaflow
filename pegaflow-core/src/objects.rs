@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cudarc::driver::{CudaContext, CudaStream, sys};
@@ -37,7 +38,7 @@ use crate::metrics::{core_metrics, record_cache_tier_block_requests};
 use crate::offload::{RawSaveBatch, RawSaveLayer};
 use crate::pinned_pool::{MappedPinnedPtr, PinnedAllocation};
 use crate::storage::{MemberCandidates, MembersPoll, column_counts};
-use crate::transfer::{CopyDesc, TransferBackend, TransferMode};
+use crate::transfer::{CopyDesc, TransferBackend, TransferMode, quarantine_buffer};
 use crate::{EngineError, NumaNode, PegaEngine, QueryLeaseId};
 
 /// `(namespace, prefix)`, both 32-byte digests.
@@ -401,6 +402,56 @@ struct Lane {
     backend: Box<dyn TransferBackend>,
 }
 
+enum ObjectTransferError {
+    Drained(EngineError),
+    Unconfirmed(EngineError),
+}
+
+fn poisoned_object_worker_error(dir: Direction, device_id: i32) -> EngineError {
+    EngineError::Storage(format!(
+        "object {dir:?} worker for device {device_id} is poisoned after an unconfirmed GPU transfer failure"
+    ))
+}
+
+fn classify_object_submit_error(
+    err: String,
+    backend: &dyn TransferBackend,
+    poisoned: &AtomicBool,
+) -> ObjectTransferError {
+    if backend.is_poisoned() {
+        poisoned.store(true, Ordering::Release);
+    }
+    let err = EngineError::Storage(format!("object copy: {err}"));
+    if backend.last_error_unconfirmed() {
+        ObjectTransferError::Unconfirmed(err)
+    } else {
+        ObjectTransferError::Drained(err)
+    }
+}
+
+fn settle_object_keep(
+    keep: Box<dyn Send>,
+    outcome: Result<(), ObjectTransferError>,
+    poisoned: &AtomicBool,
+    quarantine: impl FnOnce(Box<dyn Send>),
+) -> Result<(), EngineError> {
+    match outcome {
+        Ok(()) => {
+            drop(keep);
+            Ok(())
+        }
+        Err(ObjectTransferError::Drained(err)) => {
+            drop(keep);
+            Err(err)
+        }
+        Err(ObjectTransferError::Unconfirmed(err)) => {
+            poisoned.store(true, Ordering::Release);
+            quarantine(keep);
+            Err(err)
+        }
+    }
+}
+
 impl Lane {
     fn new(ctx: &Arc<CudaContext>, mode: TransferMode) -> Result<Self, EngineError> {
         ctx.bind_to_thread()
@@ -415,22 +466,33 @@ impl Lane {
         })
     }
 
-    fn transfer(&self, copies: &[CopyDesc], dir: Direction) -> Result<(), EngineError> {
+    fn transfer(
+        &self,
+        copies: &[CopyDesc],
+        dir: Direction,
+        poisoned: &AtomicBool,
+    ) -> Result<(), ObjectTransferError> {
         if copies.is_empty() {
             return Ok(());
         }
         let failed = |e: String| EngineError::Storage(format!("object copy: {e}"));
         self.ctx
             .bind_to_thread()
-            .map_err(|e| failed(format!("{e:?}")))?;
-        match dir {
+            .map_err(|e| ObjectTransferError::Drained(failed(format!("{e:?}"))))?;
+        let submit = match dir {
             Direction::Save => self.backend.d2h(copies, &self.stream),
             Direction::Load => self.backend.h2d(copies, &self.stream),
+        };
+        if let Err(err) = submit {
+            return Err(classify_object_submit_error(
+                err,
+                self.backend.as_ref(),
+                poisoned,
+            ));
         }
-        .map_err(failed)?;
         self.stream
             .synchronize()
-            .map_err(|e| failed(format!("{e:?}")))
+            .map_err(|e| ObjectTransferError::Unconfirmed(failed(format!("{e:?}"))))
     }
 }
 
@@ -450,10 +512,19 @@ fn copy_worker(
     device_id: i32,
     dir: Direction,
     mut jobs: mpsc::UnboundedReceiver<CopyJob>,
+    poisoned: Arc<AtomicBool>,
 ) {
     while let Some(job) = jobs.blocking_recv() {
         let start = Instant::now();
-        let result = lane.transfer(&job.copies, dir);
+        let outcome = if poisoned.load(Ordering::Acquire) {
+            Err(ObjectTransferError::Drained(poisoned_object_worker_error(
+                dir, device_id,
+            )))
+        } else {
+            lane.transfer(&job.copies, dir, &poisoned)
+        };
+        let unconfirmed = matches!(outcome, Err(ObjectTransferError::Unconfirmed(_)));
+        let result = settle_object_keep(job.keep, outcome, &poisoned, quarantine_buffer);
         let elapsed = start.elapsed();
         if dir == Direction::Load {
             let m = core_metrics();
@@ -464,7 +535,9 @@ fn copy_worker(
                 }
                 Ok(()) => {}
                 Err(e) => {
-                    error!("Object load task failed: device={device_id} error={e:?}");
+                    error!(
+                        "Object load task failed: device={device_id} unconfirmed={unconfirmed} error={e:?}"
+                    );
                     m.load_failures.add(1, &[]);
                 }
             }
@@ -475,8 +548,11 @@ fn copy_worker(
             job.bytes,
             elapsed.as_secs_f64() * 1000.0,
         );
-        drop(job.keep);
-        job.done.signal(result);
+        match result {
+            Ok(()) => job.done.signal(Ok(())),
+            Err(e) if dir == Direction::Load && unconfirmed => job.done.signal_fatal(e),
+            Err(e) => job.done.signal(Err(e)),
+        }
     }
     info!("Object {dir:?} worker shutting down: device={device_id}");
 }
@@ -492,15 +568,28 @@ struct Role {
 /// worker, each pinned to the GPU's node with its own stream, so a load never
 /// queues behind a save.
 pub(crate) struct Device {
+    device_id: i32,
     roles: HashMap<[u8; 32], Role>,
     regions: Arc<Regions>,
     /// The GPU's NUMA node; saves allocate there.
     numa: NumaNode,
     save: mpsc::UnboundedSender<CopyJob>,
     load: mpsc::UnboundedSender<CopyJob>,
+    save_poisoned: Arc<AtomicBool>,
+    load_poisoned: Arc<AtomicBool>,
 }
 
 impl Device {
+    fn check_healthy(&self, dir: Direction) -> Result<(), EngineError> {
+        let flag = match dir {
+            Direction::Save => &self.save_poisoned,
+            Direction::Load => &self.load_poisoned,
+        };
+        if flag.load(Ordering::Acquire) {
+            return Err(poisoned_object_worker_error(dir, self.device_id));
+        }
+        Ok(())
+    }
     fn role(&self, namespace: &[u8; 32]) -> Result<&Role, EngineError> {
         self.roles.get(namespace).ok_or_else(|| {
             EngineError::InvalidArgument(format!(
@@ -529,6 +618,7 @@ impl Device {
     }
 
     fn submit(&self, dir: Direction, job: CopyJob) -> Result<(), EngineError> {
+        self.check_healthy(dir)?;
         // A queued copy keeps the regions mapped; unregistering an idle
         // device closes them before it returns.
         let job = CopyJob {
@@ -676,6 +766,13 @@ impl ObjectStore {
                 ));
             }
         }
+        // Fail fast before minting query leases if any consumer device for
+        // these namespaces has a poisoned load worker that will reject loads.
+        for dev in inst.devices.values() {
+            if dev.roles.contains_key(&first.namespace) {
+                dev.check_healthy(Direction::Load)?;
+            }
+        }
         Ok(consumers as usize)
     }
 }
@@ -742,18 +839,20 @@ impl PegaEngine {
         let regions = Arc::new(opened);
         let spawn = |dir: Direction, name: &str| {
             let (tx, rx) = mpsc::unbounded_channel();
+            let poisoned = Arc::new(AtomicBool::new(false));
+            let worker_poisoned = Arc::clone(&poisoned);
             let ctx = Arc::clone(&ctx);
             let ready = spawn_pinned_worker(
                 format!("gpu{device_id}-obj{name}"),
                 numa,
                 move || Lane::new(&ctx, transfer_mode),
-                move |lane| copy_worker(lane, device_id, dir, rx),
+                move |lane| copy_worker(lane, device_id, dir, rx, worker_poisoned),
             )?;
             wait_worker_ready(&format!("object {name}"), device_id, ready)?;
-            Ok::<_, EngineError>(tx)
+            Ok::<_, EngineError>((tx, poisoned))
         };
-        let save = spawn(Direction::Save, "save")?;
-        let load = spawn(Direction::Load, "load")?;
+        let (save, save_poisoned) = spawn(Direction::Save, "save")?;
+        let (load, load_poisoned) = spawn(Direction::Load, "load")?;
         let region_count = regions.list.len();
         let namespace_count = table.len();
         let roles = table
@@ -768,11 +867,14 @@ impl PegaEngine {
             })
             .collect();
         let device = Arc::new(Device {
+            device_id,
             roles,
             regions,
             numa,
             save,
             load,
+            save_poisoned,
+            load_poisoned,
         });
         {
             // Under the instances lock, as unregistering checks for object
@@ -999,6 +1101,10 @@ impl PegaEngine {
             return Ok(());
         }
 
+        // Fail fast before allocating pinned memory when the device's save
+        // worker is already poisoned by an unconfirmed GPU transfer failure.
+        device.check_healthy(Direction::Save)?;
+
         // Like KV saves: SSD-aligned slots when SSD is on, and one allocation
         // per (namespace, layer) across this save's objects unless blockwise.
         let pad = self.storage.is_ssd_enabled();
@@ -1163,8 +1269,10 @@ impl PegaEngine {
     /// Copy the objects `spans` name, held by `leases`, into device
     /// `device_id` of `instance_id`, as a KV load: returns once the request is
     /// checked and sets the `LoadState` at `load_state_shm` when the copies
-    /// finish, or right away if checking fails. A checked request consumes
-    /// each of its leases once; one that fails consumes none.
+    /// finish, or right away if checking fails. A validated request consumes
+    /// each of its leases once (including when the device's load worker is
+    /// poisoned or exited, so leases do not leak until TTL expiry); a request
+    /// that fails validation consumes none.
     pub fn load_objects(
         &self,
         instance_id: &str,
@@ -1214,7 +1322,7 @@ impl PegaEngine {
             bytes += role.shape.object_bytes();
             objects.push(Arc::clone(block));
         }
-        device.submit(
+        let submit_res = device.submit(
             Direction::Load,
             CopyJob {
                 copies,
@@ -1222,12 +1330,15 @@ impl PegaEngine {
                 bytes,
                 done,
             },
-        )?;
-        // The copy job holds the objects; the leases may go now.
+        );
+        // Consume this consumer's share of every validated lease whether
+        // submission succeeded (the CopyJob now owns the Arc<SealedBlock>) or
+        // failed because the load worker is poisoned/exited (so the caller's
+        // rejected load does not pin blocks until the 600s lease TTL expires).
         for lease in leases {
             self.query_leases.consume_objects(lease);
         }
-        Ok(())
+        submit_res
     }
 }
 
@@ -1412,5 +1523,290 @@ mod tests {
         ];
         let expected: Vec<_> = input.iter().map(ObjectKey::block_key).collect();
         assert_eq!(object_block_keys(&input), expected);
+    }
+
+    #[test]
+    fn object_worker_quarantines_keep_only_on_unconfirmed_failure() {
+        let poisoned = AtomicBool::new(false);
+        let mut quarantined: Vec<Box<dyn Send>> = Vec::new();
+
+        let drained = Arc::new(1u8);
+        let res = settle_object_keep(
+            Box::new(Arc::clone(&drained)),
+            Err(ObjectTransferError::Drained(EngineError::Storage(
+                "drained".into(),
+            ))),
+            &poisoned,
+            |b| quarantined.push(b),
+        );
+        assert!(res.is_err());
+        assert!(!poisoned.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&drained), 1);
+        assert!(quarantined.is_empty());
+
+        let unconfirmed = Arc::new(2u8);
+        let res = settle_object_keep(
+            Box::new(Arc::clone(&unconfirmed)),
+            Err(ObjectTransferError::Unconfirmed(EngineError::Storage(
+                "unconfirmed".into(),
+            ))),
+            &poisoned,
+            |b| quarantined.push(b),
+        );
+        assert!(res.is_err());
+        assert!(poisoned.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&unconfirmed), 2);
+        assert_eq!(quarantined.len(), 1);
+    }
+
+    #[test]
+    fn object_worker_drops_subsequent_rejected_batches_without_growing_quarantine() {
+        use std::cell::Cell;
+
+        struct FakePoisoningBackend {
+            poisoned: Cell<bool>,
+            last_unconfirmed: Cell<bool>,
+        }
+
+        impl FakePoisoningBackend {
+            fn fail_submit(&self) -> String {
+                if self.poisoned.get() {
+                    self.last_unconfirmed.set(false);
+                    "already poisoned".into()
+                } else {
+                    self.poisoned.set(true);
+                    self.last_unconfirmed.set(true);
+                    "drain failed; poisoned".into()
+                }
+            }
+        }
+
+        impl TransferBackend for FakePoisoningBackend {
+            fn h2d(&self, _: &[CopyDesc], _: &Arc<CudaStream>) -> Result<(), String> {
+                Err(self.fail_submit())
+            }
+            fn d2h(&self, _: &[CopyDesc], _: &Arc<CudaStream>) -> Result<(), String> {
+                Err(self.fail_submit())
+            }
+            fn name(&self) -> &'static str {
+                "fake"
+            }
+            fn is_poisoned(&self) -> bool {
+                self.poisoned.get()
+            }
+            fn last_error_unconfirmed(&self) -> bool {
+                self.last_unconfirmed.get()
+            }
+        }
+
+        let poisoned = AtomicBool::new(false);
+        let backend = FakePoisoningBackend {
+            poisoned: Cell::new(false),
+            last_unconfirmed: Cell::new(false),
+        };
+        let mut quarantined: Vec<Box<dyn Send>> = Vec::new();
+
+        // First failing batch submits DMA and fails drain -> quarantined once.
+        let failing = Arc::new(10u8);
+        let err = backend.fail_submit();
+        let outcome = Err(classify_object_submit_error(err, &backend, &poisoned));
+        assert!(
+            settle_object_keep(Box::new(Arc::clone(&failing)), outcome, &poisoned, |b| {
+                quarantined.push(b);
+            })
+            .is_err()
+        );
+        assert!(poisoned.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&failing), 2);
+        assert_eq!(quarantined.len(), 1);
+
+        // Subsequent rejected batches release their pinned memory immediately.
+        for i in 0..5u8 {
+            let next = Arc::new(i + 20);
+            let err = backend.fail_submit();
+            let outcome = Err(classify_object_submit_error(err, &backend, &poisoned));
+            assert!(
+                settle_object_keep(Box::new(Arc::clone(&next)), outcome, &poisoned, |b| {
+                    quarantined.push(b);
+                })
+                .is_err()
+            );
+            assert_eq!(Arc::strong_count(&next), 1);
+            assert_eq!(quarantined.len(), 1);
+        }
+    }
+
+    #[test]
+    fn poisoned_load_device_rejects_new_queries_and_consumes_inflight_leases() {
+        let engine = PegaEngine::new_with_config(
+            64 * 1024,
+            false,
+            crate::storage::StorageConfig {
+                enable_numa_affinity: false,
+                ..crate::storage::StorageConfig::default()
+            },
+        )
+        .expect("engine");
+        let ctx = CudaContext::new(0).expect("cuda ctx 0");
+        let ns = [0xAA; 32];
+        let ns_meta = NamespaceMeta {
+            namespace: ns,
+            layer_names: vec!["l0".into()],
+            slice_bytes: 64,
+            num_groups: 1,
+            world_size: 2,
+            interleave_token: 0,
+        };
+        let shape = Arc::new(Shape::new(&ns_meta).unwrap());
+        let (save_tx, _save_rx) = mpsc::unbounded_channel();
+        let (load_tx, mut load_rx) = mpsc::unbounded_channel();
+        let load_poisoned = Arc::new(AtomicBool::new(false));
+        let save_poisoned = Arc::new(AtomicBool::new(false));
+        let dev0 = Arc::new(Device {
+            device_id: 0,
+            roles: HashMap::from([(
+                ns,
+                Role {
+                    shape: Arc::clone(&shape),
+                    group: 0,
+                    save: true,
+                },
+            )]),
+            regions: Arc::new(Regions {
+                ctx: Arc::clone(&ctx),
+                list: Vec::new(),
+            }),
+            numa: NumaNode::UNKNOWN,
+            save: save_tx,
+            load: load_tx,
+            save_poisoned: Arc::clone(&save_poisoned),
+            load_poisoned: Arc::clone(&load_poisoned),
+        });
+        let (save_tx1, _save_rx1) = mpsc::unbounded_channel();
+        let (load_tx1, mut load_rx1) = mpsc::unbounded_channel();
+        let dev1 = Arc::new(Device {
+            device_id: 1,
+            roles: HashMap::from([(
+                ns,
+                Role {
+                    shape: Arc::clone(&shape),
+                    group: 0,
+                    save: false,
+                },
+            )]),
+            regions: Arc::new(Regions {
+                ctx,
+                list: Vec::new(),
+            }),
+            numa: NumaNode::UNKNOWN,
+            save: save_tx1,
+            load: load_tx1,
+            save_poisoned: Arc::new(AtomicBool::new(false)),
+            load_poisoned: Arc::new(AtomicBool::new(false)),
+        });
+        {
+            let mut instances = engine.objects.instances.lock();
+            let inst = instances.entry("inst-poison".into()).or_default();
+            inst.namespaces.insert(
+                ns,
+                Namespace {
+                    meta: ns_meta,
+                    shape,
+                },
+            );
+            inst.devices.insert(0, dev0);
+            inst.devices.insert(1, dev1);
+        }
+
+        let key = ObjectKey {
+            namespace: ns,
+            prefix: [1; 32],
+        };
+        // Healthy devices allow queries; save-only poisoning does not block load queries.
+        assert_eq!(
+            engine
+                .objects
+                .query_consumers("inst-poison", &[key], true)
+                .expect("healthy query"),
+            2
+        );
+        save_poisoned.store(true, Ordering::Release);
+        assert_eq!(
+            engine
+                .objects
+                .query_consumers("inst-poison", &[key], true)
+                .expect("save-only poison allows query"),
+            2
+        );
+
+        // Mint leases before load poisoning (simulating the in-flight race).
+        let single_block = Arc::new(SealedBlock::from_slots(Vec::new()));
+        let single_lease = engine.query_leases.create_objects(
+            "inst-poison",
+            HashMap::from([(key.block_key(), Arc::clone(&single_block))]),
+            1,
+        );
+        let shared_block = Arc::new(SealedBlock::from_slots(Vec::new()));
+        let shared_lease = engine.query_leases.create_objects(
+            "inst-poison",
+            HashMap::from([(key.block_key(), Arc::clone(&shared_block))]),
+            2,
+        );
+
+        // Poison device 0's load worker.
+        load_poisoned.store(true, Ordering::Release);
+
+        // New queries for this namespace must now fail fast instead of minting leases.
+        let err = engine
+            .objects
+            .query_consumers("inst-poison", &[key], true)
+            .expect_err("poisoned load device must reject new queries");
+        assert!(err.to_string().contains("poisoned"), "{err}");
+
+        // Single-consumer lease rejected on device 0 must be consumed immediately
+        // so its SealedBlock is not pinned until the 600s lease TTL.
+        let (tx, _rx) = oneshot::channel();
+        let err = engine
+            .submit_object_loads(
+                "inst-poison",
+                0,
+                &[],
+                &[single_lease],
+                LoadCompletion::Channel(tx),
+            )
+            .expect_err("poisoned load device must reject submit");
+        assert!(err.to_string().contains("poisoned"), "{err}");
+        assert_eq!(Arc::strong_count(&single_block), 1);
+        assert!(load_rx.try_recv().is_err());
+
+        // Two-consumer lease rejected on device 0 decrements remaining_consumers
+        // from 2 to 1 so healthy device 1 still consumes and drops it cleanly.
+        let (tx0, _rx0) = oneshot::channel();
+        assert!(
+            engine
+                .submit_object_loads(
+                    "inst-poison",
+                    0,
+                    &[],
+                    &[shared_lease],
+                    LoadCompletion::Channel(tx0)
+                )
+                .is_err()
+        );
+        assert_eq!(Arc::strong_count(&shared_block), 2);
+
+        let (tx1, _rx1) = oneshot::channel();
+        engine
+            .submit_object_loads(
+                "inst-poison",
+                1,
+                &[],
+                &[shared_lease],
+                LoadCompletion::Channel(tx1),
+            )
+            .expect("healthy device 1 should still consume shared lease");
+        let job = load_rx1.try_recv().expect("job queued on healthy device 1");
+        drop(job);
+        assert_eq!(Arc::strong_count(&shared_block), 1);
     }
 }

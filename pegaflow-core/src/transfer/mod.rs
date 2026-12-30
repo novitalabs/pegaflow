@@ -24,6 +24,19 @@ pub use memcpy::MemcpyBackend;
 use std::sync::Arc;
 
 use cudarc::driver::CudaStream;
+use parking_lot::Mutex;
+
+/// Buffers whose in-flight GPU DMA/kernel completion could not be established
+/// after a driver/sync failure. Kept alive for the remainder of the process so
+/// their pinned memory is never returned to the allocator while the GPU may
+/// still access it.
+static QUARANTINED_BUFFERS: Mutex<Vec<Box<dyn Send>>> = Mutex::new(Vec::new());
+
+/// Retain `buf` without dropping it when GPU transfer completion cannot be
+/// proven, preventing allocator reuse and use-after-free.
+pub(crate) fn quarantine_buffer(buf: Box<dyn Send>) {
+    QUARANTINED_BUFFERS.lock().push(buf);
+}
 
 /// One contiguous copy between device memory and mapped, pinned host memory.
 ///
@@ -57,6 +70,18 @@ pub trait TransferBackend: Send {
     fn d2h(&self, copies: &[CopyDesc], stream: &Arc<CudaStream>) -> Result<(), String>;
     /// Short name for logging (matches the CLI value that selects it).
     fn name(&self) -> &'static str;
+    /// Returns `true` if a prior transfer failed and could not establish that
+    /// all submitted GPU work completed.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+    /// Returns `true` if the most recent `h2d`/`d2h` call submitted GPU work
+    /// and could not confirm its completion. Callers must quarantine ONLY the
+    /// buffers from that call, rather than quarantining subsequent tasks that
+    /// were rejected before submission.
+    fn last_error_unconfirmed(&self) -> bool {
+        false
+    }
 }
 
 /// Which [`TransferBackend`] an instance's GPU worker pools use. The connector

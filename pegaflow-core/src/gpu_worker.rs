@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 
 use cudarc::driver::{CudaContext, CudaStream};
@@ -10,7 +11,9 @@ use crate::block::{RawBlock, SealedBlock};
 use crate::layout::{BlockCopies, KVCacheLayout};
 use crate::metrics::core_metrics;
 use crate::sync_state::LoadState;
-use crate::transfer::{CopyDesc, KernelBackend, MemcpyBackend, TransferBackend, TransferMode};
+use crate::transfer::{CopyDesc, TransferBackend, TransferMode, quarantine_buffer};
+#[cfg(not(feature = "ppu"))]
+use crate::transfer::{KernelBackend, MemcpyBackend};
 use pegaflow_common::{NumaNode, pin_thread_to_numa_node};
 
 /// A task to load KV blocks from CPU to GPU for multiple layers
@@ -46,6 +49,21 @@ impl LoadCompletion {
             },
             LoadCompletion::Channel(reply) => {
                 let _ = reply.send(result);
+            }
+        }
+    }
+
+    /// Deliver an unconfirmed H2D DMA failure (`LOAD_STATE_FATAL = -2`),
+    /// warning cross-process callers not to reuse or recompute destination GPU
+    /// blocks while in-flight DMA may still overwrite them.
+    pub(crate) fn signal_fatal(self, err: EngineError) {
+        match self {
+            LoadCompletion::Shm(shm) => match LoadState::attach(&shm) {
+                Ok(load_state) => load_state.set_fatal(),
+                Err(e) => error!("Failed to attach to LoadState shm={shm}: {e:?}"),
+            },
+            LoadCompletion::Channel(reply) => {
+                let _ = reply.send(Err(err));
             }
         }
     }
@@ -117,6 +135,8 @@ pub(crate) struct GpuWorkerPool {
     device_id: i32,
     load_tx: mpsc::UnboundedSender<LoadTask>,
     save_tx: mpsc::UnboundedSender<SaveTask>,
+    load_poisoned: Arc<AtomicBool>,
+    save_poisoned: Arc<AtomicBool>,
 }
 
 impl GpuWorkerPool {
@@ -135,18 +155,22 @@ impl GpuWorkerPool {
     ) -> Result<Self, EngineError> {
         let (load_tx, load_rx) = mpsc::unbounded_channel();
         let (save_tx, save_rx) = mpsc::unbounded_channel();
+        let load_poisoned = Arc::new(AtomicBool::new(false));
+        let save_poisoned = Arc::new(AtomicBool::new(false));
 
+        let load_poisoned_worker = Arc::clone(&load_poisoned);
         let load_ready = spawn_pinned_worker(
             format!("gpu{}-load", device_id),
             numa_node,
             move || init_worker(device_id, transfer_mode),
-            move |runtime| load_worker_loop(device_id, load_rx, runtime),
+            move |runtime| load_worker_loop(device_id, load_rx, runtime, load_poisoned_worker),
         )?;
+        let save_poisoned_worker = Arc::clone(&save_poisoned);
         let save_ready = spawn_pinned_worker(
             format!("gpu{}-save", device_id),
             numa_node,
             move || init_worker(device_id, transfer_mode),
-            move |runtime| save_worker_loop(device_id, save_rx, runtime),
+            move |runtime| save_worker_loop(device_id, save_rx, runtime, save_poisoned_worker),
         )?;
 
         wait_worker_ready("load", device_id, load_ready)?;
@@ -160,11 +184,25 @@ impl GpuWorkerPool {
             device_id,
             load_tx,
             save_tx,
+            load_poisoned,
+            save_poisoned,
         })
+    }
+
+    /// Fail fast before allocating pinned buffers when the save worker is
+    /// poisoned by a prior unconfirmed GPU transfer failure.
+    pub(crate) fn check_save_healthy(&self) -> Result<(), EngineError> {
+        if self.save_poisoned.load(Ordering::Acquire) {
+            return Err(poisoned_worker_error("save", self.device_id));
+        }
+        Ok(())
     }
 
     /// Submit a load task (CPU -> GPU) - fire and forget
     pub(crate) fn submit_load(&self, task: LoadTask) -> Result<(), EngineError> {
+        if self.load_poisoned.load(Ordering::Acquire) {
+            return Err(poisoned_worker_error("load", self.device_id));
+        }
         self.load_tx.send(task).map_err(|_| {
             EngineError::Storage(format!(
                 "Load worker channel closed for device {}",
@@ -180,6 +218,7 @@ impl GpuWorkerPool {
         &self,
         layers: Vec<LayerTransferData>,
     ) -> Result<Vec<LayerTransferData>, EngineError> {
+        self.check_save_healthy()?;
         let (reply_tx, reply_rx) = oneshot::channel();
         let task = SaveTask {
             layers,
@@ -203,6 +242,12 @@ impl GpuWorkerPool {
             ))
         })?
     }
+}
+
+fn poisoned_worker_error(kind: &str, device_id: i32) -> EngineError {
+    EngineError::Storage(format!(
+        "GPU {kind} worker for device {device_id} is poisoned after an unconfirmed GPU transfer failure"
+    ))
 }
 
 struct WorkerRuntime {
@@ -263,6 +308,11 @@ pub(crate) fn build_backend(
     mode: TransferMode,
     ctx: &std::sync::Arc<CudaContext>,
 ) -> Result<Box<dyn TransferBackend>, EngineError> {
+    #[cfg(feature = "ppu")]
+    {
+        crate::ppu::build_backend(mode, ctx)
+    }
+    #[cfg(not(feature = "ppu"))]
     match mode {
         TransferMode::Direct => Ok(Box::new(MemcpyBackend)),
         TransferMode::Kernel => {
@@ -295,21 +345,103 @@ fn init_worker(device_id: i32, transfer_mode: TransferMode) -> Result<WorkerRunt
     Ok(WorkerRuntime { stream, backend })
 }
 
+/// Failure outcome of a GPU transfer task, distinguishing whether all
+/// submitted GPU work has been drained before returning.
+#[derive(Debug)]
+enum TaskTransferError {
+    Drained(EngineError),
+    Unconfirmed(EngineError),
+}
+
+fn classify_backend_submit_error(
+    err: String,
+    backend: &dyn TransferBackend,
+    poisoned: &AtomicBool,
+) -> TaskTransferError {
+    if backend.is_poisoned() {
+        poisoned.store(true, Ordering::Release);
+    }
+    let err = EngineError::Storage(err);
+    if backend.last_error_unconfirmed() {
+        TaskTransferError::Unconfirmed(err)
+    } else {
+        TaskTransferError::Drained(err)
+    }
+}
+
+fn settle_worker_buffers<T: Send + 'static>(
+    buffers: T,
+    outcome: Result<(), TaskTransferError>,
+    poisoned: &AtomicBool,
+    quarantine: impl FnOnce(Box<dyn Send>),
+) -> Result<T, EngineError> {
+    match outcome {
+        Ok(()) => Ok(buffers),
+        Err(TaskTransferError::Drained(err)) => Err(err),
+        Err(TaskTransferError::Unconfirmed(err)) => {
+            poisoned.store(true, Ordering::Release);
+            quarantine(Box::new(buffers));
+            Err(err)
+        }
+    }
+}
+
+fn sync_stream_or_drain(stream: &Arc<CudaStream>) -> Result<(), TaskTransferError> {
+    let event_sync = stream
+        .record_event(None)
+        .map_err(|e| format!("Failed to record event: {e:?}"))
+        .and_then(|event| {
+            event
+                .synchronize()
+                .map_err(|e| format!("Failed to synchronize: {e:?}"))
+        });
+    if let Err(err) = event_sync {
+        return match stream.synchronize() {
+            Ok(()) => Err(TaskTransferError::Drained(EngineError::Storage(err))),
+            Err(sync_err) => Err(TaskTransferError::Unconfirmed(EngineError::Storage(
+                format!("{err}; fallback stream synchronize also failed: {sync_err:?}"),
+            ))),
+        };
+    }
+    Ok(())
+}
+
 /// Load worker thread main loop
 fn load_worker_loop(
     device_id: i32,
     mut rx: mpsc::UnboundedReceiver<LoadTask>,
     runtime: WorkerRuntime,
+    poisoned: Arc<AtomicBool>,
 ) {
     while let Some(task) = rx.blocking_recv() {
         let LoadTask { layers, completion } = task;
-        let result = process_load_task(&layers, &runtime.stream, runtime.backend.as_ref());
+        let outcome = if poisoned.load(Ordering::Acquire) {
+            Err(TaskTransferError::Drained(poisoned_worker_error(
+                "load", device_id,
+            )))
+        } else {
+            process_load_task(
+                &layers,
+                &runtime.stream,
+                runtime.backend.as_ref(),
+                &poisoned,
+            )
+        };
+        let unconfirmed = matches!(outcome, Err(TaskTransferError::Unconfirmed(_)));
+        let result =
+            settle_worker_buffers(layers, outcome, &poisoned, quarantine_buffer).map(|_| ());
 
-        if let Err(ref e) = result {
-            error!("Load task failed: device={device_id} error={e:?}");
+        if let Err(e) = result {
+            error!("Load task failed: device={device_id} unconfirmed={unconfirmed} error={e:?}");
             core_metrics().load_failures.add(1, &[]);
+            if unconfirmed {
+                completion.signal_fatal(e);
+            } else {
+                completion.signal(Err(e));
+            }
+        } else {
+            completion.signal(Ok(()));
         }
-        completion.signal(result);
     }
 
     info!("Load worker shutting down: device={}", device_id);
@@ -320,6 +452,7 @@ fn save_worker_loop(
     device_id: i32,
     mut rx: mpsc::UnboundedReceiver<SaveTask>,
     runtime: WorkerRuntime,
+    poisoned: Arc<AtomicBool>,
 ) {
     while let Some(task) = rx.blocking_recv() {
         let SaveTask {
@@ -328,14 +461,21 @@ fn save_worker_loop(
             #[cfg(feature = "tracing")]
             trace_ctx,
         } = task;
-        let result = process_save_task(
-            &layers,
-            &runtime.stream,
-            runtime.backend.as_ref(),
-            #[cfg(feature = "tracing")]
-            trace_ctx,
-        )
-        .map(|()| layers);
+        let outcome = if poisoned.load(Ordering::Acquire) {
+            Err(TaskTransferError::Drained(poisoned_worker_error(
+                "save", device_id,
+            )))
+        } else {
+            process_save_task(
+                &layers,
+                &runtime.stream,
+                runtime.backend.as_ref(),
+                &poisoned,
+                #[cfg(feature = "tracing")]
+                trace_ctx,
+            )
+        };
+        let result = settle_worker_buffers(layers, outcome, &poisoned, quarantine_buffer);
         let _ = reply.send(result);
     }
 
@@ -427,24 +567,21 @@ fn process_load_task(
     layers: &[LayerTransferData],
     stream: &Arc<CudaStream>,
     backend: &dyn TransferBackend,
-) -> Result<(), EngineError> {
+    poisoned: &AtomicBool,
+) -> Result<(), TaskTransferError> {
     trace_root!("gpu.load_task", _root);
     let start = std::time::Instant::now();
     // Use the first layer's block count as the physical block count (all layers have the same)
     let total_blocks = layers.first().map(|l| l.blocks.len()).unwrap_or(0);
     let metrics = core_metrics();
 
-    let (copies, total_bytes) = build_copy_descs(layers)?;
+    let (copies, total_bytes) = build_copy_descs(layers).map_err(TaskTransferError::Drained)?;
 
-    backend.h2d(&copies, stream).map_err(EngineError::Storage)?;
+    if let Err(err) = backend.h2d(&copies, stream) {
+        return Err(classify_backend_submit_error(err, backend, poisoned));
+    }
 
-    // Wait for all transfers to complete
-    let event = stream
-        .record_event(None)
-        .map_err(|e| EngineError::Storage(format!("Failed to record event: {e:?}")))?;
-    event
-        .synchronize()
-        .map_err(|e| EngineError::Storage(format!("Failed to synchronize: {e:?}")))?;
+    sync_stream_or_drain(stream)?;
 
     let elapsed = start.elapsed();
     let bandwidth_gbps = if elapsed.as_secs_f64() > 0.0 {
@@ -481,23 +618,20 @@ fn process_save_task(
     layers: &[LayerTransferData],
     stream: &Arc<CudaStream>,
     backend: &dyn TransferBackend,
+    poisoned: &AtomicBool,
     #[cfg(feature = "tracing")] trace_ctx: Option<::fastrace::prelude::SpanContext>,
-) -> Result<(), EngineError> {
+) -> Result<(), TaskTransferError> {
     trace_child!("gpu.save_task", trace_ctx);
     let start = std::time::Instant::now();
     let total_blocks: usize = layers.iter().map(|l| l.blocks.len()).sum();
 
-    let (copies, total_bytes) = build_copy_descs(layers)?;
+    let (copies, total_bytes) = build_copy_descs(layers).map_err(TaskTransferError::Drained)?;
 
-    backend.d2h(&copies, stream).map_err(EngineError::Storage)?;
+    if let Err(err) = backend.d2h(&copies, stream) {
+        return Err(classify_backend_submit_error(err, backend, poisoned));
+    }
 
-    // Single synchronization for all layers
-    let event = stream
-        .record_event(None)
-        .map_err(|e| EngineError::Storage(format!("Failed to record event: {e:?}")))?;
-    event
-        .synchronize()
-        .map_err(|e| EngineError::Storage(format!("Failed to synchronize: {e:?}")))?;
+    sync_stream_or_drain(stream)?;
 
     let elapsed = start.elapsed();
     let bandwidth_gbps = if elapsed.as_secs_f64() > 0.0 {
@@ -518,4 +652,147 @@ fn process_save_task(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct FakePoisoningBackend {
+        poisoned: Cell<bool>,
+        last_unconfirmed: Cell<bool>,
+    }
+
+    impl FakePoisoningBackend {
+        fn new() -> Self {
+            Self {
+                poisoned: Cell::new(false),
+                last_unconfirmed: Cell::new(false),
+            }
+        }
+
+        fn fail_submit(&self) -> String {
+            if self.poisoned.get() {
+                self.last_unconfirmed.set(false);
+                "already poisoned".into()
+            } else {
+                self.poisoned.set(true);
+                self.last_unconfirmed.set(true);
+                "drain failed; poisoned".into()
+            }
+        }
+    }
+
+    impl TransferBackend for FakePoisoningBackend {
+        fn h2d(&self, _: &[CopyDesc], _: &Arc<CudaStream>) -> Result<(), String> {
+            Err(self.fail_submit())
+        }
+        fn d2h(&self, _: &[CopyDesc], _: &Arc<CudaStream>) -> Result<(), String> {
+            Err(self.fail_submit())
+        }
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn is_poisoned(&self) -> bool {
+            self.poisoned.get()
+        }
+        fn last_error_unconfirmed(&self) -> bool {
+            self.last_unconfirmed.get()
+        }
+    }
+
+    #[test]
+    fn worker_quarantines_only_failing_batch_not_subsequent_rejections() {
+        use crate::pinned_pool::PinnedAllocator;
+        use std::num::NonZeroU64;
+
+        let allocator = PinnedAllocator::new_global(64 * 1024, 1, false, false, None);
+        let size = NonZeroU64::new(4096).unwrap();
+        let poisoned = AtomicBool::new(false);
+        let backend = FakePoisoningBackend::new();
+        let mut quarantined: Vec<Box<dyn Send>> = Vec::new();
+
+        // First call fails with unconfirmed DMA -> poisoned, buffer quarantined.
+        let first_buf = allocator
+            .allocate(size, NumaNode::UNKNOWN)
+            .expect("first alloc");
+        let err = backend.fail_submit();
+        let outcome = Err(classify_backend_submit_error(err, &backend, &poisoned));
+        let res = settle_worker_buffers(first_buf, outcome, &poisoned, |b| quarantined.push(b));
+        assert!(res.is_err());
+        assert!(poisoned.load(Ordering::Acquire));
+        assert_eq!(quarantined.len(), 1);
+        let used_after_first_quarantine = allocator.usage().0;
+        assert!(used_after_first_quarantine >= 4096);
+
+        // Subsequent queued/rejected tasks must drop their buffers normally so
+        // repeated rejections never grow pinned-pool occupancy.
+        for _ in 0..8 {
+            let next_buf = allocator
+                .allocate(size, NumaNode::UNKNOWN)
+                .expect("subsequent alloc");
+            let err = backend.fail_submit();
+            let outcome = Err(classify_backend_submit_error(err, &backend, &poisoned));
+            let res = settle_worker_buffers(next_buf, outcome, &poisoned, |b| quarantined.push(b));
+            assert!(res.is_err());
+            assert_eq!(quarantined.len(), 1);
+            assert_eq!(allocator.usage().0, used_after_first_quarantine);
+        }
+    }
+
+    #[test]
+    fn worker_quarantines_buffers_only_on_unconfirmed_failure() {
+        let poisoned = AtomicBool::new(false);
+        let mut quarantined: Vec<Box<dyn Send>> = Vec::new();
+
+        // Drained error drops the buffer normally so it can be reused.
+        let drained_buf = Arc::new(1u8);
+        let res = settle_worker_buffers(
+            Arc::clone(&drained_buf),
+            Err(TaskTransferError::Drained(EngineError::Storage(
+                "drained".into(),
+            ))),
+            &poisoned,
+            |b| quarantined.push(b),
+        );
+        assert!(res.is_err());
+        assert!(!poisoned.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&drained_buf), 1);
+        assert!(quarantined.is_empty());
+
+        // Unconfirmed error keeps the buffer quarantined out of reuse and poisons the worker.
+        let unconfirmed_buf = Arc::new(2u8);
+        let res = settle_worker_buffers(
+            Arc::clone(&unconfirmed_buf),
+            Err(TaskTransferError::Unconfirmed(EngineError::Storage(
+                "unconfirmed".into(),
+            ))),
+            &poisoned,
+            |b| quarantined.push(b),
+        );
+        assert!(res.is_err());
+        assert!(poisoned.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&unconfirmed_buf), 2);
+        assert_eq!(quarantined.len(), 1);
+    }
+
+    #[test]
+    fn load_completion_distinguishes_drained_error_and_fatal_unconfirmed_dma() {
+        use crate::sync_state::{LOAD_STATE_ERROR, LOAD_STATE_FATAL, LOAD_STATE_SUCCESS};
+
+        let drained_state = LoadState::new().expect("create drained LoadState");
+        LoadCompletion::Shm(drained_state.shm_name().to_string())
+            .signal(Err(EngineError::Storage("drained".into())));
+        assert_eq!(drained_state.get(), LOAD_STATE_ERROR);
+
+        let fatal_state = LoadState::new().expect("create fatal LoadState");
+        LoadCompletion::Shm(fatal_state.shm_name().to_string())
+            .signal_fatal(EngineError::Storage("unconfirmed".into()));
+        assert_eq!(fatal_state.get(), LOAD_STATE_FATAL);
+
+        let ok_state = LoadState::new().expect("create ok LoadState");
+        LoadCompletion::Shm(ok_state.shm_name().to_string()).signal(Ok(()));
+        assert_eq!(ok_state.get(), LOAD_STATE_SUCCESS);
+    }
 }

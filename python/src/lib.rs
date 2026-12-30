@@ -954,7 +954,8 @@ impl EngineRpcClient {
 /// State values:
 /// - 0: pending (load in progress)
 /// - 1: success (all transfers complete)
-/// - <0: error (transfer failed)
+/// - -1: error (drained transfer failure; destination GPU blocks may be recomputed)
+/// - -2: fatal error (unconfirmed GPU DMA; destination GPU blocks must not be reused)
 #[pyclass]
 struct PyLoadState {
     inner: Arc<LoadState>,

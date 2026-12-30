@@ -22,7 +22,12 @@ use uuid::Uuid;
 /// State values for LoadState.
 pub const LOAD_STATE_PENDING: i64 = 0;
 pub const LOAD_STATE_SUCCESS: i64 = 1;
+/// Transfer failed cleanly (GPU writes drained or never started); callers may
+/// recover or recompute the destination GPU blocks.
 pub const LOAD_STATE_ERROR: i64 = -1;
+/// Unconfirmed GPU transfer failure (in-flight H2D DMA could not be confirmed
+/// drained); callers MUST NOT reuse or recompute the destination GPU blocks.
+pub const LOAD_STATE_FATAL: i64 = -2;
 
 /// Magic and version for LoadState header validation.
 const LOAD_STATE_MAGIC: u32 = 0x5046_4c44; // 'PFLD'
@@ -175,9 +180,15 @@ impl LoadState {
             .store(LOAD_STATE_SUCCESS, Ordering::Release);
     }
 
-    /// Set state to ERROR (-1). Called by server on transfer failure.
+    /// Set state to ERROR (-1). Called by server on drained transfer failure.
     pub(crate) fn set_error(&self) {
         self.mem().state.store(LOAD_STATE_ERROR, Ordering::Release);
+    }
+
+    /// Set state to FATAL (-2). Called by server on unconfirmed H2D DMA failure
+    /// where destination GPU blocks must not be reused or recomputed.
+    pub(crate) fn set_fatal(&self) {
+        self.mem().state.store(LOAD_STATE_FATAL, Ordering::Release);
     }
 
     fn mem(&self) -> &LoadStateMem {
@@ -316,6 +327,12 @@ mod tests {
 
         let attached = LoadState::attach(&shm_name).expect("attach LoadState");
         assert_eq!(attached.get(), LOAD_STATE_SUCCESS);
+
+        load_state.set_error();
+        assert_eq!(attached.get(), LOAD_STATE_ERROR);
+
+        load_state.set_fatal();
+        assert_eq!(attached.get(), LOAD_STATE_FATAL);
     }
 
     #[test]
