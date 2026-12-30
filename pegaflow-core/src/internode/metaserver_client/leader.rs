@@ -7,20 +7,28 @@ use pegaflow_common::grpc::{GRPC_CLIENT_HTTP2_KEEPALIVE_INTERVAL, metaserver_lea
 use pegaflow_proto::proto::engine::{
     HeartbeatNodeRequest, HeartbeatNodeResponse, meta_server_client::MetaServerClient,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 
-use super::{BACKUP_REFILL_MIN_INTERVAL, BackupReporter};
+use super::BackupReporter;
 use crate::metrics::core_metrics;
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(500);
+const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(super) enum Rpc {
+    #[cfg(feature = "rdma")]
+    Read(Duration),
+    Write(Duration),
+}
 
 pub(super) struct Active {
     pub(super) addr: String,
     can_fail_over: bool,
+    probe: Notify,
     pub(super) client: MetaServerClient<Channel>,
 }
 
@@ -39,6 +47,7 @@ impl Active {
         Ok(Self {
             addr: addr.to_owned(),
             can_fail_over,
+            probe: Notify::new(),
             client: MetaServerClient::new(channel),
         })
     }
@@ -140,9 +149,14 @@ impl LeaderChannel {
     pub(super) async fn call<T>(
         &self,
         active: &Arc<Active>,
-        limit: Duration,
+        kind: Rpc,
         rpc: impl Future<Output = Result<tonic::Response<T>, Status>>,
     ) -> Result<tonic::Response<T>, Status> {
+        let (limit, read) = match kind {
+            #[cfg(feature = "rdma")]
+            Rpc::Read(limit) => (limit, true),
+            Rpc::Write(limit) => (limit, false),
+        };
         let result = timeout(limit, rpc)
             .await
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("MetaServer RPC timed out")));
@@ -152,8 +166,14 @@ impl LeaderChannel {
                     core_metrics().metaserver_session_resets.add(1, &[]);
                     self.reset(active);
                 }
-                Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown => {
-                    self.reset(active);
+                Code::Unavailable => self.reset(active),
+                Code::DeadlineExceeded | Code::Cancelled | Code::Unknown => {
+                    // A slow read alone cannot distinguish a busy server from a stalled primary.
+                    if read {
+                        active.probe.notify_one();
+                    } else {
+                        self.reset(active);
+                    }
                 }
                 _ => {}
             }
@@ -173,7 +193,11 @@ impl LeaderChannel {
             .await
             .map_err(|_| Status::unavailable("no MetaServer leader"))?;
         let first = self
-            .call(&active, WRITE_TIMEOUT, request(active.client.clone()))
+            .call(
+                &active,
+                Rpc::Write(WRITE_TIMEOUT),
+                request(active.client.clone()),
+            )
             .await;
         let Err(ref error) = first else { return first };
         if !active.can_fail_over
@@ -195,7 +219,7 @@ impl LeaderChannel {
         }
         self.call(
             &next,
-            remaining.min(WRITE_TIMEOUT),
+            Rpc::Write(remaining.min(WRITE_TIMEOUT)),
             request(next.client.clone()),
         )
         .await
@@ -244,7 +268,7 @@ impl LeaderChannel {
                             "MetaServer heartbeat established at {} for {node_id}",
                             active.addr
                         );
-                        self.0.send_replace(Some(active));
+                        self.0.send_replace(Some(active.clone()));
                     }
                     if changed.borrow_and_update().is_none() {
                         continue;
@@ -253,14 +277,14 @@ impl LeaderChannel {
                     let due = Instant::now()
                         + Duration::from_secs((response.stale_after_secs / 2).max(1));
                     tokio::select! {
+                        _ = changed.changed() => continue,
+                        _ = sleep_until(due) => continue,
+                        _ = active.probe.notified() => {},
+                        _ = backup.state.refill.notified() => {},
+                    }
+                    tokio::select! {
                         _ = changed.changed() => {},
-                        _ = sleep_until(due) => {},
-                        _ = backup.state.refill.notified() => {
-                            tokio::select! {
-                                _ = changed.changed() => {},
-                                _ = sleep_until(sent + BACKUP_REFILL_MIN_INTERVAL) => {},
-                            }
-                        }
+                        _ = sleep_until(sent + MIN_HEARTBEAT_INTERVAL) => {},
                     }
                 }
                 Err(err) => {

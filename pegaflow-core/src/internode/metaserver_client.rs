@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
-use self::leader::LeaderChannel;
 pub use self::leader::MetaServerDiscovery;
+use self::leader::{LeaderChannel, Rpc};
 use log::{debug, error, info, warn};
 use pegaflow_proto::proto::engine::{
     BackupCandidates, HeartbeatNodeResponse, InsertBlockHashesRequest, RemoveBlockHashesRequest,
@@ -57,8 +57,6 @@ impl std::fmt::Display for ClientError {
 }
 
 const UNREGISTER_TIMEOUT_SECS: u64 = 3;
-/// Minimum gap between a regular heartbeat and an early backup refill report.
-const BACKUP_REFILL_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Default cap on backup candidates per heartbeat; at 32-byte hashes a full
 /// report is about 0.5 MiB.
 pub const DEFAULT_BACKUP_MAX_CANDIDATES: usize = 16_384;
@@ -370,7 +368,7 @@ impl MetaServerClient {
         self.leader
             .call(
                 &active,
-                Duration::from_millis(100),
+                Rpc::Read(Duration::from_millis(100)),
                 active.client.clone().pull_backup_plan(request),
             )
             .await
@@ -563,7 +561,7 @@ impl MetaServerClient {
             .leader
             .call(
                 &active,
-                QUERY_TIMEOUT,
+                Rpc::Read(QUERY_TIMEOUT),
                 active.client.clone().query_prefix_blocks(request),
             )
             .await
@@ -613,7 +611,7 @@ async fn registration_loop(
         if let Err(e) = leader
             .call(
                 &active,
-                Duration::from_secs(UNREGISTER_TIMEOUT_SECS),
+                Rpc::Write(Duration::from_secs(UNREGISTER_TIMEOUT_SECS)),
                 active.client.clone().unregister_node(request),
             )
             .await
@@ -841,6 +839,7 @@ mod tests {
     struct FakeMetaServerState {
         heartbeat_count: AtomicUsize,
         unavailable: AtomicBool,
+        stall_next_query: AtomicBool,
         session: Mutex<String>,
         insert_count: AtomicUsize,
         remove_count: AtomicUsize,
@@ -876,7 +875,7 @@ mod tests {
             self.state.heartbeat_count.fetch_add(1, Ordering::SeqCst);
             self.state.heartbeat_notify.notify_waiters();
             Ok(Response::new(HeartbeatNodeResponse {
-                stale_after_secs: 2,
+                stale_after_secs: 30,
                 ..Default::default()
             }))
         }
@@ -963,6 +962,9 @@ mod tests {
         ) -> Result<Response<QueryPrefixBlocksResponse>, Status> {
             if self.state.unavailable.load(Ordering::SeqCst) {
                 return Err(Status::unavailable("standby"));
+            }
+            if self.state.stall_next_query.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
             self.state
                 .query_requests
@@ -1121,7 +1123,7 @@ mod tests {
         assert_eq!(session, *b.session.lock().unwrap());
         let _ = client
             .leader
-            .call::<()>(&old, Duration::from_secs(1), async {
+            .call::<()>(&old, Rpc::Read(QUERY_TIMEOUT), async {
                 Err(Status::unavailable("late error"))
             })
             .await;
@@ -1329,6 +1331,29 @@ mod tests {
                 Some(Err(ClientError::NoLeader))
             ));
         }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn query_timeout_preserves_the_validated_channel() {
+        let (addr, service, _stop) = start_fake_metaserver().await;
+        let client = MetaServerClient::new(
+            MetaServerClientConfig::new(addr, "reader".into()),
+            Weak::new(),
+        );
+        let active = client.leader.wait().await;
+        service.stall_next_query.store(true, Ordering::SeqCst);
+        let result = client.query_plan("ns", &[vec![1]], "reader", true).await;
+        assert!(matches!(result, Err(ClientError::RpcFailed(_))));
+
+        client
+            .query_plan("ns", &[vec![1]], "reader", false)
+            .await
+            .unwrap();
+        // The next regular heartbeat is 15 s away. The probe must arrive earlier.
+        wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 2).await;
+        assert!(Arc::ptr_eq(&active, &client.leader.current().unwrap()));
+        client.shutdown().await;
     }
 
     #[cfg(feature = "rdma")]

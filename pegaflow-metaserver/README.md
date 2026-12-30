@@ -126,8 +126,12 @@ A single background task looks up the leader at startup and when a channel
 fails. It retries with jittered backoff during elections. Normal reads, writes
 and heartbeats reuse the cached gRPC channel without polling Redis.
 A successful heartbeat publishes the connection for both reads and writes.
-Prefix and membership queries use one 50 ms RPC. Without a validated channel
-they skip remote lookup immediately and increment
+Prefix and membership queries use one 50 ms RPC. If a read times out, the
+caller returns immediately and the channel stays available. The background
+task checks it with an early heartbeat, coalescing requests to at most one
+probe per second. A failed heartbeat or an explicit `UNAVAILABLE` response
+triggers discovery. Without a validated channel, queries skip remote lookup
+immediately and increment
 `pegaflow_metaserver_queries_without_leader`. Explicit full-prefix waits keep
 their caller-level timeout.
 
