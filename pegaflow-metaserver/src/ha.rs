@@ -321,15 +321,17 @@ async fn follow(
                 continue;
             }
         }
-        tokio::select! {
-            _ = state.stop.changed() => return Ok(()),
-            result = builder.tick(log, &mut conn, store, &owner, applied) => {
-                if let Err(e) = result {
-                    warn!("HA snapshot failed: {e:#}");
-                }
+        let replay = async {
+            if let Err(e) = builder.tick(log, &mut conn, store, &owner, applied).await {
+                warn!("HA snapshot failed: {e:#}");
             }
-        }
-        let batches = log.read(&conn, applied).await?;
+            log.read(&conn, applied).await
+        };
+        let batches = tokio::select! {
+            biased;
+            _ = state.stop.changed() => return Ok(()),
+            result = replay => result?,
+        };
         if !batches.is_empty() {
             let store = store.clone();
             let mut cursor = applied.clone();

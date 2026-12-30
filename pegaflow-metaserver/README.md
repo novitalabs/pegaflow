@@ -276,7 +276,8 @@ demand, so each source has one target and targets share sources evenly.
    cache-owned blocks with each heartbeat: enough bytes to bring the
    reclaimable class back to pegaflow-server's `--backup-reclaimable-percent`
    of capacity (default 10%), at most `--backup-max-candidates` blocks
-   (default 16384). Each report replaces that source's previous snapshot.
+   (default 16384). The sender limits the report to fit a 4 MiB heartbeat
+   even with large hashes. Each report replaces that source's previous snapshot.
    The source sends the next report early, at most once per second, when
    targets have copied (or `backed_hashes` covered) half of the previous
    one, or when the first pressure eviction opens a budget after an empty

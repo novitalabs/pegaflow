@@ -22,6 +22,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Duration;
 use uuid::Uuid;
 
+use crate::block::BlockKey;
 use crate::metrics::core_metrics;
 use crate::storage::{DemotionReason, ReadCache};
 
@@ -119,7 +120,7 @@ struct BackupReporter {
 
 impl BackupReporter {
     /// Retained LRU-tail candidates grouped by namespace, oldest first.
-    fn candidates(&self) -> Vec<BackupCandidates> {
+    fn candidates(&self, node: &str, node_id: &str) -> Vec<BackupCandidates> {
         if !self.state.is_source() {
             return Vec::new();
         }
@@ -130,11 +131,39 @@ impl BackupReporter {
         if budget == 0 {
             return Vec::new();
         }
+        Self::group_candidates(
+            cache.backup_candidates(budget, self.max_candidates),
+            node,
+            node_id,
+        )
+    }
+
+    fn group_candidates(
+        candidates: impl IntoIterator<Item = (BlockKey, u64)>,
+        node: &str,
+        node_id: &str,
+    ) -> Vec<BackupCandidates> {
+        // Keep the whole heartbeat within tonic's default decode limit. For
+        // these fields a length-delimited value needs one tag and at most four
+        // length bytes. A new group also includes its namespace and a uint64.
+        const LIMIT: usize = 4 * 1024 * 1024;
+        const PREFIX: usize = 5;
+        let header = node.len() + node_id.len() + 2 * PREFIX + 2;
+        let mut remaining = LIMIT.saturating_sub(header);
         // A node serves few namespaces; a linear scan beats hashing each key.
         // `block_bytes` sums footprints here and becomes their mean below.
         let mut groups: Vec<BackupCandidates> = Vec::new();
-        for (key, bytes) in cache.backup_candidates(budget, self.max_candidates) {
-            let group = match groups.iter().position(|g| g.namespace == key.namespace) {
+        for (key, bytes) in candidates {
+            let slot = groups.iter().position(|g| g.namespace == key.namespace);
+            let mut cost = key.hash.len() + PREFIX;
+            if slot.is_none() {
+                cost += key.namespace.len() + 2 * PREFIX + 11;
+            }
+            if cost > remaining {
+                break;
+            }
+            remaining -= cost;
+            let group = match slot {
                 Some(slot) => &mut groups[slot],
                 None => {
                     groups.push(BackupCandidates {
@@ -820,7 +849,7 @@ enum PendingOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::{BlockKey, SealedBlock};
+    use crate::block::SealedBlock;
     use pegaflow_proto::proto::engine::HeartbeatNodeRequest;
     use pegaflow_proto::proto::engine::meta_server_server::{MetaServer, MetaServerServer};
     use pegaflow_proto::proto::engine::{
@@ -1056,6 +1085,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_backup_report_still_delivers_the_heartbeat() {
+        let (addr, service, _stop) = start_fake_metaserver().await;
+        let node = "node-a:50055".to_owned();
+        let node_id = Uuid::new_v4().to_string();
+        let candidates =
+            (0..65_536).map(|i| (BlockKey::new(format!("ns-{}", i % 2), vec![1; 64]), 1024));
+        let groups = BackupReporter::group_candidates(candidates, &node, &node_id);
+        let count: usize = groups.iter().map(|g| g.block_hashes.len()).sum();
+        assert!((60_000..65_536).contains(&count));
+        assert!(groups.iter().all(|g| g.block_bytes == 1024));
+        pegaflow_proto::proto::engine::meta_server_client::MetaServerClient::connect(addr)
+            .await
+            .unwrap()
+            .heartbeat_node(HeartbeatNodeRequest {
+                node,
+                node_id,
+                has_instance: true,
+                backup_candidates: groups,
+            })
+            .await
+            .unwrap();
+        assert_eq!(service.heartbeat_count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

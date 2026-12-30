@@ -216,10 +216,8 @@ pub struct Cli {
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(0..=100))]
     pub backup_reclaimable_percent: u64,
 
-    /// Decode backup: most candidate blocks one heartbeat reports. Bounds the
-    /// heartbeat size (32 bytes per sha256 hash; the 65536 maximum is 2 MiB,
-    /// under the MetaServer's 4 MiB gRPC limit) and the MetaServer snapshot
-    /// kept per prefill node.
+    /// Maximum decode backup candidates per heartbeat. The client also limits
+    /// the report to fit the MetaServer's 4 MiB gRPC message size.
     #[arg(long, default_value_t = pegaflow_core::DEFAULT_BACKUP_MAX_CANDIDATES,
           value_parser = parse_backup_max_candidates)]
     pub backup_max_candidates: usize,

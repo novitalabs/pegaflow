@@ -316,7 +316,7 @@ impl LeaderChannel {
             let result = async {
                 let active = active?;
                 last_heartbeat = Some(active.clone());
-                let backup_candidates = backup.candidates();
+                let backup_candidates = backup.candidates(node, node_id);
                 backup
                     .state
                     .start_report(backup_candidates.iter().map(|g| g.block_hashes.len()).sum());
