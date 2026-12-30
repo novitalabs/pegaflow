@@ -700,23 +700,20 @@ async fn send_batches(
             }
         }
 
-        // A failed chunk may already have committed. Leave it behind, but give
-        // every unsent chunk the same bounded opportunity to find the new leader.
+        // Keep a failover retry ahead of later operations on the same hash.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         for ((namespace, apply_reclaimable_hint), registrations) in &inserts {
             for chunk in registrations.chunks(MAX_HASHES_PER_RPC) {
                 let count = chunk.len();
-                let hashes: Vec<Vec<u8>> = chunk.iter().map(|(hash, _)| hash.clone()).collect();
-                let request = InsertBlockHashesRequest {
-                    namespace: namespace.clone(),
-                    block_hashes: hashes,
-                    node: advertise_addr.to_owned(),
-                    node_id: node_id.to_owned(),
-                };
-
                 match leader
                     .write(deadline, |mut c| async move {
-                        c.insert_block_hashes(request).await
+                        c.insert_block_hashes(InsertBlockHashesRequest {
+                            namespace: namespace.clone(),
+                            block_hashes: chunk.iter().map(|(hash, _)| hash.clone()).collect(),
+                            node: advertise_addr.to_owned(),
+                            node_id: node_id.to_owned(),
+                        })
+                        .await
                     })
                     .await
                 {
@@ -769,16 +766,15 @@ async fn send_batches(
         for (namespace, hashes) in &removes {
             for chunk in hashes.chunks(MAX_HASHES_PER_RPC) {
                 let count = chunk.len();
-                let request = RemoveBlockHashesRequest {
-                    namespace: namespace.clone(),
-                    block_hashes: chunk.to_vec(),
-                    node: advertise_addr.to_owned(),
-                    node_id: node_id.to_owned(),
-                };
-
                 match leader
                     .write(deadline, |mut c| async move {
-                        c.remove_block_hashes(request).await
+                        c.remove_block_hashes(RemoveBlockHashesRequest {
+                            namespace: namespace.clone(),
+                            block_hashes: chunk.to_vec(),
+                            node: advertise_addr.to_owned(),
+                            node_id: node_id.to_owned(),
+                        })
+                        .await
                     })
                     .await
                 {
@@ -1155,6 +1151,8 @@ mod tests {
         wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 1).await;
         client.try_register_namespace("ns".to_string(), vec![vec![1]]);
         wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 2).await;
+        client.flush().await;
+        assert_eq!(service.insert_count.load(Ordering::SeqCst), 1);
 
         client.shutdown().await;
         let _ = shutdown_tx.send(());
@@ -1298,8 +1296,7 @@ mod tests {
     #[tokio::test]
     async fn flush_barrier_acks_even_when_insert_fails() {
         let (addr, service, shutdown_tx) = start_fake_metaserver().await;
-        // Fail both the insert attempt and the session-reset retry heartbeat
-        // path's next insert, so the batch is dropped rather than delivered.
+        // A stale session resets discovery without retrying the write.
         service
             .fail_insert_with_stale_session
             .store(usize::MAX, Ordering::SeqCst);

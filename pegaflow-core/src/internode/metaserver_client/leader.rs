@@ -20,11 +20,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Active {
     pub(super) addr: String,
+    can_fail_over: bool,
     pub(super) client: MetaServerClient<Channel>,
 }
 
 impl Active {
-    fn new(addr: &str) -> Result<Self, Status> {
+    fn new(addr: &str, can_fail_over: bool) -> Result<Self, Status> {
         let endpoint = Endpoint::from_shared(addr.to_owned())
             .map_err(|_| Status::invalid_argument("invalid MetaServer address"))?;
         if endpoint.uri().scheme_str() != Some("http") || endpoint.uri().host().is_none() {
@@ -37,6 +38,7 @@ impl Active {
             .connect_lazy();
         Ok(Self {
             addr: addr.to_owned(),
+            can_fail_over,
             client: MetaServerClient::new(channel),
         })
     }
@@ -162,7 +164,7 @@ impl LeaderChannel {
     pub(super) async fn write<T, F>(
         &self,
         deadline: Instant,
-        request: impl FnOnce(MetaServerClient<Channel>) -> F,
+        request: impl Fn(MetaServerClient<Channel>) -> F,
     ) -> Result<tonic::Response<T>, Status>
     where
         F: Future<Output = Result<tonic::Response<T>, Status>>,
@@ -170,8 +172,33 @@ impl LeaderChannel {
         let active = tokio::time::timeout_at(deadline, self.wait())
             .await
             .map_err(|_| Status::unavailable("no MetaServer leader"))?;
-        self.call(&active, WRITE_TIMEOUT, request(active.client.clone()))
-            .await
+        let first = self
+            .call(&active, WRITE_TIMEOUT, request(active.client.clone()))
+            .await;
+        let Err(ref error) = first else { return first };
+        if !active.can_fail_over
+            || !matches!(
+                error.code(),
+                Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
+            )
+        {
+            return first;
+        }
+        // A reconnect alone cannot fence an in-flight RPC. Only a different
+        // heartbeat-validated primary can retry the chunk before the next one.
+        let Ok(next) = tokio::time::timeout_at(deadline, self.wait()).await else {
+            return first;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if next.addr == active.addr || remaining.is_zero() {
+            return first;
+        }
+        self.call(
+            &next,
+            remaining.min(WRITE_TIMEOUT),
+            request(next.client.clone()),
+        )
+        .await
     }
 
     pub(super) async fn run(
@@ -189,7 +216,10 @@ impl LeaderChannel {
             let result = async {
                 let active = match &previous {
                     Some(current) => current.clone(),
-                    None => Arc::new(Active::new(&discovery.resolve().await?)?),
+                    None => Arc::new(Active::new(
+                        &discovery.resolve().await?,
+                        matches!(discovery, MetaServerDiscovery::Redis { .. }),
+                    )?),
                 };
                 let backup_candidates = backup.candidates();
                 backup
@@ -251,6 +281,41 @@ impl LeaderChannel {
                     sleep(Duration::from_millis(ms + rand::random_range(0..50))).await;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_only_once_after_a_change_of_primary() {
+        for (addr, code, expected) in [
+            ("a", Code::Unavailable, 1),
+            ("b", Code::Unavailable, 2),
+            ("b", Code::DeadlineExceeded, 2),
+            ("b", Code::ResourceExhausted, 1),
+            ("b", Code::FailedPrecondition, 1),
+        ] {
+            let channel = LeaderChannel::new();
+            let publish = |host| {
+                let active = Active::new(&format!("http://{host}:50056"), true).unwrap();
+                channel.0.send_replace(Some(Arc::new(active)));
+            };
+            publish("a");
+            let attempts = Cell::new(0);
+            let result = channel
+                .write::<(), _>(Instant::now() + WRITE_TIMEOUT, |_| async {
+                    attempts.set(attempts.get() + 1);
+                    publish(addr);
+                    Err(Status::new(code, "lost reply"))
+                })
+                .await;
+            assert!(result.is_err());
+            assert_eq!(attempts.get(), expected, "{addr} {code:?}");
         }
     }
 }
