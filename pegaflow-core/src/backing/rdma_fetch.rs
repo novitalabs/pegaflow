@@ -24,6 +24,7 @@ use super::transfer_lock_guard::TransferLockGuard;
 use super::{AllocateManyFn, PrefetchResult, RdmaTransport};
 use crate::block::{BlockKey, RawBlock, SealedBlock, Segment};
 use crate::internode::MetaServerClient;
+use crate::internode::metaserver_client::ClientError;
 use crate::metrics::core_metrics;
 use crate::pinned_pool::PinnedAllocation;
 
@@ -330,7 +331,11 @@ impl RdmaFetchStore {
         self.metaserver_client
             .query_plan(namespace, hashes, &self.advertise_addr, members)
             .await
-            .inspect_err(|e| warn!("MetaServer query failed for remote fetch: {e}"))
+            .inspect_err(|e| {
+                if let ClientError::RpcFailed(_) = e {
+                    warn!("MetaServer query failed for remote fetch: {e}");
+                }
+            })
             .ok()
     }
 

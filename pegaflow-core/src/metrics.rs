@@ -103,6 +103,7 @@ pub(crate) struct CoreMetrics {
     pub ssd_prefetch_backpressure_blocks: Counter<u64>,
 
     // MetaServer registration
+    pub metaserver_queries_without_leader: Counter<u64>,
     pub metaserver_registration_blocks: Counter<u64>,
     pub metaserver_registration_failures: Counter<u64>,
     pub metaserver_registration_queue_full: Counter<u64>,
@@ -466,6 +467,10 @@ pub(crate) fn core_metrics() -> &'static CoreMetrics {
                 .build(),
 
             // MetaServer registration
+            metaserver_queries_without_leader: meter
+                .u64_counter("pegaflow_metaserver_queries_without_leader")
+                .with_description("Remote cache lookups skipped without a validated MetaServer leader")
+                .build(),
             metaserver_registration_blocks: meter
                 .u64_counter("pegaflow_metaserver_registration_blocks")
                 .with_description("Block hashes sent to MetaServer for registration")

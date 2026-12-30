@@ -20,8 +20,6 @@ use pegaflow_proto::proto::engine::{
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Duration;
-#[cfg(feature = "rdma")]
-use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::metrics::core_metrics;
@@ -44,6 +42,7 @@ type InsertGroups = HashMap<(String, bool), Vec<InsertRegistration>>;
 #[cfg(feature = "rdma")]
 #[derive(Debug)]
 pub(crate) enum ClientError {
+    NoLeader,
     RpcFailed(String),
 }
 
@@ -51,6 +50,7 @@ pub(crate) enum ClientError {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ClientError::NoLeader => f.write_str("no MetaServer leader"),
             ClientError::RpcFailed(msg) => write!(f, "RPC failed: {msg}"),
         }
     }
@@ -64,7 +64,7 @@ const BACKUP_REFILL_MIN_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_BACKUP_MAX_CANDIDATES: usize = 16_384;
 
 #[cfg(feature = "rdma")]
-const QUERY_TIMEOUT: Duration = Duration::from_millis(100);
+const QUERY_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Decode-backup state learned from heartbeats and read by the storage engine.
 #[derive(Default)]
@@ -366,14 +366,11 @@ impl MetaServerClient {
             node_id: self.node_id.clone(),
             max_bytes,
         };
-        let active = self
-            .leader
-            .current()
-            .ok_or_else(|| ClientError::RpcFailed("no MetaServer leader".into()))?;
+        let active = self.leader.current().ok_or(ClientError::NoLeader)?;
         self.leader
             .call(
                 &active,
-                QUERY_TIMEOUT,
+                Duration::from_millis(100),
                 active.client.clone().pull_backup_plan(request),
             )
             .await
@@ -551,44 +548,27 @@ impl MetaServerClient {
         exclude_node: &str,
         members: bool,
     ) -> Result<QueryPrefixBlocksResponse, ClientError> {
-        let query = || QueryPrefixBlocksRequest {
+        // Discovery runs on the heartbeat task. An optional cache lookup never waits for it.
+        let Some(active) = self.leader.current() else {
+            core_metrics().metaserver_queries_without_leader.add(1, &[]);
+            return Err(ClientError::NoLeader);
+        };
+        let request = QueryPrefixBlocksRequest {
             namespace: namespace.to_string(),
             block_hashes: hashes.to_vec(),
             exclude_node: exclude_node.to_string(),
             members,
         };
-
-        // Both attempts share one budget, including any wait for discovery.
-        let deadline = Instant::now() + QUERY_TIMEOUT;
-        let mut retry = true;
-        let resp = loop {
-            let existing = self.leader.current();
-            let active = match existing {
-                Some(active) => active,
-                None => timeout_at(deadline, self.leader.wait())
-                    .await
-                    .map_err(|_| ClientError::RpcFailed("no MetaServer leader".into()))?,
-            };
-            let mut client = active.client.clone();
-            // A caller with little budget left must not invalidate a fresh channel.
-            let call = self.leader.call(
+        let resp = self
+            .leader
+            .call(
                 &active,
-                QUERY_TIMEOUT / 2,
-                client.query_prefix_blocks(query()),
-            );
-            match timeout_at(deadline, call)
-                .await
-                .map_err(|_| ClientError::RpcFailed("query deadline".into()))?
-            {
-                Ok(resp) => break resp.into_inner(),
-                Err(e) if retry && e.code() == tonic::Code::Unavailable => retry = false,
-                Err(e) => {
-                    return Err(ClientError::RpcFailed(format!(
-                        "MetaServer query failed: {e}"
-                    )));
-                }
-            }
-        };
+                QUERY_TIMEOUT,
+                active.client.clone().query_prefix_blocks(request),
+            )
+            .await
+            .map_err(|e| ClientError::RpcFailed(format!("MetaServer query failed: {e}")))?
+            .into_inner();
 
         debug!(
             "MetaServer query_plan: namespace={} members={} segments={} found={}",
@@ -1339,6 +1319,23 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[tokio::test]
+    async fn query_without_a_leader_never_waits_for_discovery() {
+        use futures::FutureExt;
+        let client = MetaServerClient::new(
+            MetaServerClientConfig::new("http://127.0.0.1:0".to_owned(), "node-a".to_owned()),
+            Weak::new(),
+        );
+        for members in [false, true] {
+            let query = client.query_plan("ns", &[], "node-a", members);
+            assert!(matches!(
+                query.now_or_never(),
+                Some(Err(ClientError::NoLeader))
+            ));
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
     async fn query_plan_sends_requester_as_excluded_node() {
         let (addr, service, shutdown_tx) = start_fake_metaserver().await;
         let client = MetaServerClient::new(
@@ -1347,6 +1344,7 @@ mod tests {
         );
         let hashes = vec![vec![1], vec![2]];
 
+        client.leader.wait().await;
         let resp = client
             .query_plan("ns", &hashes, "node-a:50055", false)
             .await
