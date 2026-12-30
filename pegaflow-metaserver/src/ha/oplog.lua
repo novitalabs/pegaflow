@@ -33,8 +33,10 @@ end
 if owner ~= token then return redis.error_reply('lease lost') end
 if op == 'release' then return redis.call('DEL', lease, leader) end
 if op == 'renew' or tail % 128 == 0 then
-    -- Bound work per call. Busy writers help retire old entries. Keep the older snapshot's own entry as an anchor.
-    local target = tonumber(redis.call('HGET', meta, 'trim_to') or 1)
+    -- Give up the extra generation at 75% of the write budget. The older
+    -- published image must always keep its own anchor and full suffix.
+    local pressure = h[5] - h[6] >= 12 * redis.call('HGET', meta, 'interval')
+    local target = tonumber(redis.call('HGET', meta, pressure and 'previous_snapshot' or 'trim_to') or 1)
     if target > floor then
         local next = math.min(target, floor + 1024)
         local id = next .. '-0'

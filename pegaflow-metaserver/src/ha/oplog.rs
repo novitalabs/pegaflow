@@ -221,13 +221,13 @@ impl RedisLog {
         conn: &MultiplexedConnection,
         last: &Cursor,
     ) -> Result<Vec<(Cursor, Vec<Command>)>> {
-        // A single XREAD can block for 500ms and return four full appends.
+        // Bound each catch-up read while amortizing the two Redis round trips.
         // A cloned handle shares the socket but has its own response timeout.
         let mut reader = conn.clone();
         reader.set_response_timeout(REPLAY_TIMEOUT);
         let reply: Option<StreamReadReply> = cmd("XREAD")
             .arg("COUNT")
-            .arg(4)
+            .arg(16)
             .arg("BLOCK")
             .arg(500)
             .arg("STREAMS")

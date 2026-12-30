@@ -341,7 +341,8 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
     let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(256)).await?;
     let mut conn = log.connect().await?;
     let start = log.start();
-    let first = start.next();
+    let initial = start.next();
+    let first = initial.next();
     let second = first.next();
     let id = Uuid::new_v4();
     let owner = "writer";
@@ -354,10 +355,8 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         owner
     );
     for (next, commands) in [
-        (
-            &first,
-            vec![Command::new(heartbeat(id)), Command::new(insert(id))],
-        ),
+        (&initial, vec![Command::new(heartbeat(id))]),
+        (&first, vec![Command::new(insert(id))]),
         (
             &second,
             vec![Command::new(Change::Remove {
@@ -396,7 +395,8 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         .acquire(&mut conn, "observer", &start, "http://test:50056")
         .await?
         .floor;
-    assert_eq!(floor, first.seq);
+    assert_eq!(floor, initial.seq);
+    assert_eq!(log.read(&conn, &initial).await?.len(), 2);
     let empty = Arc::new(BlockHashStore::new());
     assert_eq!(
         snapshot::restore(&log, &mut conn, &empty, floor).await?,

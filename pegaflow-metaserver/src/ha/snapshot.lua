@@ -21,6 +21,8 @@ if op == 'claim' then
         return redis.error_reply('invalid snapshot anchor')
     end
     local position = tonumber(anchor[1][2][4])
+    -- Let a catching-up replica replay instead of pausing to freeze an old image.
+    if not full and bytes - position > interval then return 0 end
     if not full and position - last < interval and elapsed < 300 then return 0 end
     redis.call('HSET', pending, 'id', id, 'seq', seq, 'bytes', position)
 elseif redis.call('HGET', pending, 'id') ~= id then
@@ -37,7 +39,9 @@ elseif op == 'publish' then
         local old = redis.call('HGET', meta, 'snapshot')
         redis.call('UNLINK', previous)
         redis.call('RENAME', current, previous)
-        redis.call('HSET', meta, 'trim_to', old)
+        -- Keep one more generation of the log, without retaining a third image.
+        local extra = redis.call('HGET', meta, 'previous_snapshot') or 1
+        redis.call('HSET', meta, 'trim_to', extra, 'previous_snapshot', old)
     end
     redis.call('RENAME', pending, current)
     redis.call('PERSIST', current)
