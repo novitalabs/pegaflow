@@ -334,6 +334,35 @@ def test_get_block_ids_with_load_errors_drains_between_calls():
     worker.shutdown()
 
 
+def test_fatal_load_state_raises_without_reporting_recompute_blocks(monkeypatch):
+    """LOAD_STATE_FATAL (-2) must abort instead of letting vLLM recompute into GPU blocks."""
+
+    class _FatalLoadState:
+        def shm_name(self) -> str:
+            return "pega_load_fatal_test"
+
+        def is_ready(self) -> bool:
+            return True
+
+        def get_state(self) -> int:
+            return -2
+
+    monkeypatch.setattr("pegaflow.connector.worker.PyLoadState", _FatalLoadState)
+    worker, _client, state_mgr = _make_worker()
+    worker.start_load_kv(_load_metadata("req_fatal", (10, 11)), _stub_forward_context())
+
+    with pytest.raises(RuntimeError, match="fatal load error"):
+        worker.get_finished(set())
+
+    assert worker.get_block_ids_with_load_errors() == set()
+    assert state_mgr.mark_unavailable.called
+    assert worker._pending_loads == {}
+    assert worker._pending_load_reqs == {}
+    assert worker._pending_load_meta == {}
+
+    worker.shutdown()
+
+
 def test_load_uses_registered_layer_names_before_forward_context_names():
     """Load must use the same layer names registered with the server."""
     worker, client, _ = _make_worker()

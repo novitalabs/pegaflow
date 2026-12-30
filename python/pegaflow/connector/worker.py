@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 
 _CROSS_LAYER_KEY = "ALL_LAYERS"
+_LOAD_STATE_FATAL = -2
 
 _LOAD_TIMEOUT_FLOOR_SECONDS = 30
 _LOAD_TIMEOUT_RAW = parse_env_int("PEGA_LOAD_TIMEOUT_SECONDS", 120)
@@ -520,6 +521,7 @@ class WorkerConnector:
                 finished_sending = done_saves
 
         timeout_triggered = False
+        fatal_load_failure: str | None = None
         hma_load_failure: str | None = None
         with self._load_completion_lock:
             completed_reqs: set[str] = set()
@@ -542,7 +544,18 @@ class WorkerConnector:
                 if ready:
                     state = load_state.get_state()
                     success = state >= 0
-                    if not success:
+                    if state == _LOAD_STATE_FATAL:
+                        logger.error(
+                            "[PegaKVConnector] fatal_async_load_failed: reqs=%s state=%d "
+                            "(unconfirmed GPU DMA; refusing to reuse destination GPU blocks)",
+                            req_ids,
+                            state,
+                        )
+                        fatal_load_failure = (
+                            f"unconfirmed GPU DMA load failure for requests {sorted(req_ids)}: "
+                            f"state={state}"
+                        )
+                    elif not success:
                         logger.error(
                             "[PegaKVConnector] async_load_failed: reqs=%s state=%d",
                             req_ids,
@@ -610,6 +623,13 @@ class WorkerConnector:
             with self._stats_lock:
                 for duration, num_blocks, success in load_stats_to_record:
                     self._stats.record_load(duration, num_blocks, success)
+
+        if fatal_load_failure is not None:
+            self._ctx.state_manager.mark_unavailable(fatal_load_failure)
+            raise RuntimeError(
+                "PegaFlow fatal load error: GPU DMA could not be confirmed drained; "
+                f"refusing to reuse or recompute destination KV blocks: {fatal_load_failure}"
+            )
 
         if hma_load_failure is not None:
             self._ctx.state_manager.mark_unavailable(hma_load_failure)

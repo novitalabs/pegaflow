@@ -51,6 +51,7 @@ from .layout import Layout, Unsupported
 from .scheduler import StepPlan
 
 logger = logging.getLogger(__name__)
+_LOAD_STATE_FATAL = -2
 
 
 def _load_timeout_s() -> float:
@@ -284,16 +285,29 @@ class Worker:
         """(finished_recving, failed_recving); failed ones are in both."""
         finished: set[str] = set()
         pending = []
+        fatal_error: str | None = None
         now = time.perf_counter()
         for load in self._loads:
             state, req_ids, start, gpu_blocks = load
             n_blocks = len(gpu_blocks)
             if state.is_ready():
-                ok = state.get_state() == 1
-                if not ok:
-                    logger.warning(
-                        "[PegaKVConnectorV2] load state=%s reqs=%s", state.get_state(), req_ids
+                code = state.get_state()
+                if code == _LOAD_STATE_FATAL:
+                    logger.error(
+                        "[PegaKVConnectorV2] fatal load state=%s reqs=%s "
+                        "(unconfirmed GPU DMA; refusing to reuse destination GPU blocks)",
+                        code,
+                        req_ids,
                     )
+                    self._record("load", now - start, n_blocks, False)
+                    fatal_error = (
+                        f"PegaFlow fatal load error (state={code}) for requests {sorted(req_ids)}: "
+                        "GPU DMA could not be confirmed drained; refusing to reuse destination KV blocks"
+                    )
+                    continue
+                ok = code == 1
+                if not ok:
+                    logger.warning("[PegaKVConnectorV2] load state=%s reqs=%s", code, req_ids)
             elif now - start > self.LOAD_TIMEOUT_S:
                 ok = False
                 logger.error(
@@ -310,6 +324,8 @@ class Worker:
                 self._fail(req_ids, gpu_blocks)
             self._record("load", now - start, n_blocks, ok)
         self._loads = pending
+        if fatal_error is not None:
+            raise RuntimeError(fatal_error)
         failed, self._failed = self._failed, set()
         done, self._done = self._done, set()
         return finished | done | failed, failed

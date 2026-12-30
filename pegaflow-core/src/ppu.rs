@@ -2019,6 +2019,9 @@ mod tests {
             unsafe { sys::cuMemHostAlloc(&mut h_ptr, total, sys::CU_MEMHOSTALLOC_DEVICEMAP) },
             sys::CUresult::CUDA_SUCCESS
         );
+        // SAFETY: `h_ptr` points to `total` writable host-mapped bytes just
+        // allocated by `cuMemHostAlloc`; initialize before any slice access.
+        unsafe { std::ptr::write_bytes(h_ptr.cast::<u8>(), 0, total) };
         let mut h_dev: sys::CUdeviceptr = 0;
         assert_eq!(
             unsafe { sys::cuMemHostGetDevicePointer_v2(&mut h_dev, h_ptr, 0) },
@@ -2038,7 +2041,6 @@ mod tests {
                     .wrapping_add(11)) as u8;
             }
         }
-        let host_slice = unsafe { std::slice::from_raw_parts_mut(h_ptr.cast::<u8>(), total) };
 
         let mut descs: Vec<CopyDesc> = offsets
             .iter()
@@ -2077,7 +2079,11 @@ mod tests {
 
         let backends: [&dyn TransferBackend; 3] = [&ppu_direct, &ppu_kernel, &direct];
         for b in backends {
-            host_slice.copy_from_slice(&pattern);
+            // Avoid holding a live `&mut [u8]` across GPU DMA; write via raw
+            // pointer between synchronized stream phases.
+            unsafe {
+                std::ptr::copy_nonoverlapping(pattern.as_ptr(), h_ptr.cast::<u8>(), total);
+            }
             let zeros = vec![0u8; total];
             assert_eq!(
                 unsafe { sys::cuMemcpyHtoD_v2(d_ptr, zeros.as_ptr().cast(), total) },
@@ -2131,18 +2137,24 @@ mod tests {
                 unsafe { sys::cuMemcpyHtoD_v2(d_ptr, pattern.as_ptr().cast(), total) },
                 sys::CUresult::CUDA_SUCCESS
             );
-            host_slice.fill(0);
+            unsafe { std::ptr::write_bytes(h_ptr.cast::<u8>(), 0, total) };
             b.d2h(&descs, &stream).expect("d2h");
             stream.synchronize().expect("sync");
-            assert_eq!(host_slice, &pattern[..], "D2H mismatch for {}", b.name());
+            let got_host = unsafe { std::slice::from_raw_parts(h_ptr.cast::<u8>(), total) };
+            assert_eq!(got_host, &pattern[..], "D2H mismatch for {}", b.name());
 
             // Contiguous same-allocation shuffled D2H check.
             let contig_len = contig_seg * contig_count;
-            host_slice[contig_base_start..contig_base_start + contig_len].fill(0);
+            unsafe {
+                std::ptr::write_bytes(h_ptr.cast::<u8>().add(contig_base_start), 0, contig_len);
+            }
             b.d2h(&contig_descs, &stream).expect("contig d2h");
             stream.synchronize().expect("contig d2h sync");
+            let got_contig = unsafe {
+                std::slice::from_raw_parts(h_ptr.cast::<u8>().add(contig_base_start), contig_len)
+            };
             assert_eq!(
-                &host_slice[contig_base_start..contig_base_start + contig_len],
+                got_contig,
                 &pattern[contig_base_start..contig_base_start + contig_len],
                 "contiguous merged D2H mismatch for {}",
                 b.name()
@@ -2156,8 +2168,10 @@ mod tests {
         let src_b: Vec<u8> = (0..seg)
             .map(|i| (i.wrapping_mul(13) ^ 0x55) as u8)
             .collect();
-        host_slice[..seg].copy_from_slice(&src_a);
-        host_slice[seg..2 * seg].copy_from_slice(&src_b);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_a.as_ptr(), h_ptr.cast::<u8>(), seg);
+            std::ptr::copy_nonoverlapping(src_b.as_ptr(), h_ptr.cast::<u8>().add(seg), seg);
+        }
         let overlap_descs = [
             CopyDesc {
                 device: d_ptr,

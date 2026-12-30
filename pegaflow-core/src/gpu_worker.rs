@@ -52,6 +52,21 @@ impl LoadCompletion {
             }
         }
     }
+
+    /// Deliver an unconfirmed H2D DMA failure (`LOAD_STATE_FATAL = -2`),
+    /// warning cross-process callers not to reuse or recompute destination GPU
+    /// blocks while in-flight DMA may still overwrite them.
+    pub(crate) fn signal_fatal(self, err: EngineError) {
+        match self {
+            LoadCompletion::Shm(shm) => match LoadState::attach(&shm) {
+                Ok(load_state) => load_state.set_fatal(),
+                Err(e) => error!("Failed to attach to LoadState shm={shm}: {e:?}"),
+            },
+            LoadCompletion::Channel(reply) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
 }
 
 /// One layer in a transfer task (either direction): GPU layout plus the
@@ -412,14 +427,21 @@ fn load_worker_loop(
                 &poisoned,
             )
         };
+        let unconfirmed = matches!(outcome, Err(TaskTransferError::Unconfirmed(_)));
         let result =
             settle_worker_buffers(layers, outcome, &poisoned, quarantine_buffer).map(|_| ());
 
-        if let Err(ref e) = result {
-            error!("Load task failed: device={device_id} error={e:?}");
+        if let Err(e) = result {
+            error!("Load task failed: device={device_id} unconfirmed={unconfirmed} error={e:?}");
             core_metrics().load_failures.add(1, &[]);
+            if unconfirmed {
+                completion.signal_fatal(e);
+            } else {
+                completion.signal(Err(e));
+            }
+        } else {
+            completion.signal(Ok(()));
         }
-        completion.signal(result);
     }
 
     info!("Load worker shutting down: device={}", device_id);
@@ -753,5 +775,24 @@ mod tests {
         assert!(poisoned.load(Ordering::Acquire));
         assert_eq!(Arc::strong_count(&unconfirmed_buf), 2);
         assert_eq!(quarantined.len(), 1);
+    }
+
+    #[test]
+    fn load_completion_distinguishes_drained_error_and_fatal_unconfirmed_dma() {
+        use crate::sync_state::{LOAD_STATE_ERROR, LOAD_STATE_FATAL, LOAD_STATE_SUCCESS};
+
+        let drained_state = LoadState::new().expect("create drained LoadState");
+        LoadCompletion::Shm(drained_state.shm_name().to_string())
+            .signal(Err(EngineError::Storage("drained".into())));
+        assert_eq!(drained_state.get(), LOAD_STATE_ERROR);
+
+        let fatal_state = LoadState::new().expect("create fatal LoadState");
+        LoadCompletion::Shm(fatal_state.shm_name().to_string())
+            .signal_fatal(EngineError::Storage("unconfirmed".into()));
+        assert_eq!(fatal_state.get(), LOAD_STATE_FATAL);
+
+        let ok_state = LoadState::new().expect("create ok LoadState");
+        LoadCompletion::Shm(ok_state.shm_name().to_string()).signal(Ok(()));
+        assert_eq!(ok_state.get(), LOAD_STATE_SUCCESS);
     }
 }
