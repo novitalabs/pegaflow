@@ -13,6 +13,7 @@ use tonic::Status;
 use uuid::Uuid;
 
 use self::oplog::{Cursor, RedisLog, TTL};
+use crate::backup::BackupPlanner;
 use crate::metric::REPLICATION;
 use crate::store::command::{Command, Reply};
 use crate::store::{BlockHashStore, Change, StoreError};
@@ -39,9 +40,35 @@ impl Committed {
     }
 }
 
+// Linux MONOTONIC stops on suspend, but an external Redis lease keeps aging.
+fn lease_now() -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+    #[cfg(target_os = "linux")]
+    let clock = ClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = ClockId::Monotonic;
+    let now = clock_gettime(clock);
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
 struct Leader {
-    deadline: Instant,
+    deadline: Duration,
     queue: mpsc::Sender<Submission>,
+    backup: Option<Arc<BackupPlanner>>,
+}
+
+impl Leader {
+    fn new(
+        deadline: Duration,
+        queue: mpsc::Sender<Submission>,
+        backup_delay: Option<Duration>,
+    ) -> Self {
+        Self {
+            deadline,
+            queue,
+            backup: backup_delay.map(|delay| Arc::new(BackupPlanner::new(delay))),
+        }
+    }
 }
 
 enum Role {
@@ -50,9 +77,15 @@ enum Role {
 }
 
 #[derive(Clone)]
+enum Mode {
+    Standalone(Option<Arc<BackupPlanner>>),
+    Replicated(watch::Receiver<Role>),
+}
+
+#[derive(Clone)]
 pub(crate) struct Metadata {
     pub(crate) store: Arc<BlockHashStore>,
-    leader: Option<watch::Receiver<Role>>,
+    mode: Mode,
     pub(crate) shutdown: watch::Sender<bool>,
 }
 
@@ -70,10 +103,10 @@ impl From<StoreError> for Status {
 }
 
 impl Metadata {
-    pub(crate) fn standalone(store: Arc<BlockHashStore>) -> Self {
+    pub(crate) fn standalone(store: Arc<BlockHashStore>, backup_delay: Option<Duration>) -> Self {
         Self {
             store,
-            leader: None,
+            mode: Mode::Standalone(backup_delay.map(|delay| Arc::new(BackupPlanner::new(delay)))),
             shutdown: watch::channel(false).0,
         }
     }
@@ -84,6 +117,7 @@ impl Metadata {
         cluster: &str,
         init: Option<u64>,
         advertise: String,
+        backup_delay: Option<Duration>,
     ) -> Result<Option<(Self, tokio::task::JoinHandle<()>)>> {
         let log = RedisLog::open(url, cluster, store.config(), init).await?;
         if init.is_some() {
@@ -93,64 +127,97 @@ impl Metadata {
         let (tx, rx) = watch::channel(Role::Standby);
         let (shutdown, stop) = watch::channel(false);
         let replica = store.clone();
+        let state = Replica {
+            role: tx,
+            stop,
+            backup_delay,
+        };
         let task = tokio::spawn(async move {
-            if let Err(e) = replicate(log, replica, Replica { role: tx, stop }, advertise).await {
+            if let Err(e) = replicate(log, replica, state, advertise).await {
                 error!("Replication stopped: {e:#}");
             }
         });
         let meta = Self {
             store,
-            leader: Some(rx),
+            mode: Mode::Replicated(rx),
             shutdown,
         };
         Ok(Some((meta, task)))
     }
 
-    fn writer(&self) -> Result<Option<mpsc::Sender<Submission>>, Status> {
-        let Some(state) = &self.leader else {
-            return Ok(None);
+    // Capture the submission queue and the backup planner from the same term.
+    pub(crate) fn access(&self) -> Result<Access<'_>, Status> {
+        let (queue, backup) = match &self.mode {
+            Mode::Standalone(planner) => (None, planner.clone()),
+            Mode::Replicated(state) => match &*state.borrow() {
+                Role::Primary(l) if lease_now() < l.deadline && !l.queue.is_closed() => {
+                    (Some(l.queue.clone()), l.backup.clone())
+                }
+                _ => return Err(unavailable()),
+            },
         };
-        match &*state.borrow() {
-            Role::Primary(l) if Instant::now() < l.deadline && !l.queue.is_closed() => {
-                Ok(Some(l.queue.clone()))
-            }
-            _ => Err(unavailable()),
-        }
+        Ok(Access {
+            meta: self,
+            queue,
+            backup,
+        })
     }
 
     pub(crate) fn healthy(&self) -> bool {
-        self.leader
-            .as_ref()
-            .is_none_or(|state| state.has_changed().is_ok())
+        match &self.mode {
+            Mode::Standalone(_) => true,
+            Mode::Replicated(state) => state.has_changed().is_ok(),
+        }
     }
 
     pub(crate) fn ready(&self) -> bool {
-        self.writer().is_ok()
+        self.access().is_ok()
     }
 
-    // A long lookup must not return a previous term's answer after a pause.
-    pub(crate) fn read<T>(&self, f: impl FnOnce() -> Result<T, Status>) -> Result<T, Status> {
-        let term = self.writer()?;
-        let reply = f()?;
-        if let Some(queue) = term {
-            self.check_term(&queue)?;
-        }
-        Ok(reply)
-    }
-
-    fn check_term(&self, queue: &mpsc::Sender<Submission>) -> Result<(), Status> {
-        if self
-            .writer()?
-            .is_some_and(|current| current.same_channel(queue))
-        {
-            Ok(())
-        } else {
-            Err(unavailable())
-        }
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(Option<&BackupPlanner>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        self.access()?.read(f)
     }
 
     pub(crate) async fn submit(&self, change: Change) -> Result<Reply, Status> {
-        if let Some(queue) = self.writer()? {
+        self.access()?.submit(change).await
+    }
+}
+
+pub(crate) struct Access<'a> {
+    meta: &'a Metadata,
+    queue: Option<mpsc::Sender<Submission>>,
+    backup: Option<Arc<BackupPlanner>>,
+}
+
+impl Access<'_> {
+    // A long lookup must not return a previous term's answer after a pause.
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(Option<&BackupPlanner>) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        let reply = f(self.backup.as_deref())?;
+        self.check_term()?;
+        Ok(reply)
+    }
+
+    fn check_term(&self) -> Result<(), Status> {
+        if let Some(queue) = &self.queue
+            && !self
+                .meta
+                .access()?
+                .queue
+                .is_some_and(|current| current.same_channel(queue))
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn submit(&self, change: Change) -> Result<Reply, Status> {
+        if let Some(queue) = &self.queue {
             let (tx, rx) = oneshot::channel();
             queue.try_send((change, tx)).map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => {
@@ -159,25 +226,26 @@ impl Metadata {
                 mpsc::error::TrySendError::Closed(_) => unavailable(),
             })?;
             let result = rx.await.map_err(|_| unavailable())?;
-            self.check_term(&queue)?;
+            self.check_term()?;
             return result;
         }
         if matches!(
             change,
             Change::Unregister { .. } | Change::Sweep | Change::Cleanup | Change::Clear
         ) {
-            let store = self.store.clone();
+            let store = self.meta.store.clone();
             return Ok(tokio::task::spawn_blocking(move || store.submit(change))
                 .await
                 .map_err(|e| Status::internal(format!("metadata worker failed: {e}")))??);
         }
-        Ok(self.store.submit(change)?)
+        Ok(self.meta.store.submit(change)?)
     }
 }
 
 struct Replica {
     role: watch::Sender<Role>,
     stop: watch::Receiver<bool>,
+    backup_delay: Option<Duration>,
 }
 
 impl Replica {
@@ -220,7 +288,7 @@ async fn follow(
     let token = Uuid::new_v4().to_string();
     let mut builder = snapshot::Builder::default();
     while !state.stopping() {
-        let sent = Instant::now();
+        let sent = lease_now();
         let oplog::Progress {
             owner,
             floor,
@@ -280,12 +348,12 @@ async fn lead(
     state: &mut Replica,
     applied: &mut Cursor,
     token: &str,
-    deadline: Instant,
+    deadline: Duration,
 ) -> Result<()> {
     let mut control = log.connect().await?;
     let writer = log.connect().await?;
     ensure!(
-        !state.stopping() && Instant::now() < deadline,
+        !state.stopping() && lease_now() < deadline,
         "lease no longer needed or expired during acquisition"
     );
     let (queue, requests) = mpsc::channel(128);
@@ -293,9 +361,11 @@ async fn lead(
     let replica = store.clone();
     let cursor = applied.clone();
     let apply = tokio::task::spawn_blocking(move || apply_loop(replica, rx, cursor));
-    state
-        .role
-        .send_replace(Role::Primary(Leader { deadline, queue }));
+    state.role.send_replace(Role::Primary(Leader::new(
+        deadline,
+        queue,
+        state.backup_delay,
+    )));
     info!("HA leader ready at batch {}", applied.seq);
     let result = tokio::select! {
         _ = state.stop.changed() => Ok(()),
@@ -304,10 +374,10 @@ async fn lead(
             let mut until = deadline;
             loop {
                 tokio::time::sleep(TTL / 3).await;
-                let sent = Instant::now();
+                let sent = lease_now();
                 ensure!(sent < until, "local lease expired");
                 log.renew(&mut control, token).await?;
-                ensure!(Instant::now() < until, "late lease renewal");
+                ensure!(lease_now() < until, "late lease renewal");
                 until = sent + TTL - LEASE_MARGIN;
                 state.role.send_modify(|l| {
                     if let Role::Primary(leader) = l { leader.deadline = until; }

@@ -47,5 +47,7 @@ elseif op == 'publish' then
     redis.call('PERSIST', current)
     return redis.call('HSET', meta, 'snapshot', seq, 'snapshot_bytes', bytes,
         'time', redis.call('TIME')[1])
+elseif op ~= 'renew' then
+    return redis.error_reply('unknown snapshot operation')
 end
 return redis.call('EXPIRE', pending, 60)

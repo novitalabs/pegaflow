@@ -18,6 +18,19 @@ use crate::store::snapshot::WORKERS;
 
 static SNAPSHOT: LazyLock<Script> = LazyLock::new(|| Script::new(include_str!("snapshot.lua")));
 
+pub(super) async fn renew_claim(
+    log: &RedisLog,
+    conn: &mut MultiplexedConnection,
+    owner: &str,
+    id: &str,
+) -> Result<()> {
+    log.script(&SNAPSHOT, "renew", owner)
+        .arg(id)
+        .invoke_async::<()>(conn)
+        .await?;
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Builder {
     checked: Option<Instant>,
@@ -69,10 +82,7 @@ impl Builder {
             tokio::select! {
                 image = &mut image => break image??,
                 _ = sleep(Duration::from_millis(200)) => {
-                    let lease: Option<String> = cmd("GET").arg(&log.lease).query_async(conn).await?;
-                    if lease.as_deref() != Some(owner) {
-                        return Ok(());
-                    }
+                    renew_claim(log, conn, owner, &id).await?;
                 }
             }
         };

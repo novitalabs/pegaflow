@@ -108,7 +108,8 @@ Use the same node timeout, TTL and reclaim threshold on all replicas. Startup
 requires an existing, compatible log. Never reinitialize a lost history. Each
 replica loads a baseline and replays its own log suffix and may acquire the
 three-second lease only at the log tail. The leader renews every second and
-stops serving before its local deadline. Route traffic to the replica with a
+stops serving before its local deadline. On Linux, the lease clock includes
+time spent in system suspend. Route traffic to the replica with a
 successful `GET /ready`. When binding a wildcard address, set a reachable
 `--ha-advertise-addr http://meta-a:50056` per replica. Standbys return
 `UNAVAILABLE` on business RPCs. The Redis script sets, renews and deletes
@@ -167,7 +168,8 @@ A standby pauses replay to encode a node dictionary and independent chunks
 of complete block records (target 1 MiB) in parallel. It resumes replay while
 uploading on another connection. The first eligible standby to claim the staging
 key wins. A standby more than one log interval behind defers to others unless
-the log is full. The staging key expires after 60 seconds of inactivity.
+the log is full. The builder renews the staging key during encoding and on
+each chunk upload. The key expires after 60 seconds of inactivity.
 
 Publication checks the lease and upload ID and atomically rotates two images.
 Normally the log retains one additional generation before the older image.
@@ -288,9 +290,9 @@ demand, so each source has one target and targets share sources evenly.
    and later prefix queries recall them from the target. Planned blocks the
    target already holds are registered again instead of copied.
 
-The planner keeps candidate queues and round-robin cursors locally. HA
-replicates ownership and node roles. Heartbeats refresh candidates on the
-new leader after failover. A block under transfer is pinned on the
+Each leadership term starts with empty candidate queues and round-robin
+cursors. HA replicates ownership and node roles. Heartbeats refresh candidates
+on the new leader after failover. A block under transfer is pinned on the
 source, so it drops out of the next report, and once the transfer completes
 it is no longer retained there. A block re-planned anyway goes to the same
 target, which pulls one plan at a time and skips what it already holds. A

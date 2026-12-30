@@ -1992,6 +1992,7 @@ dependencies = [
  "prometheus",
  "rayon",
  "redis",
+ "rustix 1.1.4",
  "rustls",
  "serde",
  "smallvec",

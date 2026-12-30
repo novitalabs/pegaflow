@@ -194,6 +194,9 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         min_reclaimable_owner_count: cli.min_reclaimable_owner_count,
     }));
 
+    let backup_delay = cli
+        .enable_decode_backup
+        .then(|| Duration::from_secs(cli.backup_target_delay_secs));
     let (meta, replica) = match (&cli.redis_url, &cli.ha_cluster) {
         (Some(url), Some(cluster)) => {
             let advertise = cli
@@ -216,6 +219,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 cli.ha_init
                     .then(|| u64::from(cli.ha_snapshot_mib.unwrap_or(256)) << 20),
                 advertise,
+                backup_delay,
             )
             .await?
             else {
@@ -223,25 +227,19 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
             };
             (meta, Some(task))
         }
-        _ => (ha::Metadata::standalone(store.clone()), None),
+        _ => (ha::Metadata::standalone(store.clone(), backup_delay), None),
     };
 
     // Register store observable gauges
     metric::register_store_gauges(&store);
 
-    let backup = cli.enable_decode_backup.then(|| {
-        info!(
-            "Decode backup enabled: target_delay={}s",
-            cli.backup_target_delay_secs
-        );
-        let planner = Arc::new(backup::BackupPlanner::new(Duration::from_secs(
-            cli.backup_target_delay_secs,
-        )));
-        metric::register_backup_gauges(&store, &planner);
-        planner
-    });
+    let meta = Arc::new(meta);
+    if let Some(delay) = backup_delay {
+        info!("Decode backup enabled: target_delay={delay:?}");
+        metric::register_backup_gauges(&meta, delay);
+    }
 
-    let result = serve(cli, prometheus_registry, meta, backup).await;
+    let result = serve(cli, prometheus_registry, meta).await;
     if let Some(task) = replica {
         task.await?;
     }
@@ -256,11 +254,10 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
 async fn serve(
     cli: Cli,
     prometheus_registry: Registry,
-    meta: ha::Metadata,
-    backup: Option<Arc<backup::BackupPlanner>>,
+    meta: Arc<ha::Metadata>,
 ) -> Result<(), Box<dyn Error>> {
     let shutdown = meta.shutdown.clone();
-    let http = http_server::serve(cli.http_addr, prometheus_registry, meta.clone()).await?;
+    let http = http_server::serve(cli.http_addr, prometheus_registry, (*meta).clone()).await?;
 
     let sweep = {
         let meta = meta.clone();
@@ -294,7 +291,7 @@ async fn serve(
     };
 
     // Create the gRPC service
-    let service = GrpcMetaService::from_metadata(meta, backup);
+    let service = GrpcMetaService::from_metadata(meta);
 
     info!("MetaServer initialized successfully");
     info!("Listening on {}", cli.addr);

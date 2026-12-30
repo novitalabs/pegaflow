@@ -149,7 +149,7 @@ mod tests {
         let store = Arc::new(crate::store::tests::manual_cleanup_fixture());
         let app = public_app(AppState {
             prometheus_registry: Registry::new(),
-            meta: Metadata::standalone(store.clone()),
+            meta: Metadata::standalone(store.clone(), None),
         });
         for expected in [
             br#"{"removed_owners":2,"removed_keys":1}"#.as_slice(),
@@ -195,7 +195,7 @@ mod tests {
         let store = Arc::new(crate::store::tests::manual_cleanup_fixture());
         let app = public_app(AppState {
             prometheus_registry: Registry::new(),
-            meta: Metadata::standalone(store.clone()),
+            meta: Metadata::standalone(store.clone(), None),
         });
         let response = app
             .oneshot(
@@ -224,7 +224,7 @@ mod tests {
     async fn cleanup_route_is_available_on_public_listener() {
         let response = public_app(AppState {
             prometheus_registry: Registry::new(),
-            meta: Metadata::standalone(Arc::new(BlockHashStore::new())),
+            meta: Metadata::standalone(Arc::new(BlockHashStore::new()), None),
         })
         .oneshot(
             Request::builder()

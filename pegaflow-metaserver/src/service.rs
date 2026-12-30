@@ -62,18 +62,16 @@ fn plan_fetch_segments(
 
 #[derive(Clone)]
 pub struct GrpcMetaService {
-    meta: Metadata,
-    /// Decode-node backup planner; `None` keeps backup disabled.
-    backup: Option<Arc<BackupPlanner>>,
+    meta: Arc<Metadata>,
 }
 
 impl GrpcMetaService {
     pub fn new(store: Arc<BlockHashStore>) -> Self {
-        Self::from_metadata(Metadata::standalone(store), None)
+        Self::from_metadata(Arc::new(Metadata::standalone(store, None)))
     }
 
-    pub(crate) fn from_metadata(meta: Metadata, backup: Option<Arc<BackupPlanner>>) -> Self {
-        Self { meta, backup }
+    pub(crate) fn from_metadata(meta: Arc<Metadata>) -> Self {
+        Self { meta }
     }
 
     /// Refresh local backup candidates after accepting the heartbeat.
@@ -125,19 +123,19 @@ impl MetaServer for GrpcMetaService {
         );
         let result = async {
             let node_id = Self::parse_node_id(&req.node_id)?;
-            self.meta
-                .submit(Change::Heartbeat {
-                    node: req.node.clone(),
-                    node_id,
-                    has_instance: req.has_instance,
-                })
-                .await?;
-            self.meta.read(|| {
+            let term = self.meta.access()?;
+            term.submit(Change::Heartbeat {
+                node: req.node.clone(),
+                node_id,
+                has_instance: req.has_instance,
+            })
+            .await?;
+            term.read(|planner| {
                 let mut response = HeartbeatNodeResponse {
                     stale_after_secs: self.meta.store.config().node_stale_after.as_secs(),
                     ..HeartbeatNodeResponse::default()
                 };
-                if let Some(planner) = &self.backup {
+                if let Some(planner) = planner {
                     self.meta.store.validate_session(&req.node, node_id)?;
                     self.backup_heartbeat(planner, req, &mut response);
                 }
@@ -155,10 +153,10 @@ impl MetaServer for GrpcMetaService {
     ) -> Result<Response<PullBackupPlanResponse>, Status> {
         let start = Instant::now();
         let req = request.into_inner();
-        let result = self.meta.read(|| {
+        let result = self.meta.read(|planner| {
             let node_id = Self::parse_node_id(&req.node_id)?;
             self.meta.store.validate_session(&req.node, node_id)?;
-            let Some(planner) = &self.backup else {
+            let Some(planner) = planner else {
                 return Ok(Response::new(PullBackupPlanResponse::default()));
             };
             let roles = planner.roles(&self.meta.store);
@@ -368,7 +366,7 @@ impl MetaServer for GrpcMetaService {
             req.block_hashes.len()
         );
 
-        let result = self.meta.read(|| {
+        let result = self.meta.read(|planner| {
             if req.block_hashes.is_empty() {
                 return Err(Status::invalid_argument("block_hashes cannot be empty"));
             }
@@ -404,8 +402,8 @@ impl MetaServer for GrpcMetaService {
 
             let segments = plan_fetch_segments(&existing, &req.exclude_node)
                 .map_err(Status::invalid_argument)?;
-            if let Some(planner) = &self.backup
-                && !segments.is_empty()
+            if !segments.is_empty()
+                && let Some(planner) = planner
             {
                 let roles = planner.roles(&self.meta.store);
                 for segment in &segments {

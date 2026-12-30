@@ -25,32 +25,25 @@ async fn unpublished_expired_and_replaced_terms_cannot_serve() {
     let (state, leader) = watch::channel(Role::Standby);
     let meta = Metadata {
         store: Arc::new(BlockHashStore::new()),
-        leader: Some(leader),
+        mode: Mode::Replicated(leader),
         shutdown: watch::channel(false).0,
     };
     let (queue, mut requests) = mpsc::channel(1);
     for term in [
         Role::Standby,
-        Role::Primary(Leader {
-            deadline: Instant::now(),
-            queue: queue.clone(),
-        }),
+        Role::Primary(Leader::new(lease_now(), queue.clone(), None)),
     ] {
         state.send_replace(term);
         assert!(!meta.ready());
-        assert_eq!(meta.read(|| Ok(())).unwrap_err().code(), Code::Unavailable);
+        assert_eq!(meta.read(|_| Ok(())).unwrap_err().code(), Code::Unavailable);
         assert_eq!(
             meta.submit(Change::Clear).await.unwrap_err().code(),
             Code::Unavailable
         );
     }
-    let term = |queue| {
-        Role::Primary(Leader {
-            deadline: Instant::now() + TTL,
-            queue,
-        })
-    };
+    let term = |queue| Role::Primary(Leader::new(lease_now() + TTL, queue, Some(Duration::ZERO)));
     state.send_replace(term(queue));
+    let old_planner = meta.access().unwrap().backup.unwrap();
     let (new_queue, _rx) = mpsc::channel(1);
     let (reply, ()) = tokio::join!(meta.submit(Change::Clear), async {
         let (_, tx) = requests.recv().await.unwrap();
@@ -58,7 +51,23 @@ async fn unpublished_expired_and_replaced_terms_cannot_serve() {
         tx.send(Ok(Reply::default())).unwrap();
     });
     assert_eq!(reply.unwrap_err().code(), Code::Unavailable);
-    let result = meta.read(|| {
+    // A late candidate report can no longer feed the newly elected term.
+    old_planner.report(
+        &meta.store,
+        &old_planner.roles(&meta.store),
+        "a",
+        vec![crate::proto::engine::BackupCandidates {
+            namespace: "ns".into(),
+            block_hashes: vec![vec![1]],
+            block_bytes: 16,
+        }],
+    );
+    assert_eq!(old_planner.queued_candidates(), 1);
+    assert_eq!(
+        meta.access().unwrap().backup.unwrap().queued_candidates(),
+        0
+    );
+    let result = meta.read(|_| {
         state.send_replace(Role::Standby);
         Ok(())
     });
@@ -138,6 +147,18 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
         .arg("orphan")
         .query_async::<()>(&mut conn)
         .await?;
+    for (owner, upload) in [("old", "replaced"), ("new", "orphan")] {
+        assert!(
+            snapshot::renew_claim(&log, &mut conn, owner, upload)
+                .await
+                .is_err()
+        );
+    }
+    let mut ttl = redis::cmd("TTL");
+    ttl.arg(&log.pending);
+    assert_eq!(ttl.query_async::<i64>(&mut conn).await?, -1);
+    snapshot::renew_claim(&log, &mut conn, "old", "orphan").await?;
+    assert!(ttl.query_async::<i64>(&mut conn).await? > 50);
     log.release(&mut conn, "old").await?;
     assert_ne!(
         log.acquire(&mut conn, "new", &start, "http://test:50056")
@@ -273,6 +294,7 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
             &name,
             init.then_some(1 << 20),
             "http://meta:50056".into(),
+            None,
         )
     };
     assert!(open(true).await?.is_none());
@@ -293,7 +315,7 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
         b.submit(Change::Clear).await.unwrap_err().code(),
         Code::Unavailable
     );
-    let rejected = c.read(|| Ok(())).unwrap_err();
+    let rejected = c.read(|_| Ok(())).unwrap_err();
     assert_eq!(rejected.code(), Code::Unavailable);
     let mut conn = redis::Client::open(url.as_str())?
         .get_multiplexed_async_connection()
@@ -486,6 +508,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         &name,
         None,
         "http://cold:50056".into(),
+        None,
     )
     .await?
     .unwrap();
@@ -519,6 +542,7 @@ async fn log_budget_recovers_when_standby_joins() -> Result<()> {
             &name,
             None,
             "http://meta:50056".into(),
+            None,
         )
     };
     let (leader, task) = open().await?.unwrap();

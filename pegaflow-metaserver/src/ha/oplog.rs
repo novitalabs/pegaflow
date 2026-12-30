@@ -48,7 +48,7 @@ impl Cursor {
 pub(super) struct RedisLog {
     client: Client,
     pub(super) stream: String,
-    pub(super) lease: String,
+    lease: String,
     meta: String,
     pub(super) pending: String,
     pub(super) current: String,
