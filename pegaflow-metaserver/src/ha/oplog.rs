@@ -57,6 +57,13 @@ pub(super) struct RedisLog {
     pub(super) history: String,
 }
 
+fn record_progress(tail: u64, retained: u64, snapshot: u64) {
+    let metrics = &crate::metric::REPLICATION;
+    metrics.tail.record(tail, &[]);
+    metrics.retained.record(retained, &[]);
+    metrics.snapshot.record(snapshot, &[]);
+}
+
 impl RedisLog {
     pub(super) async fn open(
         url: &str,
@@ -157,7 +164,7 @@ impl RedisLog {
         last: &Cursor,
         advertise: &str,
     ) -> redis::RedisResult<Progress> {
-        let (owner, floor, snapshot) = self
+        let (owner, floor, tail, retained, snapshot) = self
             .script(&OPLOG, "acquire", token)
             .arg(TTL.as_millis() as u64)
             .arg(last.seq)
@@ -165,6 +172,7 @@ impl RedisLog {
             .arg(advertise)
             .invoke_async(conn)
             .await?;
+        record_progress(tail, retained, snapshot);
         Ok(Progress {
             owner,
             floor,
@@ -182,10 +190,7 @@ impl RedisLog {
             .arg(TTL.as_millis() as u64)
             .invoke_async(conn)
             .await?;
-        let metrics = &crate::metric::REPLICATION;
-        metrics.tail.record(tail, &[]);
-        metrics.retained.record(retained, &[]);
-        metrics.snapshot.record(snapshot, &[]);
+        record_progress(tail, retained, snapshot);
         Ok(())
     }
 

@@ -546,7 +546,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
 #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
 async fn log_budget_recovers_when_standby_joins() -> Result<()> {
     let (url, name) = endpoint();
-    let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(16)).await?;
+    let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(32)).await?;
     let open = || {
         Metadata::open(
             Arc::new(BlockHashStore::new()),
@@ -560,6 +560,15 @@ async fn log_budget_recovers_when_standby_joins() -> Result<()> {
     let (leader, task) = open().await?.unwrap();
     wait_for(|| leader.ready()).await;
     let id = Uuid::new_v4();
+    // Two entries fill the budget, but a single retained anchor fits.
+    let mut conn = log.connect().await?;
+    let meta = format!("pf:{{{name}}}:meta");
+    leader.submit(heartbeat(id)).await?;
+    let first_bytes: u64 = redis::cmd("HGET")
+        .arg(&meta)
+        .arg("bytes")
+        .query_async(&mut conn)
+        .await?;
     leader.submit(heartbeat(id)).await?;
     assert_eq!(
         leader.submit(insert(id)).await.unwrap_err().code(),
@@ -567,7 +576,6 @@ async fn log_budget_recovers_when_standby_joins() -> Result<()> {
     );
     assert!(leader.ready());
     let (standby, follow) = open().await?.unwrap();
-    let mut conn = log.connect().await?;
     timeout(Duration::from_secs(6), async {
         while log
             .acquire(&mut conn, "observer", &log.start(), "http://test:50056")
@@ -580,6 +588,12 @@ async fn log_budget_recovers_when_standby_joins() -> Result<()> {
         }
     })
     .await?;
+    let trimmed: u64 = redis::cmd("HGET")
+        .arg(&meta)
+        .arg("trimmed")
+        .query_async(&mut conn)
+        .await?;
+    assert_eq!(trimmed, first_bytes);
     leader.submit(insert(id)).await?;
     wait_for(|| standby.store.owner_count() == 2).await;
     drop((leader, standby));

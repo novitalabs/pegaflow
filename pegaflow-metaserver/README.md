@@ -200,9 +200,10 @@ new log data or five minutes of changes. Budget for three images, the stream,
 allocator overhead and operational headroom. Alert on sustained replay lag,
 missing standbys and rising `pegaflow_metaserver_oplog_estimated_bytes`.
 Compare `pegaflow_metaserver_oplog_applied_sequence` on each replica against
-the leader's `pegaflow_metaserver_oplog_tail_sequence` and check that
+`pegaflow_metaserver_oplog_tail_sequence` and check that
 `pegaflow_metaserver_snapshot_sequence` advances as the log grows.
-The estimate charges payload bytes plus 256 bytes per entry. It is not a
+All replicas refresh the tail, snapshot and size gauges when checking the lease.
+The estimate charges payload bytes plus 256 bytes per entry, including the retained anchor. It is not a
 Redis memory limit. At 16 times the configured interval the leader rejects
 mutations, including heartbeats, with `RESOURCE_EXHAUSTED`. Reads can lose
 visibility as sessions expire. Add a standby to resume snapshotting and

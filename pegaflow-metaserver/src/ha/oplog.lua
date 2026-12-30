@@ -5,7 +5,7 @@ if op == 'init' then
     if redis.call('EXISTS', unpack(KEYS)) ~= 0 then
         return redis.error_reply('cluster already exists')
     end
-    redis.call('XADD', stream, '1-0', 'batch', history)
+    redis.call('XADD', stream, '1-0', 'batch', history, 'bytes', 0)
     return redis.call('HSET', meta, 'history', history, 'format', ARGV[4],
         'tail', 1, 'batch', history, 'floor', 1, 'bytes', 0, 'trimmed', 0,
         'interval', ARGV[5], 'time', redis.call('TIME')[1])
@@ -28,7 +28,7 @@ if op == 'acquire' then
         redis.call('SET', leader, ARGV[7], 'PX', ARGV[4])
         owner = token
     end
-    return {owner or '', floor, redis.call('HGET', meta, 'snapshot') or 0}
+    return {owner or '', floor, tail, h[5] - h[6], redis.call('HGET', meta, 'snapshot') or 0}
 end
 if owner ~= token then return redis.error_reply('lease lost') end
 if op == 'release' then return redis.call('DEL', lease, leader) end
@@ -39,10 +39,11 @@ if op == 'renew' or tail % 128 == 0 then
     local target = tonumber(redis.call('HGET', meta, pressure and 'previous_snapshot' or 'trim_to') or 1)
     if target > floor then
         local next = math.min(target, floor + 1024)
-        local id = next .. '-0'
-        local entry = redis.call('XRANGE', stream, id, id)
+        -- MINID keeps the anchor. Only its predecessor has been fully trimmed.
+        local prev = (next - 1) .. '-0'
+        local entry = redis.call('XRANGE', stream, prev, prev)
         h[6] = entry[1][2][4]
-        redis.call('XTRIM', stream, 'MINID', id)
+        redis.call('XTRIM', stream, 'MINID', next .. '-0')
         redis.call('HSET', meta, 'floor', next, 'trimmed', h[6])
     end
 end
