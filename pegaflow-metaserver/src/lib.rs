@@ -145,6 +145,17 @@ async fn shutdown_signal(shutdown: watch::Sender<bool>) {
     shutdown.send_replace(true);
 }
 
+fn validate_advertisement(addr: &str) -> Result<(), Box<dyn Error>> {
+    let uri: tonic::codegen::http::Uri = addr.parse()?;
+    if uri.scheme_str() != Some("http")
+        || uri.host().is_none_or(str::is_empty)
+        || uri.port_u16().is_none_or(|port| port == 0)
+    {
+        return Err("expected --ha-advertise-addr http://host:port with a nonzero port".into());
+    }
+    Ok(())
+}
+
 /// Run the MetaServer gRPC service
 pub async fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
@@ -207,10 +218,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 if cli.addr.ip().is_unspecified() && cli.ha_advertise_addr.is_none() {
                     return Err("set --ha-advertise-addr when binding a wildcard address".into());
                 }
-                let uri: tonic::codegen::http::Uri = advertise.parse()?;
-                if uri.scheme_str() != Some("http") || uri.host().is_none() {
-                    return Err("expected --ha-advertise-addr http://host:port".into());
-                }
+                validate_advertisement(&advertise)?;
             }
             let Some((meta, task)) = ha::Metadata::open(
                 store.clone(),
@@ -310,4 +318,21 @@ async fn serve(
     http.await?;
     result?;
     Ok(())
+}
+
+#[test]
+fn ha_advertisement_requires_a_host_and_a_nonzero_port() {
+    for addr in ["http://meta:50056", "http://[::1]:50056"] {
+        assert!(validate_advertisement(addr).is_ok(), "{addr}");
+    }
+    for addr in [
+        "http://:50056",
+        "http://meta",
+        "http://127.0.0.1:0",
+        "http://meta:65536",
+        "http://meta:bad",
+        "https://meta:50056",
+    ] {
+        assert!(validate_advertisement(addr).is_err(), "{addr}");
+    }
 }
