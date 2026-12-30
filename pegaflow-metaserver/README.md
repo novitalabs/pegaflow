@@ -141,8 +141,9 @@ failure or timeout, it can retry an insert or remove chunk once, in order,
 only on a different Redis-discovered address validated by a heartbeat. Each
 replica must advertise a unique, stable address. Reconnecting to the same
 address, overload and stale sessions do not trigger retries. HA discovery and
-write attempts share the drain's five-second budget. In standalone mode, the
-background sender waits for each dispatched insert or remove to finish so a
+write attempts share the drain's five-second budget. In standalone mode, a
+failed initial connection or reconnect backoff drops the pending batch.
+The sender waits for each dispatched insert or remove to finish so a
 local deadline cannot let a later update overtake it. A slow standalone write
 can delay a flush and fill the bounded queue.
 

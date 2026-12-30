@@ -310,14 +310,24 @@ async fn follow(
             REPLICATION.applied.record(applied.seq, &[]);
         }
         if applied.seq == 1 && (snapshot > 1 || floor > 1) {
-            *applied = snapshot::restore(log, &mut conn, store, floor).await?;
+            // A cold restore may fetch thousands of chunks. Drop the private
+            // image on shutdown instead of waiting for all of those reads.
+            *applied = tokio::select! {
+                _ = state.stop.changed() => return Ok(()),
+                cursor = snapshot::restore(log, &mut conn, store, floor) => cursor?,
+            };
             REPLICATION.applied.record(applied.seq, &[]);
             if applied.seq > 1 {
                 continue;
             }
         }
-        if let Err(e) = builder.tick(log, &mut conn, store, &owner, applied).await {
-            warn!("HA snapshot failed: {e:#}");
+        tokio::select! {
+            _ = state.stop.changed() => return Ok(()),
+            result = builder.tick(log, &mut conn, store, &owner, applied) => {
+                if let Err(e) = result {
+                    warn!("HA snapshot failed: {e:#}");
+                }
+            }
         }
         let batches = log.read(&conn, applied).await?;
         if !batches.is_empty() {

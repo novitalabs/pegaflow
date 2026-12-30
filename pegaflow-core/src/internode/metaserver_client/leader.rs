@@ -113,37 +113,70 @@ impl MetaServerDiscovery {
     }
 }
 
+enum Connection {
+    Connecting,
+    Ready(Arc<Active>),
+    StandaloneBackoff,
+}
+
+impl Connection {
+    fn active(&self) -> Option<&Arc<Active>> {
+        match self {
+            Self::Ready(active) => Some(active),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
-pub(super) struct LeaderChannel(watch::Sender<Option<Arc<Active>>>);
+pub(super) struct LeaderChannel(watch::Sender<Connection>);
 
 impl LeaderChannel {
     pub(super) fn new() -> Self {
-        Self(watch::channel(None).0)
+        Self(watch::channel(Connection::Connecting).0)
     }
 
     pub(super) fn current(&self) -> Option<Arc<Active>> {
-        self.0.borrow().clone()
+        self.0.borrow().active().cloned()
     }
 
-    pub(super) async fn wait(&self) -> Arc<Active> {
+    // Wait for initial registration or HA discovery. A failed static endpoint
+    // has no other candidate, so let this drain finish during reconnect backoff.
+    async fn writable(&self, deadline: Instant) -> Option<Arc<Active>> {
         if let Some(active) = self.current() {
-            return active;
+            return Some(active);
         }
         let mut changed = self.0.subscribe();
-        loop {
-            if let Some(active) = changed.borrow_and_update().clone() {
-                return active;
-            }
-            // This future holds the sender alive.
-            let _ = changed.changed().await;
-        }
+        let ready = changed.wait_for(|s| !matches!(s, Connection::Connecting));
+        tokio::time::timeout_at(deadline, ready)
+            .await
+            .ok()?
+            .ok()?
+            .active()
+            .cloned()
+    }
+
+    #[cfg(all(test, feature = "rdma"))]
+    pub(super) async fn wait(&self) -> Arc<Active> {
+        self.0
+            .subscribe()
+            .wait_for(|s| s.active().is_some())
+            .await
+            .unwrap()
+            .active()
+            .unwrap()
+            .clone()
     }
 
     // Coalesce failures and ignore late responses from a previous connection.
     fn reset(&self, active: &Arc<Active>) {
         self.0.send_if_modified(|slot| {
-            if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, active)) {
-                *slot = None;
+            if slot.active().is_some_and(|c| Arc::ptr_eq(c, active)) {
+                *slot = if active.can_fail_over {
+                    Connection::Connecting
+                } else {
+                    Connection::StandaloneBackoff
+                };
                 return true;
             }
             false
@@ -197,9 +230,10 @@ impl LeaderChannel {
     where
         F: Future<Output = Result<tonic::Response<T>, Status>>,
     {
-        let active = tokio::time::timeout_at(deadline, self.wait())
+        let active = self
+            .writable(deadline)
             .await
-            .map_err(|_| Status::unavailable("no MetaServer leader"))?;
+            .ok_or_else(|| Status::unavailable("no MetaServer leader"))?;
         // A direct server has no term fence. A locally cancelled insert could
         // finish after a later remove, so keep the sender ordered until reply.
         if !active.can_fail_over {
@@ -231,7 +265,7 @@ impl LeaderChannel {
         }
         // Retry only across failover. The new primary deduplicates a committed
         // attempt by session and sequence if the first reply was lost.
-        let Ok(next) = tokio::time::timeout_at(deadline, self.wait()).await else {
+        let Some(next) = self.writable(deadline).await else {
             return first;
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -253,7 +287,10 @@ impl LeaderChannel {
         node_id: &str,
         backup: &BackupReporter,
         shutdown: &Notify,
-    ) {
+    ) -> Option<Arc<Active>> {
+        // A lost heartbeat reply can still leave a live session on the server.
+        // Keep its channel for unregister only, even if discovery invalidates it.
+        let mut last_heartbeat = None;
         let mut changed = self.0.subscribe();
         let mut failed = 0usize;
         loop {
@@ -273,11 +310,12 @@ impl LeaderChannel {
             };
             let active = tokio::select! {
                 biased;
-                _ = shutdown.notified() => return,
+                _ = shutdown.notified() => return last_heartbeat,
                 result = connect => result,
             };
             let result = async {
                 let active = active?;
+                last_heartbeat = Some(active.clone());
                 let backup_candidates = backup.candidates();
                 backup
                     .state
@@ -301,23 +339,23 @@ impl LeaderChannel {
                             "MetaServer heartbeat established at {} for {node_id}",
                             active.addr
                         );
-                        self.0.send_replace(Some(active.clone()));
+                        self.0.send_replace(Connection::Ready(active.clone()));
                     }
-                    if changed.borrow_and_update().is_none() {
+                    if changed.borrow_and_update().active().is_none() {
                         continue;
                     }
                     backup.apply(&response);
                     let due = Instant::now()
                         + Duration::from_secs((response.stale_after_secs / 2).max(1));
                     tokio::select! {
-                        _ = shutdown.notified() => return,
+                        _ = shutdown.notified() => return last_heartbeat,
                         _ = changed.changed() => continue,
                         _ = sleep_until(due) => continue,
                         _ = active.probe.notified() => {},
                         _ = backup.state.refill.notified() => {},
                     }
                     tokio::select! {
-                        _ = shutdown.notified() => return,
+                        _ = shutdown.notified() => return last_heartbeat,
                         _ = changed.changed() => {},
                         _ = sleep_until(sent + MIN_HEARTBEAT_INTERVAL) => {},
                     }
@@ -338,10 +376,13 @@ impl LeaderChannel {
                         self.reset(active);
                         continue;
                     }
+                    if previous.is_none() && matches!(discovery, MetaServerDiscovery::Static(_)) {
+                        self.0.send_replace(Connection::StandaloneBackoff);
+                    }
                     let ms = 100u64 << failed.min(2);
                     failed += 1;
                     tokio::select! {
-                        _ = shutdown.notified() => return,
+                        _ = shutdown.notified() => return last_heartbeat,
                         _ = sleep(Duration::from_millis(ms + rand::random_range(0..50))) => {}
                     }
                 }
@@ -368,7 +409,7 @@ mod tests {
     async fn standalone_does_not_cancel_an_in_flight_write_at_the_ha_deadline() {
         let channel = LeaderChannel::new();
         let active = Active::new("http://a:50056", false).unwrap();
-        channel.0.send_replace(Some(Arc::new(active)));
+        channel.0.send_replace(Connection::Ready(Arc::new(active)));
         let deadline = Instant::now() + Duration::from_millis(10);
         let reply = channel
             .write(deadline, |_| async {
@@ -383,7 +424,7 @@ mod tests {
     async fn shared_deadline_limits_the_first_ha_write_even_with_a_ready_channel() {
         let channel = LeaderChannel::new();
         let active = Active::new("http://a:50056", true).unwrap();
-        channel.0.send_replace(Some(Arc::new(active)));
+        channel.0.send_replace(Connection::Ready(Arc::new(active)));
         let expired = channel
             .write::<(), _>(Instant::now(), |_| async {
                 panic!("expired write started")
@@ -412,7 +453,7 @@ mod tests {
             let channel = LeaderChannel::new();
             let publish = |host| {
                 let active = Active::new(&format!("http://{host}:50056"), true).unwrap();
-                channel.0.send_replace(Some(Arc::new(active)));
+                channel.0.send_replace(Connection::Ready(Arc::new(active)));
             };
             publish("a");
             let attempts = Cell::new(0);

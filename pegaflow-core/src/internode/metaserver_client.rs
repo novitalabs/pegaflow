@@ -589,11 +589,11 @@ async fn registration_loop(
     node_id: String,
     backup: BackupReporter,
 ) {
-    tokio::select! {
+    let last_heartbeat = tokio::select! {
         _ = send_batches(&mut rx, &leader, &advertise_addr, &node_id, &backup.read_cache) => return,
-        _ = leader.run(discovery, &advertise_addr, &node_id, &backup, &shutdown) => {}
-    }
-    if let Some(active) = leader.current() {
+        last = leader.run(discovery, &advertise_addr, &node_id, &backup, &shutdown) => last,
+    };
+    if let Some(active) = last_heartbeat {
         let request = UnregisterNodeRequest {
             node: advertise_addr,
             node_id,
@@ -1048,30 +1048,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_waits_for_an_in_flight_heartbeat_before_unregistering() {
+    async fn shutdown_unregisters_after_the_last_heartbeat_even_if_the_reply_is_lost() {
+        for lost_reply in [false, true] {
+            let (addr, service, shutdown_tx) = start_fake_metaserver().await;
+            let client = MetaServerClient::new(
+                MetaServerClientConfig::new(addr, "node-a:50055".to_string()),
+                Weak::new(),
+            );
+
+            wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 1).await;
+            service.stall_next_heartbeat.store(true, Ordering::SeqCst);
+            client.backup.refill.notify_one();
+            wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 2).await;
+
+            let shutdown = client.shutdown();
+            tokio::pin!(shutdown);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(service.unregister_count.load(Ordering::SeqCst), 0);
+            if !lost_reply {
+                service.resume_heartbeat.notify_one();
+            }
+            shutdown.await;
+            assert_eq!(service.unregister_count.load(Ordering::SeqCst), 1);
+
+            let _ = shutdown_tx.send(());
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn standalone_flush_does_not_wait_for_an_election_during_an_outage() {
         let (addr, service, shutdown_tx) = start_fake_metaserver().await;
+        service.unavailable.store(true, Ordering::SeqCst);
         let client = MetaServerClient::new(
             MetaServerClientConfig::new(addr, "node-a:50055".to_string()),
             Weak::new(),
         );
-
-        wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 1).await;
-        service.stall_next_heartbeat.store(true, Ordering::SeqCst);
-        client.backup.refill.notify_one();
-        wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 2).await;
-
-        let shutdown = client.shutdown();
-        tokio::pin!(shutdown);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
-                .await
-                .is_err()
-        );
-        assert_eq!(service.unregister_count.load(Ordering::SeqCst), 0);
-        service.resume_heartbeat.notify_one();
-        shutdown.await;
-        assert_eq!(service.unregister_count.load(Ordering::SeqCst), 1);
-
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for i in 0..2 {
+                client.try_register_namespace("ns".into(), vec![vec![i]]);
+                client.flush().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.insert_count.load(Ordering::SeqCst), 0);
+        service.unavailable.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), client.leader.wait())
+            .await
+            .unwrap();
+        client.try_register_namespace("ns".into(), vec![vec![3]]);
+        client.flush().await;
+        assert_eq!(service.insert_count.load(Ordering::SeqCst), 1);
+        client.shutdown().await;
         let _ = shutdown_tx.send(());
     }
 
