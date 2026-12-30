@@ -156,9 +156,8 @@ a mismatched predecessor prevents promotion. Monitor
 
 #### Snapshots and replacement
 
-HA format v3 requires a fresh history. Replicas reject v2 histories. Use a
-new cluster namespace when changing formats. An empty namespace starts with
-no registrations.
+HA history format v1 covers both the log and the snapshot. Replicas check
+the format and store settings before joining the cluster.
 
 A standby pauses replay to encode a node dictionary and independent chunks
 of complete block records (target 1 MiB) in parallel. It resumes replay while
