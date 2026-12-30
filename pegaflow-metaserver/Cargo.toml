@@ -34,7 +34,7 @@ axum.workspace = true
 serde.workspace = true
 anyhow.workspace = true
 bincode = { version = "2.0.1", features = ["serde"] }
-redis = { workspace = true, features = ["script"] }
+redis = { workspace = true, features = ["script", "streams"] }
 crc32fast = "1"
 rustls.workspace = true
 

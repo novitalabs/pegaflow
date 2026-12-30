@@ -83,7 +83,7 @@ pyo3 = { version = "0.28" }
 pyo3-build-config = { version = "0.28", features = ["resolve-config"] }
 # Redis
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-redis = { version = "0.32.7", default-features = false, features = ["tokio-rustls-comp", "streams"] }
+redis = { version = "0.32.7", default-features = false, features = ["tokio-rustls-comp"] }
 
 # Logging
 log = "0.4"

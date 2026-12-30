@@ -213,7 +213,7 @@ PEGAFLOW_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
 
 #### Manual failover and load test
 
-Run on a Linux CUDA/RDMA development host with an isolated Redis database.
+Run on a Linux CUDA/RDMA development host. Only the HA run needs an isolated Redis database.
 The test starts and terminates its own loopback MetaServers. It leaves the
 cluster keys in the test database for inspection. Allow memory for three
 replicas, Redis and the test process. Use the same binary and host for both
@@ -284,7 +284,9 @@ demand, so each source has one target and targets share sources evenly.
    and later prefix queries recall them from the target. Planned blocks the
    target already holds are registered again instead of copied.
 
-The planner keeps no dispatch state. A block under transfer is pinned on the
+The planner keeps candidate queues and round-robin cursors locally. HA
+replicates ownership and node roles. Heartbeats refresh candidates on the
+new leader after failover. A block under transfer is pinned on the
 source, so it drops out of the next report, and once the transfer completes
 it is no longer retained there. A block re-planned anyway goes to the same
 target, which pulls one plan at a time and skips what it already holds. A
@@ -312,7 +314,7 @@ available ports when running multiple MetaServers on one host.
 
 | Default address | Method and path | Purpose |
 | --- | --- | --- |
-| `0.0.0.0:9092` | `GET /health` | Returns `ok` |
+| `0.0.0.0:9092` | `GET /health` | Returns `ok` or 503 if the replication task has stopped |
 | `0.0.0.0:9092` | `GET /ready` | 200 when standalone or serving as HA leader, otherwise 503 |
 | `0.0.0.0:9092` | `GET /metrics` | Prometheus metrics |
 | `0.0.0.0:9092` | `POST /admin/cleanup-expired-blocks` | Remove owner registrations older than one hour |
@@ -320,8 +322,9 @@ available ports when running multiple MetaServers on one host.
 
 ### Manual block cleanup
 
-Run this on the MetaServer host, or inside its container when using container
-networking. No request body or authentication is required:
+Run this on the standalone server or the current HA leader. Both admin routes
+share the unauthenticated `--http-addr` listener with health and metrics.
+Restrict access to trusted callers.
 
 ```bash
 curl --fail-with-body --silent --show-error --request POST \
@@ -347,10 +350,10 @@ example:
 {"removed_owners":2,"removed_keys":1}
 ```
 
-`removed_owners` counts deleted ownership records; `removed_keys` counts block
+`removed_owners` counts deleted ownership records. `removed_keys` counts block
 keys left without any owner. Both are zero if no registration is old enough.
-The public HTTP listener returns 404 for this admin route; GET on the admin
-route returns 405. A cleanup worker failure returns HTTP 500.
+Standbys and overloaded HA writers return HTTP 503. A cleanup worker failure
+returns HTTP 500.
 
 Manual cleanup scans the entire block directory on a blocking worker. It
 holds a block shard write lock while processing that shard, so concurrent
@@ -512,23 +515,10 @@ message PullBackupPlanResponse {
 }
 ```
 
-### 7. Health
-
-Health check endpoint.
-
-**Request:** `HealthRequest {}`
-**Response:** `HealthResponse { status }`
-
-### 8. Shutdown
-
-Graceful shutdown trigger.
-
-**Request:** `ShutdownRequest {}`
-**Response:** `ShutdownResponse { status }`
-
 ## Storage Implementation
 
-- **Data structure**: `blocks: DashMap<BlockKey, HashMap<Arc<str>, OwnerRecord>>` and `nodes: DashMap<Arc<str>, NodeRecord>`
+- `blocks: DashMap<BlockKey, SmallVec<[OwnerRecord; 1]>>` stores one owner inline. Each owner records the node address, session ID and registration time.
+- `nodes: DashMap<Arc<str>, NodeRecord>` tracks the current session and liveness for each node address.
 - **BlockKey**: `{ namespace: String, hash: Vec<u8> }` — matches pegaflow-core's BlockKey
 - **Multi-owner**: Multiple nodes can register the same block hash (e.g., after replication or shared prefill)
 - **Lifecycle sweep**: An inactive-node deletion or pending takeover triggers a block scan that removes owners with a missing node or a mismatched session. Superseded sessions are immediately hidden from queries and reconciled by the next sweep, even while the replacement session stays active.

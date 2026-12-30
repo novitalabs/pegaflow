@@ -103,6 +103,7 @@ pub(crate) struct CoreMetrics {
     pub ssd_prefetch_backpressure_blocks: Counter<u64>,
 
     // MetaServer registration
+    #[cfg(feature = "rdma")]
     pub metaserver_queries_without_leader: Counter<u64>,
     pub metaserver_registration_blocks: Counter<u64>,
     pub metaserver_registration_failures: Counter<u64>,
@@ -467,6 +468,7 @@ pub(crate) fn core_metrics() -> &'static CoreMetrics {
                 .build(),
 
             // MetaServer registration
+            #[cfg(feature = "rdma")]
             metaserver_queries_without_leader: meter
                 .u64_counter("pegaflow_metaserver_queries_without_leader")
                 .with_description("Remote cache lookups skipped without a validated MetaServer leader")
