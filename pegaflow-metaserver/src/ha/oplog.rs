@@ -31,6 +31,11 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
+    // XTRIM MINID retains floor itself. XREAD checks its parent against this cursor.
+    pub(super) fn can_replay(&self, floor: u64) -> bool {
+        self.seq.saturating_add(1) >= floor
+    }
+
     pub(super) fn next(&self) -> Self {
         Self {
             seq: self.seq + 1,

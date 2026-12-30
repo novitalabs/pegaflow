@@ -226,6 +226,7 @@ pub(super) async fn restore(
         );
         return Ok(cursor);
     }
-    ensure!(floor == 1, "no usable HA baseline");
-    Ok(log.start())
+    let start = log.start();
+    ensure!(start.can_replay(floor), "no usable HA baseline");
+    Ok(start)
 }

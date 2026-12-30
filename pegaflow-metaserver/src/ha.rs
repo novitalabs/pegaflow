@@ -235,7 +235,7 @@ async fn follow(
             }
             return result;
         }
-        if applied.seq > 1 && applied.seq < floor {
+        if applied.seq > 1 && !applied.can_replay(floor) {
             // This cursor can no longer replay. Free the old index before
             // allocating its replacement and stay unpromotable on failure.
             let stale = store.clone();

@@ -341,7 +341,8 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
     let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(256)).await?;
     let mut conn = log.connect().await?;
     let start = log.start();
-    let initial = start.next();
+    let predecessor = start.next();
+    let initial = predecessor.next();
     let first = initial.next();
     let second = first.next();
     let id = Uuid::new_v4();
@@ -356,6 +357,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         owner
     );
     for (next, commands) in [
+        (&predecessor, vec![Command::new(Change::Clear)]),
         (&initial, vec![Command::new(heartbeat(id))]),
         (&first, vec![Command::new(insert(id))]),
         (
@@ -404,7 +406,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         request.arg(id).arg(0);
         request
     };
-    let rotated: Vec<Vec<u8>> = read(&generations[1]).invoke_async(&mut conn).await?;
+    let rotated: Vec<Vec<u8>> = read(&generations[2]).invoke_async(&mut conn).await?;
     let previous: Vec<u8> = redis::cmd("HGET")
         .arg(&log.previous)
         .arg(0)
@@ -412,7 +414,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         .await?;
     assert_eq!(rotated, [previous]);
     assert!(
-        read(&generations[0])
+        read(&generations[1])
             .invoke_async::<Vec<Vec<u8>>>(&mut conn)
             .await
             .is_err()
@@ -423,7 +425,10 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         .await?
         .floor;
     assert_eq!(floor, initial.seq);
-    assert_eq!(log.read(&conn, &initial).await?.len(), 2);
+    assert!(predecessor.can_replay(floor));
+    assert_eq!(log.read(&conn, &predecessor).await?[0].0, initial);
+    assert!(!start.can_replay(floor));
+    assert!(log.read(&conn, &start).await.is_err());
     let empty = Arc::new(BlockHashStore::new());
     assert_eq!(
         snapshot::restore(&log, &mut conn, &empty, floor).await?,
