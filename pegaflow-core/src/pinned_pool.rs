@@ -708,6 +708,13 @@ impl NumaAwarePinnedPools {
             .unwrap_or(0)
     }
 
+    /// Sorted list of NUMA nodes backed by pools.
+    fn numa_nodes(&self) -> Vec<NumaNode> {
+        let mut nodes: Vec<u32> = self.pools.keys().copied().collect();
+        nodes.sort_unstable();
+        nodes.into_iter().map(NumaNode).collect()
+    }
+
     /// Return all backing memory regions across all NUMA nodes and shards.
     fn memory_regions(&self) -> Vec<(NonNull<u8>, usize)> {
         self.pools
@@ -861,6 +868,18 @@ impl PinnedAllocator {
     /// Check if this is a NUMA allocator.
     pub(crate) fn is_numa(&self) -> bool {
         matches!(self, Self::Numa(_))
+    }
+
+    /// Sorted list of NUMA nodes backed by pools (empty for global pools).
+    #[cfg_attr(
+        not(feature = "rdma"),
+        allow(dead_code, reason = "only RDMA fetch maps remote NUMA nodes")
+    )]
+    pub(crate) fn numa_nodes(&self) -> Vec<NumaNode> {
+        match self {
+            Self::Global(_) => Vec::new(),
+            Self::Numa(pools) => pools.numa_nodes(),
+        }
     }
 
     /// Return all backing memory regions as `(ptr, len)` pairs.

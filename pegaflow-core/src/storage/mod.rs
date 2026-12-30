@@ -13,7 +13,9 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use crate::backing::{AllocateFn, DEFAULT_MAX_PREFETCH_BLOCKS, SsdBackingStore, SsdCacheConfig};
+use crate::backing::{
+    AllocateFn, DEFAULT_MAX_PREFETCH_BLOCKS, MaxShardBytesFn, SsdBackingStore, SsdCacheConfig,
+};
 #[cfg(feature = "rdma")]
 use crate::backing::{AllocateManyFn, RdmaFetchStore, RdmaTransport};
 use crate::block::{BlockKey, PrefetchStatus, SealedBlock};
@@ -225,6 +227,8 @@ impl StorageEngine {
         }
 
         let is_numa = allocator.is_numa();
+        #[cfg(feature = "rdma")]
+        let local_numa_nodes = allocator.numa_nodes();
         let engine = Arc::new_cyclic(move |weak_engine: &Weak<Self>| {
             // Build shared allocate_fn for backing stores.
             let alloc_weak = weak_engine.clone();
@@ -233,9 +237,17 @@ impl StorageEngine {
                     .upgrade()
                     .and_then(|engine| engine.allocate(NonZeroU64::new(size)?, numa_node))
             });
+            let shard_weak = weak_engine.clone();
+            let max_shard_bytes_fn: MaxShardBytesFn = Arc::new(move |numa_node| {
+                shard_weak
+                    .upgrade()
+                    .map(|engine| engine.max_shard_allocation_bytes(numa_node))
+                    .unwrap_or(0)
+            });
 
-            let ssd_store = ssd_cache_config
-                .map(|cfg| crate::backing::new_ssd(cfg, allocate_fn.clone(), is_numa));
+            let ssd_store = ssd_cache_config.map(|cfg| {
+                crate::backing::new_ssd(cfg, allocate_fn.clone(), max_shard_bytes_fn, is_numa)
+            });
 
             #[cfg(feature = "rdma")]
             let allocate_many_fn: AllocateManyFn = {
@@ -258,6 +270,7 @@ impl StorageEngine {
                     Arc::clone(ms),
                     Arc::clone(rdma),
                     allocate_many_fn,
+                    local_numa_nodes,
                     advertise,
                 )))
             });

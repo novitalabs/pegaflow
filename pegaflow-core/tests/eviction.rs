@@ -129,3 +129,49 @@ async fn sharded_pool_chunks_layer_batch_larger_than_single_shard() {
     env.load_to_gpu(lease, hashes.len()).await;
     env.data().assert_gpu_matches_expected();
 }
+
+/// Regression test: saving a large batch that fills an empty single-shard pool
+/// (within its offset-allocator max size class) must not fail due to premature
+/// sub-shard chunking.
+#[tokio::test]
+async fn single_shard_empty_pool_saves_near_full_capacity_batch() {
+    const MIB: usize = 1024 * 1024;
+    let env = TestEnvBuilder::new("inst-near-full", "ns-near-full")
+        .layer("layer_0", 58, 512 * 1024)
+        .pool_size(30 * MIB)
+        .storage(StorageConfig {
+            pool_shards: 1,
+            ..eviction_storage_config()
+        })
+        .build();
+
+    let hashes = env.hashes(41);
+    env.save_and_wait(&hashes).await;
+
+    env.data().zero_gpu();
+    let lease = env.assert_all_hit_lease(&hashes).await;
+    env.load_to_gpu(lease, hashes.len()).await;
+    env.data().assert_gpu_matches_expected();
+}
+
+/// Regression test: 2 × 16 KiB shards saving 8 × 4 KiB blocks must fill both
+/// shards cleanly (4 blocks per shard) without fragmenting into unfulfillable chunks.
+#[tokio::test]
+async fn two_shards_fill_exact_capacity_without_over_splitting() {
+    let env = TestEnvBuilder::new("inst-two-shards-full", "ns-two-shards-full")
+        .layer("layer_0", 8, 4096)
+        .pool_size(32 * 1024)
+        .storage(StorageConfig {
+            pool_shards: 2,
+            ..eviction_storage_config()
+        })
+        .build();
+
+    let hashes = env.hashes(42);
+    env.save_and_wait(&hashes).await;
+
+    env.data().zero_gpu();
+    let lease = env.assert_all_hit_lease(&hashes).await;
+    env.load_to_gpu(lease, hashes.len()).await;
+    env.data().assert_gpu_matches_expected();
+}

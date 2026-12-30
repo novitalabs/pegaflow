@@ -281,13 +281,10 @@ where
 // GPU NUMA affinity
 // ============================================================================
 
-/// Get the NUMA node for a GPU device via `nvidia-smi`, falling back to
-/// reading `/sys/bus/pci/devices/<bdf>/numa_node` from its PCI bus ID when
-/// `nvidia-smi topo --get-numa-id-of-nearby-cpu` is unsupported (e.g., older
-/// PPU-SMI builds).
-///
-/// Returns `NumaNode::UNKNOWN` if neither probe succeeds.
-fn get_device_numa_node(device_id: u32) -> NumaNode {
+/// Get the NUMA node for a GPU device via `nvidia-smi topo`, falling back to
+/// reading `/sys/bus/pci/devices/<bdf>/numa_node` from `bdf` when `nvidia-smi`
+/// does not report NUMA topology (e.g., older PPU-SMI builds).
+fn get_device_numa_node_with_bdf(device_id: u32, bdf: Option<&str>) -> NumaNode {
     if let Ok(out) = Command::new("nvidia-smi")
         .args([
             "topo",
@@ -305,30 +302,30 @@ fn get_device_numa_node(device_id: u32) -> NumaNode {
         }
     }
 
-    get_device_numa_node_from_pci_sysfs(device_id)
+    bdf.map(read_pci_sysfs_numa_node)
+        .unwrap_or(NumaNode::UNKNOWN)
 }
 
-fn get_device_numa_node_from_pci_sysfs(device_id: u32) -> NumaNode {
-    let output = match Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=pci.bus_id",
-            "--format=csv,noheader",
-            "-i",
-            &device_id.to_string(),
-        ])
-        .output()
-    {
-        Ok(out) if out.status.success() => out,
-        _ => return NumaNode::UNKNOWN,
-    };
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbedGpuNuma {
+    device_id: u32,
+    pci_bus_id: Option<String>,
+    numa_node: NumaNode,
+}
 
-    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
-        return NumaNode::UNKNOWN;
-    };
-    let Some(bdf) = stdout.lines().next().and_then(normalize_pci_bus_id) else {
-        return NumaNode::UNKNOWN;
-    };
-    read_pci_sysfs_numa_node(&bdf)
+fn parse_nvidia_smi_index_and_bdf(output: &str) -> Vec<(u32, Option<String>)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (idx_str, bdf_str) = trimmed.split_once(',')?;
+            let idx = idx_str.trim().parse::<u32>().ok()?;
+            Some((idx, normalize_pci_bus_id(bdf_str)))
+        })
+        .collect()
 }
 
 fn read_pci_sysfs_numa_node(bdf: &str) -> NumaNode {
@@ -398,12 +395,13 @@ fn cuda_driver_pci_api() -> Option<&'static CudaDriverPciApi> {
     .as_ref()
 }
 
-/// Probe GPU NUMA affinity directly via the CUDA driver API (`cuDeviceGetPCIBusId`)
-/// and Linux PCI sysfs (`/sys/bus/pci/devices/<bdf>/numa_node`).
+/// Probe GPU PCI bus IDs and NUMA affinity directly via the CUDA driver API
+/// (`cuDeviceGetPCIBusId`) and Linux PCI sysfs (`/sys/bus/pci/devices/<bdf>/numa_node`).
 ///
-/// Works even when `nvidia-smi` is absent or incompatible (e.g., minimal PPU
-/// container images).
-fn get_gpu_numa_affinity_from_cuda_sysfs() -> Vec<(u32, NumaNode)> {
+/// Device IDs returned here are CUDA ordinals (reflecting `CUDA_VISIBLE_DEVICES`
+/// / `PPU_VISIBLE_DEVICES` ordering), and probing works even when `nvidia-smi`
+/// is absent or incompatible (e.g., minimal PPU container images).
+fn get_gpu_numa_affinity_from_cuda_sysfs() -> Vec<ProbedGpuNuma> {
     let Some(api) = cuda_driver_pci_api() else {
         return Vec::new();
     };
@@ -422,7 +420,11 @@ fn get_gpu_numa_affinity_from_cuda_sysfs() -> Vec<(u32, NumaNode)> {
         let mut dev: c_int = 0;
         // SAFETY: `ordinal` is in `0..count` and `dev` is a valid out-pointer.
         if unsafe { (api.cu_device_get)(&mut dev, ordinal) } != 0 {
-            out.push((ordinal as u32, NumaNode::UNKNOWN));
+            out.push(ProbedGpuNuma {
+                device_id: ordinal as u32,
+                pci_bus_id: None,
+                numa_node: NumaNode::UNKNOWN,
+            });
             continue;
         }
         let mut buf = [0u8; 64];
@@ -434,41 +436,59 @@ fn get_gpu_numa_affinity_from_cuda_sysfs() -> Vec<(u32, NumaNode)> {
                 dev,
             )
         };
-        let node = if rc == 0 {
+        let pci_bus_id = if rc == 0 {
             CStr::from_bytes_until_nul(&buf)
                 .ok()
                 .and_then(|s| s.to_str().ok())
                 .and_then(normalize_pci_bus_id)
-                .map(|bdf| read_pci_sysfs_numa_node(&bdf))
-                .unwrap_or(NumaNode::UNKNOWN)
         } else {
-            NumaNode::UNKNOWN
+            None
         };
-        out.push((ordinal as u32, node));
+        let numa_node = pci_bus_id
+            .as_deref()
+            .map(read_pci_sysfs_numa_node)
+            .unwrap_or(NumaNode::UNKNOWN);
+        out.push(ProbedGpuNuma {
+            device_id: ordinal as u32,
+            pci_bus_id,
+            numa_node,
+        });
     }
     out
 }
 
+/// Correlate `nvidia-smi` and `libcuda` GPU probes by normalized PCI bus ID.
+///
+/// When `libcuda` is available, CUDA ordinals are authoritative (they follow
+/// `CUDA_VISIBLE_DEVICES` / `PPU_VISIBLE_DEVICES` filtering and reordering).
+/// Each CUDA device takes its NUMA node from the `nvidia-smi` entry matching
+/// the same PCI bus ID when available and valid, falling back to its own
+/// sysfs probe otherwise. Never joins across probes by integer device index.
 fn merge_gpu_numa_affinity(
-    primary: Vec<(u32, NumaNode)>,
-    fallback: Vec<(u32, NumaNode)>,
+    smi: Vec<ProbedGpuNuma>,
+    cuda: Vec<ProbedGpuNuma>,
 ) -> Vec<(u32, NumaNode)> {
-    if primary.is_empty() {
-        return fallback;
+    if cuda.is_empty() {
+        return smi
+            .into_iter()
+            .map(|entry| (entry.device_id, entry.numa_node))
+            .collect();
     }
-    if fallback.is_empty() {
-        return primary;
-    }
-    let fallback_map: HashMap<u32, NumaNode> = fallback.into_iter().collect();
-    primary
+    let smi_by_bdf: HashMap<String, NumaNode> = smi
         .into_iter()
-        .map(|(dev, node)| {
-            if node.is_valid() {
-                (dev, node)
-            } else {
-                let fb = fallback_map.get(&dev).copied().unwrap_or(NumaNode::UNKNOWN);
-                (dev, fb)
-            }
+        .filter_map(|entry| {
+            let bdf = entry.pci_bus_id?;
+            entry.numa_node.is_valid().then_some((bdf, entry.numa_node))
+        })
+        .collect();
+    cuda.into_iter()
+        .map(|entry| {
+            let node = entry
+                .pci_bus_id
+                .as_deref()
+                .and_then(|bdf| smi_by_bdf.get(bdf).copied())
+                .unwrap_or(entry.numa_node);
+            (entry.device_id, node)
         })
         .collect()
 }
@@ -525,21 +545,19 @@ fn parse_closest_cpu_numa_node(output: &str) -> NumaNode {
 
 /// Get NUMA affinity for all available GPUs.
 ///
-/// Queries `nvidia-smi` first, then falls back to probing PCI bus IDs via
-/// `libcuda` (`cuDeviceGetPCIBusId`) and reading `/sys/bus/pci/devices/<bdf>/numa_node`
-/// when `nvidia-smi` is unavailable or leaves any GPU with unknown NUMA affinity.
+/// Probes CUDA devices via `libcuda` (`cuDeviceGetPCIBusId` + sysfs) and
+/// `nvidia-smi` (`index,pci.bus_id` + `topo`), correlating them by normalized
+/// PCI bus ID so `CUDA_VISIBLE_DEVICES` / `PPU_VISIBLE_DEVICES` reordering
+/// cannot bind a CUDA ordinal to the wrong NUMA node.
 fn get_gpu_numa_affinity() -> Vec<(u32, NumaNode)> {
-    let primary = get_gpu_numa_affinity_from_nvidia_smi();
-    if !primary.is_empty() && primary.iter().all(|(_, node)| node.is_valid()) {
-        return primary;
-    }
-    let fallback = get_gpu_numa_affinity_from_cuda_sysfs();
-    merge_gpu_numa_affinity(primary, fallback)
+    let cuda = get_gpu_numa_affinity_from_cuda_sysfs();
+    let smi = get_gpu_numa_affinity_from_nvidia_smi();
+    merge_gpu_numa_affinity(smi, cuda)
 }
 
-fn get_gpu_numa_affinity_from_nvidia_smi() -> Vec<(u32, NumaNode)> {
+fn get_gpu_numa_affinity_from_nvidia_smi() -> Vec<ProbedGpuNuma> {
     let output = match Command::new("nvidia-smi")
-        .args(["--query-gpu=count", "--format=csv,noheader"])
+        .args(["--query-gpu=index,pci.bus_id", "--format=csv,noheader"])
         .output()
     {
         Ok(out) if out.status.success() => out,
@@ -555,17 +573,21 @@ fn get_gpu_numa_affinity_from_nvidia_smi() -> Vec<(u32, NumaNode)> {
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let count_str = stdout.lines().next().map(|s| s.trim()).unwrap_or("");
-    let count: u32 = match count_str.parse::<u32>() {
-        Ok(n) => n,
-        Err(e) => {
-            log::warn!("Failed to parse GPU count '{}': {}", count_str, e);
-            return Vec::new();
-        }
-    };
+    let entries = parse_nvidia_smi_index_and_bdf(&stdout);
+    if entries.is_empty() {
+        return Vec::new();
+    }
 
-    (0..count)
-        .map(|device_id| (device_id, get_device_numa_node(device_id)))
+    entries
+        .into_iter()
+        .map(|(device_id, pci_bus_id)| {
+            let numa_node = get_device_numa_node_with_bdf(device_id, pci_bus_id.as_deref());
+            ProbedGpuNuma {
+                device_id,
+                pci_bus_id,
+                numa_node,
+            }
+        })
         .collect()
 }
 
@@ -891,21 +913,69 @@ mod tests {
     }
 
     #[test]
-    fn merge_gpu_numa_affinity_fills_missing_and_unknown_entries() {
+    fn merge_gpu_numa_affinity_correlates_by_pci_bus_id_under_visible_device_reordering() {
+        let probed = |device_id, bdf: Option<&str>, numa_node| ProbedGpuNuma {
+            device_id,
+            pci_bus_id: bdf.map(str::to_string),
+            numa_node,
+        };
+
+        // No nvidia-smi: fall back purely to CUDA + sysfs.
         assert_eq!(
-            merge_gpu_numa_affinity(vec![], vec![(0, NumaNode(1)), (1, NumaNode(0))]),
+            merge_gpu_numa_affinity(
+                vec![],
+                vec![
+                    probed(0, Some("0000:81:00.0"), NumaNode(1)),
+                    probed(1, Some("0000:01:00.0"), NumaNode(0)),
+                ],
+            ),
             vec![(0, NumaNode(1)), (1, NumaNode(0))]
         );
+
+        // No libcuda: fall back to nvidia-smi entries.
         assert_eq!(
             merge_gpu_numa_affinity(
                 vec![
-                    (0, NumaNode(0)),
-                    (1, NumaNode::UNKNOWN),
-                    (2, NumaNode::UNKNOWN)
+                    probed(0, Some("0000:01:00.0"), NumaNode(0)),
+                    probed(1, Some("0000:81:00.0"), NumaNode(1)),
                 ],
-                vec![(0, NumaNode(1)), (1, NumaNode(1)), (2, NumaNode::UNKNOWN)],
+                vec![],
             ),
-            vec![(0, NumaNode(0)), (1, NumaNode(1)), (2, NumaNode::UNKNOWN)]
+            vec![(0, NumaNode(0)), (1, NumaNode(1))]
+        );
+
+        // CUDA_VISIBLE_DEVICES=1,0 reorders CUDA ordinals relative to nvidia-smi:
+        // CUDA ordinal 0 is physical GPU 1 (0000:81:00.0 -> NUMA1),
+        // CUDA ordinal 1 is physical GPU 0 (0000:01:00.0 -> NUMA0).
+        // Even if sysfs returned UNKNOWN for ordinal 0 and nvidia-smi returned UNKNOWN
+        // for ordinal 1, PCI BDF correlation binds each ordinal to its true NUMA node.
+        assert_eq!(
+            merge_gpu_numa_affinity(
+                vec![
+                    probed(0, Some("0000:01:00.0"), NumaNode::UNKNOWN),
+                    probed(1, Some("0000:81:00.0"), NumaNode(1)),
+                ],
+                vec![
+                    probed(0, Some("0000:81:00.0"), NumaNode::UNKNOWN),
+                    probed(1, Some("0000:01:00.0"), NumaNode(0)),
+                ],
+            ),
+            vec![(0, NumaNode(1)), (1, NumaNode(0))]
+        );
+    }
+
+    #[test]
+    fn parse_nvidia_smi_index_and_bdf_parses_csv_lines() {
+        let parsed = parse_nvidia_smi_index_and_bdf(
+            "0, 00000000:01:00.0\n1, 00000000:81:00.0\n\n2, invalid-bdf\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                (0, Some("0000:01:00.0".to_string())),
+                (1, Some("0000:81:00.0".to_string())),
+                (2, None),
+            ]
         );
     }
 

@@ -142,7 +142,8 @@ fn build_hashed_insert_entries(namespace: String, layers: Vec<RawSaveLayer>) -> 
 
 /// Compute the maximum number of `stride`-byte blocks that can be placed into
 /// one contiguous pinned allocation without exceeding a single pool shard's
-/// capacity (accounting for the offset-allocator's up-to-1/8 size-class rounding).
+/// maximum allocatable size (which already accounts for offset-allocator
+/// size-class rounding).
 pub(crate) fn max_blocks_per_contiguous_alloc(
     stride: usize,
     total_blocks: usize,
@@ -152,14 +153,10 @@ pub(crate) fn max_blocks_per_contiguous_alloc(
     if blockwise || total_blocks <= 1 || stride == 0 {
         return 1;
     }
-    // Offset-allocator rounds requests up by at most ~1/8 to the next size class,
-    // so keep each contiguous chunk within 3/4 of a shard's capacity to avoid
-    // unfulfillable single-shard allocations when the pool is sharded.
-    let usable_shard_bytes = (max_shard_bytes / 4).saturating_mul(3);
-    if usable_shard_bytes == 0 {
+    if max_shard_bytes == 0 {
         return total_blocks;
     }
-    let max_fit = usize::try_from(usable_shard_bytes / stride as u64).unwrap_or(usize::MAX);
+    let max_fit = usize::try_from(max_shard_bytes / stride as u64).unwrap_or(usize::MAX);
     max_fit.clamp(1, total_blocks)
 }
 

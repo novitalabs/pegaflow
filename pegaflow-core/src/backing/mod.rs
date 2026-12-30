@@ -37,6 +37,10 @@ pub(crate) type PrefetchResult = Vec<(BlockKey, Arc<SealedBlock>)>;
 pub(crate) type AllocateFn =
     Arc<dyn Fn(u64, Option<NumaNode>) -> Option<Arc<PinnedAllocation>> + Send + Sync>;
 
+/// Query closure returning the largest single contiguous allocation (in bytes)
+/// any shard for `numa_node` can satisfy when empty.
+pub(crate) type MaxShardBytesFn = Arc<dyn Fn(Option<NumaNode>) -> u64 + Send + Sync>;
+
 /// Batched allocator closure: `(size, count, numa)` -> `count` independent
 /// regions of `size` bytes, or `None` if the pool cannot supply all of them.
 #[cfg(feature = "rdma")]
