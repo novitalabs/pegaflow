@@ -229,8 +229,8 @@ impl LeaderChannel {
         ) {
             return first;
         }
-        // A reconnect alone cannot fence an in-flight RPC. Only a different
-        // heartbeat-validated primary can retry the chunk before the next one.
+        // Retry only across failover. The new primary deduplicates a committed
+        // attempt by session and sequence if the first reply was lost.
         let Ok(next) = tokio::time::timeout_at(deadline, self.wait()).await else {
             return first;
         };
@@ -252,20 +252,32 @@ impl LeaderChannel {
         node: &str,
         node_id: &str,
         backup: &BackupReporter,
+        shutdown: &Notify,
     ) {
         let mut changed = self.0.subscribe();
         let mut failed = 0usize;
         loop {
             let previous = self.current();
             let sent = Instant::now();
-            let result = async {
-                let active = match &previous {
-                    Some(current) => current.clone(),
-                    None => Arc::new(Active::new(
+            // Stop before the next heartbeat, never in the middle of one. A
+            // cancelled heartbeat could otherwise re-register after shutdown.
+            let connect = async {
+                match &previous {
+                    Some(current) => Ok(current.clone()),
+                    None => Active::new(
                         &discovery.resolve().await?,
                         matches!(discovery, MetaServerDiscovery::Redis { .. }),
-                    )?),
-                };
+                    )
+                    .map(Arc::new),
+                }
+            };
+            let active = tokio::select! {
+                biased;
+                _ = shutdown.notified() => return,
+                result = connect => result,
+            };
+            let result = async {
+                let active = active?;
                 let backup_candidates = backup.candidates();
                 backup
                     .state
@@ -298,12 +310,14 @@ impl LeaderChannel {
                     let due = Instant::now()
                         + Duration::from_secs((response.stale_after_secs / 2).max(1));
                     tokio::select! {
+                        _ = shutdown.notified() => return,
                         _ = changed.changed() => continue,
                         _ = sleep_until(due) => continue,
                         _ = active.probe.notified() => {},
                         _ = backup.state.refill.notified() => {},
                     }
                     tokio::select! {
+                        _ = shutdown.notified() => return,
                         _ = changed.changed() => {},
                         _ = sleep_until(sent + MIN_HEARTBEAT_INTERVAL) => {},
                     }
@@ -326,7 +340,10 @@ impl LeaderChannel {
                     }
                     let ms = 100u64 << failed.min(2);
                     failed += 1;
-                    sleep(Duration::from_millis(ms + rand::random_range(0..50))).await;
+                    tokio::select! {
+                        _ = shutdown.notified() => return,
+                        _ = sleep(Duration::from_millis(ms + rand::random_range(0..50))) => {}
+                    }
                 }
             }
         }

@@ -13,6 +13,7 @@ fn heartbeat(id: Uuid) -> Change {
 
 fn insert(id: Uuid) -> Change {
     Change::Insert {
+        sequence: 1,
         namespace: "ns".into(),
         node: "a".into(),
         node_id: id,
@@ -245,6 +246,7 @@ async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
     // An oversized single RPC forces three batches without relying on scheduling.
     let id = Uuid::new_v4();
     let large = Change::Insert {
+        sequence: 1,
         namespace: "x".repeat(BATCH_BYTES),
         node: "a".into(),
         node_id: id,
@@ -331,6 +333,7 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
     assert_eq!(uri, "http://meta:50056");
     let reply = a
         .submit(Change::Remove {
+            sequence: 2,
             node: "a".into(),
             node_id: id,
             namespace: "ns".into(),
@@ -345,6 +348,8 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
     timeout(TTL / 2, wait_for(|| b.ready() || c.ready())).await?;
     assert_ne!(b.ready(), c.ready());
     let (primary, secondary) = if b.ready() { (b, c) } else { (c, b) };
+    // A delayed insert from the previous primary cannot revive the removed hash.
+    assert_eq!(primary.submit(insert(id)).await?, Reply::default());
     let members = primary.store.query_members("ns", &[vec![1], vec![2]]);
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].0, 0);
@@ -391,6 +396,7 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         (
             &second,
             vec![Command::new(Change::Remove {
+                sequence: 2,
                 namespace: "ns".into(),
                 node: "a".into(),
                 node_id: id,

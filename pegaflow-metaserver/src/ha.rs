@@ -87,6 +87,7 @@ impl From<StoreError> for Status {
         match err {
             StoreError::UnknownNode => Status::failed_precondition("unknown node"),
             StoreError::StaleSession => Status::failed_precondition("stale node session"),
+            StoreError::SupersededWrite => Status::aborted("write superseded by a newer sequence"),
         }
     }
 }
@@ -207,6 +208,14 @@ impl Access<'_> {
 
     pub(crate) async fn submit(&self, change: Change) -> Result<Reply, Status> {
         if let Some(queue) = &self.queue {
+            if matches!(
+                change,
+                Change::Insert { sequence: 0, .. } | Change::Remove { sequence: 0, .. }
+            ) {
+                return Err(Status::invalid_argument(
+                    "HA writes require a positive sequence",
+                ));
+            }
             let (tx, rx) = oneshot::channel();
             queue.try_send((change, tx)).map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => {

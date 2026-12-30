@@ -4,7 +4,10 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dashmap::{DashMap, mapref::entry::Entry};
+use dashmap::{
+    DashMap,
+    mapref::{entry::Entry, one::Ref},
+};
 use log::{info, warn};
 use pegaflow_common::BlockKey;
 use smallvec::SmallVec;
@@ -100,6 +103,7 @@ pub struct RedundancySnapshot {
 pub enum StoreError {
     UnknownNode,
     StaleSession,
+    SupersededWrite,
 }
 
 /// Snapshot of the session that wrote this block ownership. Query compares it
@@ -120,6 +124,7 @@ type Owners = SmallVec<[OwnerRecord; 1]>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeRecord {
     node_id: Uuid,
+    last_sequence: u64,
     last_seen: Duration,
     idle_since: Option<Duration>,
 }
@@ -255,6 +260,7 @@ impl BlockHashStore {
                 info!("MetaServer node registered: node={node} node_id={node_id}");
                 entry.insert(NodeRecord {
                     node_id,
+                    last_sequence: 0,
                     last_seen: now,
                     idle_since: Some(now),
                 })
@@ -275,6 +281,7 @@ impl BlockHashStore {
                         node, record.node_id, node_id
                     );
                     record.node_id = node_id;
+                    record.last_sequence = 0;
                     record.idle_since = Some(now);
                 }
                 record.last_seen = record.last_seen.max(now);
@@ -366,7 +373,9 @@ impl BlockHashStore {
         node: &str,
         node_id: Uuid,
     ) -> Result<Vec<Vec<u8>>, StoreError> {
-        self.insert_hashes_at(namespace, hashes, node, node_id, timestamp())
+        let now = timestamp();
+        self.begin_write(node, node_id, 0, now)?;
+        self.insert_hashes_at(namespace, hashes, node, node_id, 0, now)
     }
 
     fn insert_hashes_at(
@@ -375,22 +384,16 @@ impl BlockHashStore {
         hashes: &[Vec<u8>],
         node: &str,
         node_id: Uuid,
+        sequence: u64,
         now: Duration,
     ) -> Result<Vec<Vec<u8>>, StoreError> {
-        self.touch_node_session_at(node, node_id, now)?;
         let node: Arc<str> = Arc::from(node);
         let mut reclaimable_hashes = Vec::new();
         for hash in hashes {
             let key = BlockKey::new(namespace.to_string(), hash.clone());
             // Lock blocks before nodes, and keep session validation valid through the write.
             let entry = self.blocks.entry(key);
-            let record = self
-                .nodes
-                .get(node.as_ref())
-                .ok_or(StoreError::UnknownNode)?;
-            if record.node_id != node_id {
-                return Err(StoreError::StaleSession);
-            }
+            let record = self.write_guard(&node, node_id, sequence)?;
             let mut owners = entry.or_default();
             let before = owners.len();
             if let Some(owner) = owners.iter_mut().find(|owner| owner.node == node) {
@@ -430,7 +433,8 @@ impl BlockHashStore {
         node: &str,
         node_id: Uuid,
     ) -> Result<usize, StoreError> {
-        self.remove_hashes_at(namespace, hashes, node, node_id, timestamp())
+        self.begin_write(node, node_id, 0, timestamp())?;
+        self.remove_hashes_at(namespace, hashes, node, node_id, 0)
     }
 
     fn remove_hashes_at(
@@ -439,13 +443,13 @@ impl BlockHashStore {
         hashes: &[Vec<u8>],
         node: &str,
         node_id: Uuid,
-        now: Duration,
+        sequence: u64,
     ) -> Result<usize, StoreError> {
-        self.touch_node_session_at(node, node_id, now)?;
         let mut removed = 0;
         for hash in hashes {
             let key = BlockKey::new(namespace.to_string(), hash.clone());
             if let Entry::Occupied(mut entry) = self.blocks.entry(key) {
+                let _record = self.write_guard(node, node_id, sequence)?;
                 let owners = entry.get_mut();
                 let before = owners.len();
                 let Some(index) = owners
@@ -607,12 +611,30 @@ impl BlockHashStore {
         Ok(())
     }
 
-    fn touch_node_session_at(
+    // Standalone calls can be overtaken while waiting for the block lock.
+    fn write_guard(
         &self,
         node: &str,
         node_id: Uuid,
+        sequence: u64,
+    ) -> Result<Ref<'_, Arc<str>, NodeRecord>, StoreError> {
+        let record = self.nodes.get(node).ok_or(StoreError::UnknownNode)?;
+        if record.node_id != node_id {
+            return Err(StoreError::StaleSession);
+        }
+        if record.last_sequence != sequence {
+            return Err(StoreError::SupersededWrite);
+        }
+        Ok(record)
+    }
+
+    fn begin_write(
+        &self,
+        node: &str,
+        node_id: Uuid,
+        sequence: u64,
         now: Duration,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let Some(mut record) = self.nodes.get_mut(node) else {
             warn!(
                 "MetaServer metadata write rejected unknown node: node={} node_id={}",
@@ -627,8 +649,13 @@ impl BlockHashStore {
             );
             return Err(StoreError::StaleSession);
         }
+        // Local callers can omit sequencing until the first numbered write.
+        if record.last_sequence != 0 && sequence <= record.last_sequence {
+            return Ok(false);
+        }
+        record.last_sequence = sequence;
         record.last_seen = record.last_seen.max(now);
-        Ok(())
+        Ok(true)
     }
 
     /// Owner changes and accounting share the block shard's write guard.

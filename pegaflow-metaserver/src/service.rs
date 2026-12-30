@@ -249,18 +249,18 @@ impl MetaServer for GrpcMetaService {
         };
 
         record_batch_size("insert_block_hashes", req.block_hashes.len());
-        let inserted_count = req.block_hashes.len() as u64;
-        let reclaimable_hashes = match self
+        let (inserted_count, reclaimable_hashes) = match self
             .meta
             .submit(Change::Insert {
                 namespace: req.namespace,
                 hashes: req.block_hashes,
+                sequence: req.sequence,
                 node: req.node,
                 node_id,
             })
             .await
         {
-            Ok(reply) => reply.reclaimable_hashes,
+            Ok(reply) => (reply.inserted_count as u64, reply.reclaimable_hashes),
             Err(err) => {
                 let result = Err(err);
                 record_rpc_result("insert_block_hashes", &result, start);
@@ -325,6 +325,7 @@ impl MetaServer for GrpcMetaService {
             .submit(Change::Remove {
                 namespace: req.namespace,
                 hashes: req.block_hashes,
+                sequence: req.sequence,
                 node: req.node,
                 node_id,
             })
@@ -461,6 +462,7 @@ mod tests {
             let node_id = heartbeat_node(&svc, node).await;
             let response = svc
                 .insert_block_hashes(Request::new(InsertBlockHashesRequest {
+                    sequence: 1,
                     namespace: "ns".into(),
                     block_hashes: hashes.clone(),
                     node: node.into(),
@@ -482,6 +484,7 @@ mod tests {
 
         // Insert
         svc.insert_block_hashes(Request::new(InsertBlockHashesRequest {
+            sequence: 1,
             namespace: "ns".into(),
             block_hashes: vec![vec![1, 2, 3]],
             node: "node-a".into(),
@@ -493,6 +496,7 @@ mod tests {
         // Remove with matching owner
         let resp = svc
             .remove_block_hashes(Request::new(RemoveBlockHashesRequest {
+                sequence: 2,
                 namespace: "ns".into(),
                 block_hashes: vec![vec![1, 2, 3]],
                 node: "node-a".into(),
@@ -526,6 +530,7 @@ mod tests {
         let node_a_id = heartbeat_node(&svc, "node-a").await;
 
         svc.insert_block_hashes(Request::new(InsertBlockHashesRequest {
+            sequence: 1,
             namespace: "ns".into(),
             block_hashes: vec![vec![1, 2, 3]],
             node: "node-b".into(),
@@ -537,6 +542,7 @@ mod tests {
         // Remove with non-matching owner
         let resp = svc
             .remove_block_hashes(Request::new(RemoveBlockHashesRequest {
+                sequence: 2,
                 namespace: "ns".into(),
                 block_hashes: vec![vec![1, 2, 3]],
                 node: "node-a".into(),
@@ -570,6 +576,7 @@ mod tests {
 
         let resp = svc
             .remove_block_hashes(Request::new(RemoveBlockHashesRequest {
+                sequence: 2,
                 namespace: "ns".into(),
                 block_hashes: vec![],
                 node: "node-a".into(),
@@ -612,6 +619,7 @@ mod tests {
                 has_instance: true,
             },
             Change::Insert {
+                sequence: 1,
                 node: "a".into(),
                 node_id,
                 namespace: "ns".into(),
@@ -694,6 +702,7 @@ mod tests {
 
         let err = svc
             .insert_block_hashes(Request::new(InsertBlockHashesRequest {
+                sequence: 1,
                 namespace: "ns".into(),
                 block_hashes: vec![vec![1]],
                 node: "node-a".into(),
@@ -711,6 +720,7 @@ mod tests {
         let node_id = heartbeat_node(&svc, "node-a").await;
 
         svc.insert_block_hashes(Request::new(InsertBlockHashesRequest {
+            sequence: 1,
             namespace: "ns".into(),
             block_hashes: vec![vec![1], vec![2]],
             node: "node-a".into(),
@@ -760,6 +770,7 @@ mod tests {
         let node_b_id = heartbeat_node(&svc, node_b).await;
 
         svc.insert_block_hashes(Request::new(InsertBlockHashesRequest {
+            sequence: 1,
             namespace: namespace.into(),
             block_hashes: vec![h1.clone(), h2.clone(), h3.clone(), h4.clone()],
             node: node_a.into(),
@@ -769,6 +780,7 @@ mod tests {
         .unwrap();
 
         svc.insert_block_hashes(Request::new(InsertBlockHashesRequest {
+            sequence: 1,
             namespace: namespace.into(),
             block_hashes: vec![h1.clone(), h2.clone(), h3.clone(), h5],
             node: node_b.into(),
@@ -804,6 +816,7 @@ mod tests {
         for (node, hashes) in [(node_a, vec![vec![1], vec![3]]), (me, vec![vec![4]])] {
             let node_id = heartbeat_node(&svc, node).await;
             svc.insert_block_hashes(Request::new(InsertBlockHashesRequest {
+                sequence: 1,
                 namespace: "ns".into(),
                 block_hashes: hashes,
                 node: node.into(),

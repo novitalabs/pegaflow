@@ -589,21 +589,11 @@ async fn registration_loop(
     node_id: String,
     backup: BackupReporter,
 ) {
-    let writes = async {
-        tokio::select! {
-            _ = send_batches(&mut rx, &leader, &advertise_addr, &node_id, &backup.read_cache) => return false,
-            _ = shutdown.notified() => {}
-        }
-        // Let a pending initial heartbeat establish its session before unregistering.
-        tokio::time::timeout(Duration::from_millis(750), leader.wait())
-            .await
-            .is_ok()
-    };
-    let unregister = tokio::select! {
-        _ = leader.run(discovery, &advertise_addr, &node_id, &backup) => return,
-        ready = writes => ready,
-    };
-    if unregister && let Some(active) = leader.current() {
+    tokio::select! {
+        _ = send_batches(&mut rx, &leader, &advertise_addr, &node_id, &backup.read_cache) => return,
+        _ = leader.run(discovery, &advertise_addr, &node_id, &backup, &shutdown) => {}
+    }
+    if let Some(active) = leader.current() {
         let request = UnregisterNodeRequest {
             node: advertise_addr,
             node_id,
@@ -629,6 +619,8 @@ async fn send_batches(
     node_id: &str,
     read_cache: &Weak<ReadCache>,
 ) {
+    // One sequence per session, shared by inserts and removes and reused on retry.
+    let mut sequence = 0;
     while let Some(cmd) = rx.recv().await {
         let mut net: HashMap<(String, Vec<u8>), PendingOperation> = HashMap::new();
         let mut removes: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
@@ -703,6 +695,7 @@ async fn send_batches(
         for ((namespace, apply_reclaimable_hint), registrations) in &inserts {
             for chunk in registrations.chunks(MAX_HASHES_PER_RPC) {
                 let count = chunk.len();
+                sequence += 1;
                 match leader
                     .write(deadline, |mut c| async move {
                         c.insert_block_hashes(InsertBlockHashesRequest {
@@ -710,6 +703,7 @@ async fn send_batches(
                             block_hashes: chunk.iter().map(|(hash, _)| hash.clone()).collect(),
                             node: advertise_addr.to_owned(),
                             node_id: node_id.to_owned(),
+                            sequence,
                         })
                         .await
                     })
@@ -764,6 +758,7 @@ async fn send_batches(
         for (namespace, hashes) in &removes {
             for chunk in hashes.chunks(MAX_HASHES_PER_RPC) {
                 let count = chunk.len();
+                sequence += 1;
                 match leader
                     .write(deadline, |mut c| async move {
                         c.remove_block_hashes(RemoveBlockHashesRequest {
@@ -771,6 +766,7 @@ async fn send_batches(
                             block_hashes: chunk.to_vec(),
                             node: advertise_addr.to_owned(),
                             node_id: node_id.to_owned(),
+                            sequence,
                         })
                         .await
                     })
@@ -840,6 +836,8 @@ mod tests {
         heartbeat_count: AtomicUsize,
         unavailable: AtomicBool,
         stall_next_query: AtomicBool,
+        stall_next_heartbeat: AtomicBool,
+        resume_heartbeat: Notify,
         session: Mutex<String>,
         insert_count: AtomicUsize,
         remove_count: AtomicUsize,
@@ -854,7 +852,6 @@ mod tests {
         insert_notify: Notify,
         release_insert_response: Notify,
         remove_notify: Notify,
-        unregister_notify: Notify,
     }
 
     #[derive(Clone)]
@@ -874,6 +871,13 @@ mod tests {
             *self.state.session.lock().unwrap() = request.into_inner().node_id;
             self.state.heartbeat_count.fetch_add(1, Ordering::SeqCst);
             self.state.heartbeat_notify.notify_waiters();
+            if self
+                .state
+                .stall_next_heartbeat
+                .swap(false, Ordering::SeqCst)
+            {
+                self.state.resume_heartbeat.notified().await;
+            }
             Ok(Response::new(HeartbeatNodeResponse {
                 stale_after_secs: 30,
                 ..Default::default()
@@ -885,7 +889,6 @@ mod tests {
             _request: Request<UnregisterNodeRequest>,
         ) -> Result<Response<UnregisterNodeResponse>, Status> {
             self.state.unregister_count.fetch_add(1, Ordering::SeqCst);
-            self.state.unregister_notify.notify_waiters();
             Ok(Response::new(UnregisterNodeResponse { removed_owners: 0 }))
         }
 
@@ -1045,7 +1048,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn heartbeat_loop_sends_initial_heartbeat_and_unregisters_on_shutdown() {
+    async fn shutdown_waits_for_an_in_flight_heartbeat_before_unregistering() {
         let (addr, service, shutdown_tx) = start_fake_metaserver().await;
         let client = MetaServerClient::new(
             MetaServerClientConfig::new(addr, "node-a:50055".to_string()),
@@ -1053,8 +1056,21 @@ mod tests {
         );
 
         wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 1).await;
-        client.shutdown().await;
-        wait_for_count(&service.unregister_notify, &service.unregister_count, 1).await;
+        service.stall_next_heartbeat.store(true, Ordering::SeqCst);
+        client.backup.refill.notify_one();
+        wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 2).await;
+
+        let shutdown = client.shutdown();
+        tokio::pin!(shutdown);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
+                .await
+                .is_err()
+        );
+        assert_eq!(service.unregister_count.load(Ordering::SeqCst), 0);
+        service.resume_heartbeat.notify_one();
+        shutdown.await;
+        assert_eq!(service.unregister_count.load(Ordering::SeqCst), 1);
 
         let _ = shutdown_tx.send(());
     }

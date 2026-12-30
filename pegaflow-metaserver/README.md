@@ -110,8 +110,8 @@ replica loads a baseline and replays its own log suffix and may acquire the
 three-second lease only at the log tail. The leader renews every second and
 stops serving before its local deadline. On Linux, lease and metadata clocks include
 time spent in system suspend. Route traffic to the replica with a
-successful `GET /ready`. When binding a wildcard address, set a reachable
-`--ha-advertise-addr http://meta-a:50056` per replica. Standbys return
+successful `GET /ready`. When binding a wildcard address or port zero, set a reachable
+`--ha-advertise-addr http://meta-a:50056` per replica with a nonzero port. Standbys return
 `UNAVAILABLE` on business RPCs. The Redis script sets, renews and deletes
 `pf:{lab}:leader` together with the private `pf:{lab}:lease` token.
 
@@ -144,9 +144,15 @@ address, overload and stale sessions do not trigger retries. HA discovery and
 write attempts share the drain's five-second budget. In standalone mode, the
 background sender waits for each dispatched insert or remove to finish so a
 local deadline cannot let a later update overtake it. A slow standalone write
-can delay a flush and fill the bounded queue. A lost reply can lead to a repeated
-insert refreshing its timestamp. Reclaim hints from the first attempt may be
-lost. Queue overflow and failed attempts can still drop updates. A flush
+can delay a flush and fill the bounded queue.
+
+Each session numbers insert and remove chunks in one increasing sequence,
+starting at 1. HA requires a positive sequence. A retry reuses the original
+number. The log and v1 snapshot preserve the last applied number per session.
+A duplicate or older chunk changes no owners and returns a count of zero.
+This prevents a delayed insert from undoing a newer removal. Missing numbers
+do not block later writes. Reclaim hints from a lost reply can be lost.
+Queue overflow and failed attempts can still drop updates. A flush
 waits for attempts to finish and does not guarantee delivery.
 Only the leader runs sweeps and accepts administrative writes.
 
@@ -439,6 +445,7 @@ message InsertBlockHashesRequest {
   repeated bytes block_hashes = 2;  // List of block hashes to insert (part of BlockKey)
   string node = 3;              // The pegaflow-server gRPC address that owns these blocks
   string node_id = 4;           // Server-generated session id announced by HeartbeatNode
+  uint64 sequence = 5;          // Shared by inserts and removes within node_id
 }
 ```
 
@@ -462,6 +469,7 @@ message RemoveBlockHashesRequest {
   repeated bytes block_hashes = 2;
   string node = 3;              // Only this node's ownership is removed
   string node_id = 4;           // Only matching ownership is removed
+  uint64 sequence = 5;          // Shared by inserts and removes within node_id
 }
 ```
 

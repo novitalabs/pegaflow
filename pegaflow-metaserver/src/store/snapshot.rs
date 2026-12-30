@@ -37,6 +37,7 @@ impl BlockHashStore {
             let record = (
                 node.key().as_ref(),
                 node.node_id.as_bytes(),
+                node.last_sequence,
                 node.last_seen,
                 node.idle_since,
             );
@@ -97,13 +98,14 @@ impl BlockHashStore {
         data = &data[used..];
         let mut nodes = Vec::with_capacity(count);
         for _ in 0..count {
-            let ((node, id, last_seen, idle_since), used) =
+            let ((node, id, last_sequence, last_seen, idle_since), used) =
                 borrow_decode_from_slice(data, standard())?;
             data = &data[used..];
             nodes.push((
                 node,
                 NodeRecord {
                     node_id: Uuid::from_bytes(id),
+                    last_sequence,
                     last_seen,
                     idle_since,
                 },

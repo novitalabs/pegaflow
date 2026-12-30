@@ -24,12 +24,14 @@ pub(crate) enum Change {
     Insert {
         namespace: String,
         hashes: Vec<Vec<u8>>,
+        sequence: u64,
         node: String,
         node_id: Uuid,
     },
     Remove {
         namespace: String,
         hashes: Vec<Vec<u8>>,
+        sequence: u64,
         node: String,
         node_id: Uuid,
     },
@@ -44,6 +46,7 @@ pub(crate) enum Change {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reply {
+    pub(crate) inserted_count: usize,
     pub(crate) reclaimable_hashes: Vec<Vec<u8>>,
     pub(crate) stats: SweepStats,
 }
@@ -78,20 +81,29 @@ impl BlockHashStore {
             Change::Insert {
                 namespace,
                 hashes,
+                sequence,
                 node,
                 node_id,
             } => {
+                if !self.begin_write(&node, node_id, sequence, at)? {
+                    return Ok(reply);
+                }
                 reply.reclaimable_hashes =
-                    self.insert_hashes_at(&namespace, &hashes, &node, node_id, at)?;
+                    self.insert_hashes_at(&namespace, &hashes, &node, node_id, sequence, at)?;
+                reply.inserted_count = hashes.len();
             }
             Change::Remove {
                 namespace,
                 hashes,
+                sequence,
                 node,
                 node_id,
             } => {
+                if !self.begin_write(&node, node_id, sequence, at)? {
+                    return Ok(reply);
+                }
                 reply.stats.removed_owners =
-                    self.remove_hashes_at(&namespace, &hashes, &node, node_id, at)?;
+                    self.remove_hashes_at(&namespace, &hashes, &node, node_id, sequence)?;
             }
             Change::Unregister { node, node_id } => {
                 reply.stats.removed_owners = self.unregister_node(&node, node_id)?;
@@ -168,16 +180,17 @@ mod tests {
             node_id,
             has_instance,
         };
-        let insert = |node: &str, node_id, hashes| Change::Insert {
+        let insert = |node: &str, node_id, sequence, hashes| Change::Insert {
+            sequence,
             node: node.into(),
             node_id,
             namespace: "ns".into(),
             hashes,
         };
         apply(0, heartbeat("a", a, true)).unwrap();
-        apply(0, insert("a", a, vec![vec![1], vec![2]])).unwrap();
+        apply(0, insert("a", a, 1, vec![vec![1], vec![2]])).unwrap();
         apply(30, heartbeat("b", b, true)).unwrap();
-        let reply = apply(30, insert("b", b, vec![vec![1], vec![3]])).unwrap();
+        let reply = apply(30, insert("b", b, 1, vec![vec![1], vec![3]])).unwrap();
         assert_eq!(reply.reclaimable_hashes, [vec![1]]);
         assert_eq!(
             apply(30, heartbeat("a", next, false)),
@@ -185,7 +198,7 @@ mod tests {
         );
         apply(31, heartbeat("a", next, false)).unwrap();
         assert_eq!(
-            apply(31, insert("a", a, vec![vec![1]])),
+            apply(31, insert("a", a, 1, vec![vec![1]])),
             Err(StoreError::StaleSession)
         );
 
@@ -209,17 +222,29 @@ mod tests {
             );
         }
 
+        // A retry after restoration must not refresh the owner or the session.
+        let retry = apply(32, insert("b", b, 1, vec![vec![1], vec![3]])).unwrap();
+        assert_eq!(retry, Reply::default());
+        assert_eq!(
+            live.nodes.get("b").unwrap().last_seen,
+            Duration::from_secs(30)
+        );
+
         // A new registration at the same address survives pending reconciliation.
-        apply(32, insert("a", next, vec![vec![1]])).unwrap();
+        apply(32, insert("a", next, 1, vec![vec![1]])).unwrap();
         assert_eq!(apply(32, Change::Sweep).unwrap().stats.removed_owners, 1);
         assert!(!live.reconcile_needed.load(Ordering::Acquire));
         let remove = Change::Remove {
+            sequence: 2,
             node: "b".into(),
             node_id: b,
             namespace: "ns".into(),
             hashes: vec![vec![1]],
         };
         assert_eq!(apply(33, remove).unwrap().stats.removed_owners, 1);
+        // The previous insert was delayed until after its removal committed.
+        apply(34, insert("b", b, 1, vec![vec![1], vec![3]])).unwrap();
+        assert_eq!(live.owner_count(), 2);
         let unregister = Change::Unregister {
             node: "b".into(),
             node_id: b,
@@ -237,7 +262,7 @@ mod tests {
         let cutoff = 32 + MANUAL_CLEANUP_AGE_SECS;
         assert!(stats(cutoff, Change::Cleanup).is_empty());
         assert_eq!(stats(cutoff + 1, Change::Cleanup).removed_keys, 1);
-        apply(cutoff + 2, insert("a", next, vec![vec![4]])).unwrap();
+        apply(cutoff + 2, insert("a", next, 2, vec![vec![4]])).unwrap();
         assert_eq!(stats(cutoff + 2, Change::Clear).removed_keys, 1);
         let expiry = cutoff + 2 + config.ttl.as_secs();
         assert!(stats(expiry, Change::Sweep).is_empty());

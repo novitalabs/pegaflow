@@ -476,6 +476,8 @@ message InsertBlockHashesRequest {
   string node = 3;
   // Server-generated session id announced by HeartbeatNode.
   string node_id = 4;
+  // Increasing across inserts and removes within node_id. Reuse on retry.
+  uint64 sequence = 5;
 }
 
 message InsertBlockHashesResponse {
@@ -495,6 +497,8 @@ message RemoveBlockHashesRequest {
   string node = 3;
   // Server-generated session id announced by HeartbeatNode.
   string node_id = 4;
+  // Increasing across inserts and removes within node_id. Reuse on retry.
+  uint64 sequence = 5;
 }
 
 message RemoveBlockHashesResponse {
