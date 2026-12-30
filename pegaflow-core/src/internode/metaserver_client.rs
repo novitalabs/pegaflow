@@ -621,6 +621,9 @@ async fn send_batches(
 ) {
     // One sequence per session, shared by inserts and removes and reused on retry.
     let mut sequence = 0;
+    // Both queues share one connection. Count every dropped chunk, but log
+    // only the first failure until a write succeeds again.
+    let mut report_failure = true;
     while let Some(cmd) = rx.recv().await {
         let mut net: HashMap<(String, Vec<u8>), PendingOperation> = HashMap::new();
         let mut removes: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
@@ -710,6 +713,7 @@ async fn send_batches(
                     .await
                 {
                     Ok(resp) => {
+                        report_failure = true;
                         let inner = resp.into_inner();
                         if *apply_reclaimable_hint && !inner.reclaimable_hashes.is_empty() {
                             let generations: HashMap<Vec<u8>, u64> = chunk
@@ -743,10 +747,13 @@ async fn send_batches(
                         );
                     }
                     Err(e) => {
-                        error!(
-                            "MetaServer insert_block_hashes failed (namespace={}, count={}): {e}",
-                            namespace, count
-                        );
+                        if report_failure {
+                            report_failure = false;
+                            error!(
+                                "MetaServer insert_block_hashes failed (namespace={}, count={}): {e}",
+                                namespace, count
+                            );
+                        }
                         core_metrics()
                             .metaserver_registration_failures
                             .add(count as u64, &[]);
@@ -773,6 +780,7 @@ async fn send_batches(
                     .await
                 {
                     Ok(resp) => {
+                        report_failure = true;
                         let inner = resp.into_inner();
                         debug!(
                             "Removed {} block hashes from MetaServer (namespace={}, removed={})",
@@ -780,10 +788,13 @@ async fn send_batches(
                         );
                     }
                     Err(e) => {
-                        error!(
-                            "MetaServer remove_block_hashes failed (namespace={}, count={}): {e}",
-                            namespace, count
-                        );
+                        if report_failure {
+                            report_failure = false;
+                            error!(
+                                "MetaServer remove_block_hashes failed (namespace={}, count={}): {e}",
+                                namespace, count
+                            );
+                        }
                         core_metrics()
                             .metaserver_removal_failures
                             .add(count as u64, &[]);

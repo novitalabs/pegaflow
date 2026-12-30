@@ -811,6 +811,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
+    fn parse_cli<const N: usize>(args: [&str; N]) -> Result<Cli, clap::Error> {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let matches = Cli::command()
+            .mut_arg("metaserver_redis_url", |arg| arg.env(None))
+            .try_get_matches_from(args)?;
+        Cli::from_arg_matches(&matches)
+    }
+
     #[test]
     fn parse_hll_windows_canonicalizes_labels() {
         let windows = parse_hll_windows("15m,60m,24h").unwrap();
@@ -820,7 +829,7 @@ mod tests {
 
     #[test]
     fn cli_default_metric_hll_windows_parses_without_panic() {
-        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
+        let cli = parse_cli(["pegaflow-server"]).unwrap();
 
         assert_eq!(
             parse_hll_windows(&cli.metric_hll_windows).unwrap(),
@@ -831,15 +840,15 @@ mod tests {
 
     #[test]
     fn cli_pool_shards_defaults_to_auto_and_keeps_zero_compat() {
-        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
+        let cli = parse_cli(["pegaflow-server"]).unwrap();
         assert_eq!(cli.pool_shards, None);
         assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 0);
 
-        let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "4"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--pool-shards", "4"]).unwrap();
         assert_eq!(cli.pool_shards, Some(4));
         assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 4);
 
-        let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "0"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--pool-shards", "0"]).unwrap();
         assert_eq!(cli.pool_shards, Some(0));
         assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 1);
     }
@@ -847,7 +856,7 @@ mod tests {
     #[test]
     fn cli_backup_pacing_flags() {
         // The CLI defaults are strings; keep them in step with the core defaults.
-        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
+        let cli = parse_cli(["pegaflow-server"]).unwrap();
         assert_eq!(
             cli.backup_pull_max_bytes as u64,
             pegaflow_core::DEFAULT_BACKUP_PULL_MAX_BYTES
@@ -857,18 +866,17 @@ mod tests {
             pegaflow_core::DEFAULT_BACKUP_MAX_BANDWIDTH
         );
 
-        let cli = Cli::try_parse_from(["pegaflow-server", "--backup-max-bandwidth", "0"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--backup-max-bandwidth", "0"]).unwrap();
         assert_eq!(cli.backup_max_bandwidth, 0, "0 is unlimited");
         assert!(
-            Cli::try_parse_from(["pegaflow-server", "--backup-pull-max-bytes", "0"]).is_err(),
+            parse_cli(["pegaflow-server", "--backup-pull-max-bytes", "0"]).is_err(),
             "an empty plan budget is rejected"
         );
     }
 
     #[test]
     fn cli_nics_accepts_comma_separated_values() {
-        let cli =
-            Cli::try_parse_from(["pegaflow-server", "--nics", "mlx5_0,mlx5_1,mlx5_2"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--nics", "mlx5_0,mlx5_1,mlx5_2"]).unwrap();
 
         assert_eq!(
             cli.nics.unwrap(),
@@ -882,8 +890,7 @@ mod tests {
 
     #[test]
     fn cli_nics_trims_comma_separated_values() {
-        let cli =
-            Cli::try_parse_from(["pegaflow-server", "--nics", "mlx5_0, mlx5_1, mlx5_2"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--nics", "mlx5_0, mlx5_1, mlx5_2"]).unwrap();
 
         assert_eq!(
             cli.nics.unwrap(),
@@ -897,15 +904,14 @@ mod tests {
 
     #[test]
     fn cli_nics_rejects_empty_comma_separated_values() {
-        let err = Cli::try_parse_from(["pegaflow-server", "--nics", "mlx5_0,,mlx5_1"]).unwrap_err();
+        let err = parse_cli(["pegaflow-server", "--nics", "mlx5_0,,mlx5_1"]).unwrap_err();
 
         assert!(err.to_string().contains("empty NIC name"), "{err}");
     }
 
     #[test]
     fn cli_nics_accepts_repeated_values_after_flag() {
-        let cli = Cli::try_parse_from(["pegaflow-server", "--nics", "mlx5_0", "mlx5_1", "mlx5_2"])
-            .unwrap();
+        let cli = parse_cli(["pegaflow-server", "--nics", "mlx5_0", "mlx5_1", "mlx5_2"]).unwrap();
 
         assert_eq!(
             cli.nics.unwrap(),
@@ -919,8 +925,7 @@ mod tests {
 
     #[test]
     fn cli_explicit_metric_hll_windows_parses_without_panic() {
-        let cli =
-            Cli::try_parse_from(["pegaflow-server", "--metric-hll-windows", "15m,1h,24h"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--metric-hll-windows", "15m,1h,24h"]).unwrap();
 
         assert_eq!(
             parse_hll_windows(&cli.metric_hll_windows).unwrap(),
@@ -930,8 +935,7 @@ mod tests {
 
     #[test]
     fn cli_rejects_invalid_metric_hll_windows() {
-        let err = Cli::try_parse_from(["pegaflow-server", "--metric-hll-windows", "15m,,1h"])
-            .unwrap_err();
+        let err = parse_cli(["pegaflow-server", "--metric-hll-windows", "15m,,1h"]).unwrap_err();
 
         assert!(err.to_string().contains("empty window"), "{err}");
     }
