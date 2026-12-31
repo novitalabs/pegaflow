@@ -45,6 +45,16 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
+fn parse_metaserver_addr(value: &str) -> Result<String, &'static str> {
+    let uri = value
+        .parse::<tonic::codegen::http::Uri>()
+        .map_err(|_| "invalid MetaServer URL")?;
+    if value.contains(',') || uri.scheme_str() != Some("http") || uri.host().is_none() {
+        return Err("expected a single http://host:port");
+    }
+    Ok(value.into())
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pega-engine-server",
@@ -164,10 +174,17 @@ pub struct Cli {
     #[arg(long, default_value_t = pegaflow_core::DEFAULT_RDMA_QPS_PER_PEER)]
     pub qps_per_peer: usize,
 
-    /// MetaServer address for cross-node block hash registration (e.g. http://127.0.0.1:50056).
-    /// When set, sealed block hashes are automatically registered with the MetaServer.
-    #[arg(long)]
+    /// Standalone MetaServer gRPC URL (e.g. http://meta:50056).
+    #[arg(long, conflicts_with = "metaserver_redis_url", value_parser = parse_metaserver_addr)]
     pub metaserver_addr: Option<String>,
+
+    /// Redis primary endpoint for read-only MetaServer leader discovery.
+    #[arg(long, env = "PEGAFLOW_METASERVER_REDIS_URL", hide_env_values = true)]
+    pub metaserver_redis_url: Option<String>,
+
+    /// Match --ha-cluster when multiple clusters share a Redis database.
+    #[arg(long, requires = "metaserver_redis_url", default_value = pegaflow_common::grpc::DEFAULT_METASERVER_CLUSTER)]
+    pub metaserver_cluster: String,
 
     /// MetaServer command queue depth (pending insert/remove commands, shared channel).
     #[arg(long, default_value_t = pegaflow_core::DEFAULT_METASERVER_QUEUE_DEPTH)]
@@ -194,10 +211,8 @@ pub struct Cli {
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(0..=100))]
     pub backup_reclaimable_percent: u64,
 
-    /// Decode backup: most candidate blocks one heartbeat reports. Bounds the
-    /// heartbeat size (32 bytes per sha256 hash; the 65536 maximum is 2 MiB,
-    /// under the MetaServer's 4 MiB gRPC limit) and the MetaServer snapshot
-    /// kept per prefill node.
+    /// Maximum decode backup candidates per heartbeat. The client also limits
+    /// the report to fit the MetaServer's 4 MiB gRPC message size.
     #[arg(long, default_value_t = pegaflow_core::DEFAULT_BACKUP_MAX_CANDIDATES,
           value_parser = parse_backup_max_candidates)]
     pub backup_max_candidates: usize,
@@ -576,12 +591,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
     };
 
-    let has_metaserver = cli.metaserver_addr.is_some();
+    let metaserver = match &cli.metaserver_redis_url {
+        Some(url) => Some(pegaflow_core::MetaServerDiscovery::redis(
+            url,
+            &cli.metaserver_cluster,
+        )?),
+        None => cli
+            .metaserver_addr
+            .clone()
+            .map(pegaflow_core::MetaServerDiscovery::Static),
+    };
+    let has_metaserver = metaserver.is_some();
     let has_nics = cli.nics.as_ref().is_some_and(|n| !n.is_empty());
 
     if has_metaserver != has_nics {
         log::warn!(
-            "--metaserver-addr and --nics should be set together (got metaserver={}, nics={})",
+            "MetaServer discovery and --nics should be set together (got metaserver={}, nics={})",
             has_metaserver,
             has_nics,
         );
@@ -609,7 +634,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         enable_numa_affinity: !cli.disable_numa_affinity,
         blockwise_alloc: cli.blockwise_alloc,
         transfer_lock_timeout: Duration::from_secs(cli.transfer_lock_timeout_secs),
-        metaserver_addr: cli.metaserver_addr.clone(),
+        metaserver,
         advertise_addr,
         metaserver_queue_depth: cli.metaserver_queue_depth,
         pool_shards: resolve_cli_pool_shards(cli.pool_shards),
@@ -780,6 +805,31 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
+    fn parse_cli<const N: usize>(args: [&str; N]) -> Result<Cli, clap::Error> {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let matches = Cli::command()
+            .mut_arg("metaserver_redis_url", |arg| arg.env(None))
+            .try_get_matches_from(args)?;
+        Cli::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn metaserver_redis_url_alone_selects_default_cluster() {
+        let redis = "--metaserver-redis-url=redis://localhost";
+        let cli = parse_cli(["pegaflow-server", redis]).unwrap();
+        assert_eq!(cli.metaserver_cluster, "default");
+        assert!(parse_cli(["pegaflow-server", "--metaserver-cluster=lab"]).is_err());
+        assert!(
+            parse_cli([
+                "pegaflow-server",
+                redis,
+                "--metaserver-addr=http://localhost:50056"
+            ])
+            .is_err()
+        );
+    }
+
     #[test]
     fn parse_hll_windows_canonicalizes_labels() {
         let windows = parse_hll_windows("15m,60m,24h").unwrap();
@@ -789,7 +839,7 @@ mod tests {
 
     #[test]
     fn cli_default_metric_hll_windows_parses_without_panic() {
-        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
+        let cli = parse_cli(["pegaflow-server"]).unwrap();
 
         assert_eq!(
             parse_hll_windows(&cli.metric_hll_windows).unwrap(),
@@ -800,15 +850,15 @@ mod tests {
 
     #[test]
     fn cli_pool_shards_defaults_to_auto_and_keeps_zero_compat() {
-        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
+        let cli = parse_cli(["pegaflow-server"]).unwrap();
         assert_eq!(cli.pool_shards, None);
         assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 0);
 
-        let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "4"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--pool-shards", "4"]).unwrap();
         assert_eq!(cli.pool_shards, Some(4));
         assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 4);
 
-        let cli = Cli::try_parse_from(["pegaflow-server", "--pool-shards", "0"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--pool-shards", "0"]).unwrap();
         assert_eq!(cli.pool_shards, Some(0));
         assert_eq!(resolve_cli_pool_shards(cli.pool_shards), 1);
     }
@@ -816,7 +866,7 @@ mod tests {
     #[test]
     fn cli_backup_pacing_flags() {
         // The CLI defaults are strings; keep them in step with the core defaults.
-        let cli = Cli::try_parse_from(["pegaflow-server"]).unwrap();
+        let cli = parse_cli(["pegaflow-server"]).unwrap();
         assert_eq!(
             cli.backup_pull_max_bytes as u64,
             pegaflow_core::DEFAULT_BACKUP_PULL_MAX_BYTES
@@ -826,18 +876,17 @@ mod tests {
             pegaflow_core::DEFAULT_BACKUP_MAX_BANDWIDTH
         );
 
-        let cli = Cli::try_parse_from(["pegaflow-server", "--backup-max-bandwidth", "0"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--backup-max-bandwidth", "0"]).unwrap();
         assert_eq!(cli.backup_max_bandwidth, 0, "0 is unlimited");
         assert!(
-            Cli::try_parse_from(["pegaflow-server", "--backup-pull-max-bytes", "0"]).is_err(),
+            parse_cli(["pegaflow-server", "--backup-pull-max-bytes", "0"]).is_err(),
             "an empty plan budget is rejected"
         );
     }
 
     #[test]
     fn cli_nics_accepts_comma_separated_values() {
-        let cli =
-            Cli::try_parse_from(["pegaflow-server", "--nics", "mlx5_0,mlx5_1,mlx5_2"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--nics", "mlx5_0,mlx5_1,mlx5_2"]).unwrap();
 
         assert_eq!(
             cli.nics.unwrap(),
@@ -851,8 +900,7 @@ mod tests {
 
     #[test]
     fn cli_nics_trims_comma_separated_values() {
-        let cli =
-            Cli::try_parse_from(["pegaflow-server", "--nics", "mlx5_0, mlx5_1, mlx5_2"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--nics", "mlx5_0, mlx5_1, mlx5_2"]).unwrap();
 
         assert_eq!(
             cli.nics.unwrap(),
@@ -866,15 +914,14 @@ mod tests {
 
     #[test]
     fn cli_nics_rejects_empty_comma_separated_values() {
-        let err = Cli::try_parse_from(["pegaflow-server", "--nics", "mlx5_0,,mlx5_1"]).unwrap_err();
+        let err = parse_cli(["pegaflow-server", "--nics", "mlx5_0,,mlx5_1"]).unwrap_err();
 
         assert!(err.to_string().contains("empty NIC name"), "{err}");
     }
 
     #[test]
     fn cli_nics_accepts_repeated_values_after_flag() {
-        let cli = Cli::try_parse_from(["pegaflow-server", "--nics", "mlx5_0", "mlx5_1", "mlx5_2"])
-            .unwrap();
+        let cli = parse_cli(["pegaflow-server", "--nics", "mlx5_0", "mlx5_1", "mlx5_2"]).unwrap();
 
         assert_eq!(
             cli.nics.unwrap(),
@@ -888,8 +935,7 @@ mod tests {
 
     #[test]
     fn cli_explicit_metric_hll_windows_parses_without_panic() {
-        let cli =
-            Cli::try_parse_from(["pegaflow-server", "--metric-hll-windows", "15m,1h,24h"]).unwrap();
+        let cli = parse_cli(["pegaflow-server", "--metric-hll-windows", "15m,1h,24h"]).unwrap();
 
         assert_eq!(
             parse_hll_windows(&cli.metric_hll_windows).unwrap(),
@@ -899,8 +945,7 @@ mod tests {
 
     #[test]
     fn cli_rejects_invalid_metric_hll_windows() {
-        let err = Cli::try_parse_from(["pegaflow-server", "--metric-hll-windows", "15m,,1h"])
-            .unwrap_err();
+        let err = parse_cli(["pegaflow-server", "--metric-hll-windows", "15m,,1h"]).unwrap_err();
 
         assert!(err.to_string().contains("empty window"), "{err}");
     }

@@ -5,19 +5,18 @@ use axum::{
     Json, Router,
     routing::{get, post},
 };
-use log::{info, warn};
+use log::warn;
 use prometheus::{Registry, TextEncoder};
 use serde::Serialize;
-use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
-use crate::store::{BlockHashStore, MANUAL_CLEANUP_AGE_SECS};
+use crate::ha::Metadata;
+use crate::store::Change;
 
 #[derive(Clone)]
 struct AppState {
     prometheus_registry: Registry,
-    store: Arc<BlockHashStore>,
+    meta: Metadata,
 }
 
 #[derive(Debug, Serialize)]
@@ -26,24 +25,36 @@ struct CleanupResponse {
     removed_keys: usize,
 }
 
-async fn run_cleanup(
-    store: Arc<BlockHashStore>,
-    cleanup: impl FnOnce(&BlockHashStore) -> crate::store::SweepStats + Send + 'static,
-) -> Result<Json<CleanupResponse>, StatusCode> {
-    match tokio::task::spawn_blocking(move || cleanup(&store)).await {
-        Ok(stats) => Ok(Json(CleanupResponse {
-            removed_owners: stats.removed_owners,
-            removed_keys: stats.removed_keys,
-        })),
-        Err(err) => {
-            warn!("manual cleanup worker failed: {err}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+async fn run_cleanup(meta: Metadata, change: Change) -> Result<Json<CleanupResponse>, StatusCode> {
+    let reply = meta.submit(change).await.map_err(|e| {
+        warn!("manual cleanup failed: {e}");
+        match e.code() {
+            tonic::Code::Unavailable | tonic::Code::ResourceExhausted => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
+    })?;
+    Ok(Json(CleanupResponse {
+        removed_owners: reply.stats.removed_owners,
+        removed_keys: reply.stats.removed_keys,
+    }))
+}
+
+async fn ready_handler(State(state): State<AppState>) -> StatusCode {
+    if state.meta.ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 
-async fn health_handler() -> &'static str {
-    "ok"
+async fn health_handler(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
+    state
+        .meta
+        .healthy()
+        .then_some("ok")
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -60,10 +71,7 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 async fn cleanup_expired_blocks_handler(
     State(state): State<AppState>,
 ) -> Result<Json<CleanupResponse>, StatusCode> {
-    run_cleanup(Arc::clone(&state.store), |store| {
-        store.remove_owners_older_than(std::time::Duration::from_secs(MANUAL_CLEANUP_AGE_SECS))
-    })
-    .await
+    run_cleanup(state.meta, Change::Cleanup).await
 }
 
 /// POST /admin/clear-all-blocks
@@ -74,7 +82,7 @@ async fn cleanup_expired_blocks_handler(
 async fn clear_all_blocks_handler(
     State(state): State<AppState>,
 ) -> Result<Json<CleanupResponse>, StatusCode> {
-    let response = run_cleanup(Arc::clone(&state.store), |store| store.clear_blocks()).await?;
+    let response = run_cleanup(state.meta, Change::Clear).await?;
     warn!(
         "Manual clear-all-blocks: removed keys={} owners={}",
         response.removed_keys, response.removed_owners
@@ -85,6 +93,7 @@ async fn clear_all_blocks_handler(
 fn public_app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/ready", get(ready_handler))
         .route("/metrics", get(metrics_handler))
         .route(
             "/admin/cleanup-expired-blocks",
@@ -94,43 +103,36 @@ fn public_app(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub async fn start_http_server(
-    addr: std::net::SocketAddr,
+pub(crate) fn serve(
+    listener: TcpListener,
     prometheus_registry: Registry,
-    store: Arc<BlockHashStore>,
-    shutdown: Arc<Notify>,
-) -> Result<tokio::task::JoinHandle<()>, std::io::Error> {
-    let listener = TcpListener::bind(addr).await?;
-
+    meta: Metadata,
+) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = meta.shutdown.subscribe();
     let state = AppState {
         prometheus_registry,
-        store,
+        meta,
     };
 
-    info!(
-        "Starting HTTP server on {} (/health, /metrics, /admin/cleanup-expired-blocks, /admin/clear-all-blocks)",
-        addr
-    );
-
-    let handle = tokio::spawn(async move {
+    tokio::spawn(async move {
         let result = axum::serve(listener, public_app(state))
             .with_graceful_shutdown(async move {
-                shutdown.notified().await;
+                let _ = shutdown.changed().await;
             })
             .await;
         if let Err(err) = result {
             warn!("HTTP server stopped with error: {err}");
         }
-    });
-
-    Ok(handle)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::BlockHashStore;
     use axum::body::Body;
     use axum::http::Request;
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -138,7 +140,7 @@ mod tests {
         let store = Arc::new(crate::store::tests::manual_cleanup_fixture());
         let app = public_app(AppState {
             prometheus_registry: Registry::new(),
-            store: Arc::clone(&store),
+            meta: Metadata::standalone(store.clone(), None),
         });
         for expected in [
             br#"{"removed_owners":2,"removed_keys":1}"#.as_slice(),
@@ -184,7 +186,7 @@ mod tests {
         let store = Arc::new(crate::store::tests::manual_cleanup_fixture());
         let app = public_app(AppState {
             prometheus_registry: Registry::new(),
-            store: Arc::clone(&store),
+            meta: Metadata::standalone(store.clone(), None),
         });
         let response = app
             .oneshot(
@@ -213,7 +215,7 @@ mod tests {
     async fn cleanup_route_is_available_on_public_listener() {
         let response = public_app(AppState {
             prometheus_registry: Registry::new(),
-            store: Arc::new(BlockHashStore::new()),
+            meta: Metadata::standalone(Arc::new(BlockHashStore::new()), None),
         })
         .oneshot(
             Request::builder()

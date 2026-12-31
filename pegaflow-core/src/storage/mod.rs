@@ -20,7 +20,7 @@ use crate::backing::{
 use crate::backing::{AllocateManyFn, RdmaFetchStore, RdmaTransport};
 use crate::block::{BlockKey, PrefetchStatus, SealedBlock};
 use crate::internode::MetaServerClient;
-use crate::internode::metaserver_client::MetaServerClientConfig;
+use crate::internode::metaserver_client::{MetaServerClientConfig, MetaServerDiscovery};
 use crate::metrics::{SERVED_ROLE_BACKUP_TARGET, SERVED_ROLE_SOURCE, core_metrics};
 use crate::pinned_pool::{PinnedAllocation, PinnedAllocator};
 use pegaflow_common::NumaNode;
@@ -66,10 +66,10 @@ pub struct StorageConfig {
     pub blockwise_alloc: bool,
     /// Transfer lock timeout for cross-node RDMA transfers.
     pub transfer_lock_timeout: Duration,
-    /// MetaServer address for p2p block discovery + registration (None = disabled).
-    pub metaserver_addr: Option<String>,
+    /// MetaServer discovery for p2p block discovery + registration (None = disabled).
+    pub metaserver: Option<MetaServerDiscovery>,
     /// This node's routable address (from --addr) used for MetaServer registration and as
-    /// requester_id in transfer locks. Must be set when metaserver_addr is set.
+    /// requester_id in transfer locks. Must be set when metaserver is set.
     pub advertise_addr: Option<String>,
     /// MetaServer registration queue depth.
     pub metaserver_queue_depth: usize,
@@ -106,7 +106,7 @@ impl Default for StorageConfig {
             enable_numa_affinity: true,
             blockwise_alloc: false,
             transfer_lock_timeout: Duration::from_secs(120),
-            metaserver_addr: None,
+            metaserver: None,
             advertise_addr: None,
             metaserver_queue_depth: crate::internode::DEFAULT_METASERVER_QUEUE_DEPTH,
             pool_shards: 1,
@@ -186,16 +186,16 @@ impl StorageEngine {
                 .with_backup_reclaimable_percent(config.backup_reclaimable_percent),
         );
 
-        let metaserver_client = config.metaserver_addr.as_ref().map(|addr| {
+        let metaserver_client = config.metaserver.as_ref().map(|discovery| {
             let advertise = config
                 .advertise_addr
                 .clone()
                 .unwrap_or_else(|| "127.0.0.1:50055".to_string());
             info!(
-                "MetaServer client enabled: metaserver={}, advertise={}, queue_depth={}",
-                addr, advertise, config.metaserver_queue_depth
+                "MetaServer client enabled: advertise={}, queue_depth={}",
+                advertise, config.metaserver_queue_depth
             );
-            let ms_config = MetaServerClientConfig::new(addr.clone(), advertise)
+            let ms_config = MetaServerClientConfig::new(discovery.clone(), advertise)
                 .with_queue_depth(config.metaserver_queue_depth)
                 .with_backup_max_candidates(config.backup_max_candidates);
             Arc::new(MetaServerClient::new(

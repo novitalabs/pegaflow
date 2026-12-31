@@ -43,7 +43,7 @@ use instance::GpuRegistration;
 pub use instance::{GpuContext, InstanceContext};
 pub use internode::{
     DEFAULT_BACKUP_MAX_CANDIDATES, DEFAULT_METASERVER_QUEUE_DEPTH, MetaServerClient,
-    MetaServerClientConfig, P2pTransferService,
+    MetaServerClientConfig, MetaServerDiscovery, P2pTransferService,
 };
 use layout::KVCacheLayout;
 pub use lease::QueryLeaseId;

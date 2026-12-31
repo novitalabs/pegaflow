@@ -1,13 +1,19 @@
+#[cfg(all(test, feature = "rdma", unix))]
+mod ha_stress;
+mod leader;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use self::leader::LeaderChannel;
+pub use self::leader::MetaServerDiscovery;
+#[cfg(feature = "rdma")]
+use self::leader::Rpc;
 use log::{debug, error, info, warn};
-use pegaflow_common::grpc::{GRPC_CLIENT_HTTP2_KEEPALIVE_INTERVAL, GRPC_CONNECT_TIMEOUT};
-use pegaflow_proto::proto::engine::meta_server_client::MetaServerClient as MetaServerGrpcClient;
 use pegaflow_proto::proto::engine::{
-    BackupCandidates, HeartbeatNodeRequest, HeartbeatNodeResponse, InsertBlockHashesRequest,
-    RemoveBlockHashesRequest, UnregisterNodeRequest,
+    BackupCandidates, HeartbeatNodeResponse, InsertBlockHashesRequest, RemoveBlockHashesRequest,
+    UnregisterNodeRequest,
 };
 #[cfg(feature = "rdma")]
 use pegaflow_proto::proto::engine::{
@@ -15,11 +21,10 @@ use pegaflow_proto::proto::engine::{
     QueryPrefixBlocksResponse,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::time::{Duration, Instant};
-use tonic::Code;
-use tonic::transport::{Channel, Endpoint};
+use tokio::time::Duration;
 use uuid::Uuid;
 
+use crate::block::BlockKey;
 use crate::metrics::core_metrics;
 use crate::storage::{DemotionReason, ReadCache};
 
@@ -40,6 +45,7 @@ type InsertGroups = HashMap<(String, bool), Vec<InsertRegistration>>;
 #[cfg(feature = "rdma")]
 #[derive(Debug)]
 pub(crate) enum ClientError {
+    NoLeader,
     RpcFailed(String),
 }
 
@@ -47,41 +53,19 @@ pub(crate) enum ClientError {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ClientError::NoLeader => f.write_str("no MetaServer leader"),
             ClientError::RpcFailed(msg) => write!(f, "RPC failed: {msg}"),
         }
     }
 }
 
-const INITIAL_BACKOFF_MS: u64 = 100;
-const MAX_BACKOFF_MS: u64 = 30_000;
-const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 1;
 const UNREGISTER_TIMEOUT_SECS: u64 = 3;
-/// Minimum gap between a regular heartbeat and an early backup refill report.
-const BACKUP_REFILL_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Default cap on backup candidates per heartbeat; at 32-byte hashes a full
 /// report is about 0.5 MiB.
 pub const DEFAULT_BACKUP_MAX_CANDIDATES: usize = 16_384;
 
-struct HeartbeatState {
-    node_registered: bool,
-    backoff_ms: u64,
-    period: Duration,
-    next_at: Instant,
-    last_sent_at: Instant,
-}
-
-impl HeartbeatState {
-    fn new() -> Self {
-        let now = Instant::now();
-        Self {
-            node_registered: false,
-            backoff_ms: INITIAL_BACKOFF_MS,
-            period: Duration::from_secs(MIN_HEARTBEAT_INTERVAL_SECS),
-            next_at: now,
-            last_sent_at: now,
-        }
-    }
-}
+#[cfg(feature = "rdma")]
+const QUERY_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Decode-backup state learned from heartbeats and read by the storage engine.
 #[derive(Default)]
@@ -138,7 +122,7 @@ struct BackupReporter {
 
 impl BackupReporter {
     /// Retained LRU-tail candidates grouped by namespace, oldest first.
-    fn candidates(&self) -> Vec<BackupCandidates> {
+    fn candidates(&self, node: &str, node_id: &str) -> Vec<BackupCandidates> {
         if !self.state.is_source() {
             return Vec::new();
         }
@@ -149,11 +133,39 @@ impl BackupReporter {
         if budget == 0 {
             return Vec::new();
         }
+        Self::group_candidates(
+            cache.backup_candidates(budget, self.max_candidates),
+            node,
+            node_id,
+        )
+    }
+
+    fn group_candidates(
+        candidates: impl IntoIterator<Item = (BlockKey, u64)>,
+        node: &str,
+        node_id: &str,
+    ) -> Vec<BackupCandidates> {
+        // Keep the whole heartbeat within tonic's default decode limit. For
+        // these fields a length-delimited value needs one tag and at most four
+        // length bytes. A new group also includes its namespace and a uint64.
+        const LIMIT: usize = 4 * 1024 * 1024;
+        const PREFIX: usize = 5;
+        let header = node.len() + node_id.len() + 2 * PREFIX + 2;
+        let mut remaining = LIMIT.saturating_sub(header);
         // A node serves few namespaces; a linear scan beats hashing each key.
         // `block_bytes` sums footprints here and becomes their mean below.
         let mut groups: Vec<BackupCandidates> = Vec::new();
-        for (key, bytes) in cache.backup_candidates(budget, self.max_candidates) {
-            let group = match groups.iter().position(|g| g.namespace == key.namespace) {
+        for (key, bytes) in candidates {
+            let slot = groups.iter().position(|g| g.namespace == key.namespace);
+            let mut cost = key.hash.len() + PREFIX;
+            if slot.is_none() {
+                cost += key.namespace.len() + 2 * PREFIX + 11;
+            }
+            if cost > remaining {
+                break;
+            }
+            remaining -= cost;
+            let group = match slot {
                 Some(slot) => &mut groups[slot],
                 None => {
                     groups.push(BackupCandidates {
@@ -214,16 +226,16 @@ impl BackupReporter {
 }
 
 pub struct MetaServerClientConfig {
-    pub metaserver_addr: String,
+    pub discovery: MetaServerDiscovery,
     pub advertise_addr: String,
     pub queue_depth: usize,
     pub backup_max_candidates: usize,
 }
 
 impl MetaServerClientConfig {
-    pub fn new(metaserver_addr: String, advertise_addr: String) -> Self {
+    pub fn new(discovery: impl Into<MetaServerDiscovery>, advertise_addr: String) -> Self {
         Self {
-            metaserver_addr,
+            discovery: discovery.into(),
             advertise_addr,
             queue_depth: DEFAULT_METASERVER_QUEUE_DEPTH,
             backup_max_candidates: DEFAULT_BACKUP_MAX_CANDIDATES,
@@ -279,31 +291,15 @@ enum MetaServerCommand {
     /// Barrier: acked once every insert/remove enqueued before it has been
     /// delivered to the MetaServer (or dropped after a failed attempt).
     Flush(oneshot::Sender<()>),
-    Shutdown(oneshot::Sender<()>),
-}
-
-fn metaserver_endpoint(metaserver_addr: String) -> Endpoint {
-    // keep_alive_timeout is 20s by default on both client and server side (tonic).
-    Endpoint::from_shared(metaserver_addr)
-        .expect("valid metaserver_addr URI")
-        .connect_timeout(GRPC_CONNECT_TIMEOUT)
-        .http2_keep_alive_interval(GRPC_CLIENT_HTTP2_KEEPALIVE_INTERVAL)
-        .keep_alive_while_idle(true)
-}
-
-async fn connect_metaserver_client(
-    endpoint: &Endpoint,
-) -> Result<MetaServerGrpcClient<Channel>, tonic::transport::Error> {
-    endpoint.connect().await.map(MetaServerGrpcClient::new)
 }
 
 /// Unified MetaServer client handling both insert (fire-and-forget) and query (direct RPC).
 pub struct MetaServerClient {
     /// Fire-and-forget command channel for insert/remove operations.
     command_tx: mpsc::Sender<MetaServerCommand>,
-    /// Lazy-connect query client
+    stop: Arc<Notify>,
     #[cfg(feature = "rdma")]
-    query_client: MetaServerGrpcClient<Channel>,
+    leader: LeaderChannel,
     #[cfg(feature = "rdma")]
     advertise_addr: String,
     /// Session id announced by heartbeats; fixed for this client's lifetime.
@@ -317,15 +313,17 @@ impl MetaServerClient {
     ///
     /// Must be called from within a tokio runtime context.
     pub(crate) fn new(config: MetaServerClientConfig, read_cache: Weak<ReadCache>) -> Self {
-        let endpoint = metaserver_endpoint(config.metaserver_addr.clone());
+        let leader = LeaderChannel::new();
         let (command_tx, rx) = mpsc::channel(config.queue_depth);
         let node_id = Uuid::new_v4().to_string();
         let backup = Arc::new(BackupState::default());
 
+        let stop = Arc::new(Notify::new());
         tokio::spawn(registration_loop(
             rx,
-            config.metaserver_addr.clone(),
-            endpoint.clone(),
+            stop.clone(),
+            config.discovery,
+            leader.clone(),
             config.advertise_addr.clone(),
             node_id.clone(),
             BackupReporter {
@@ -335,16 +333,9 @@ impl MetaServerClient {
             },
         ));
 
-        // Lazy-connect query client: connects on first RPC, not here
-        #[cfg(feature = "rdma")]
-        let query_client = {
-            let channel = endpoint.connect_lazy();
-            MetaServerGrpcClient::new(channel)
-        };
-
         info!(
-            "MetaServer client started (queue_depth={}, addr={})",
-            config.queue_depth, config.metaserver_addr
+            "MetaServer client started (queue_depth={})",
+            config.queue_depth
         );
 
         #[cfg(not(feature = "rdma"))]
@@ -352,8 +343,9 @@ impl MetaServerClient {
 
         Self {
             command_tx,
+            stop,
             #[cfg(feature = "rdma")]
-            query_client,
+            leader,
             #[cfg(feature = "rdma")]
             advertise_addr: config.advertise_addr,
             #[cfg(feature = "rdma")]
@@ -403,9 +395,13 @@ impl MetaServerClient {
             node_id: self.node_id.clone(),
             max_bytes,
         };
-        self.query_client
-            .clone()
-            .pull_backup_plan(request)
+        let active = self.leader.current().ok_or(ClientError::NoLeader)?;
+        self.leader
+            .call(
+                &active,
+                Rpc::Read(Duration::from_millis(100)),
+                active.client.clone().pull_backup_plan(request),
+            )
             .await
             .map(tonic::Response::into_inner)
             .map_err(|e| ClientError::RpcFailed(format!("MetaServer pull_backup_plan failed: {e}")))
@@ -543,18 +539,12 @@ impl MetaServerClient {
 
     /// Best-effort graceful unregister of this server's MetaServer node session.
     pub async fn shutdown(&self) {
-        let (done_tx, done_rx) = oneshot::channel();
-        let shutdown_timeout = tokio::time::Duration::from_secs(UNREGISTER_TIMEOUT_SECS + 1);
-        match tokio::time::timeout(
-            shutdown_timeout,
-            self.command_tx.send(MetaServerCommand::Shutdown(done_tx)),
+        self.stop.notify_one();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(UNREGISTER_TIMEOUT_SECS + 1),
+            self.command_tx.closed(),
         )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => return,
-        }
-        let _ = tokio::time::timeout(shutdown_timeout, done_rx).await;
+        .await;
     }
 
     /// Barrier: resolves once every registration enqueued before this call has
@@ -587,17 +577,24 @@ impl MetaServerClient {
         exclude_node: &str,
         members: bool,
     ) -> Result<QueryPrefixBlocksResponse, ClientError> {
+        // Discovery runs on the heartbeat task. An optional cache lookup never waits for it.
+        let Some(active) = self.leader.current() else {
+            core_metrics().metaserver_queries_without_leader.add(1, &[]);
+            return Err(ClientError::NoLeader);
+        };
         let request = QueryPrefixBlocksRequest {
             namespace: namespace.to_string(),
             block_hashes: hashes.to_vec(),
             exclude_node: exclude_node.to_string(),
             members,
         };
-
         let resp = self
-            .query_client
-            .clone()
-            .query_prefix_blocks(request)
+            .leader
+            .call(
+                &active,
+                Rpc::Read(QUERY_TIMEOUT),
+                active.client.clone().query_prefix_blocks(request),
+            )
             .await
             .map_err(|e| ClientError::RpcFailed(format!("MetaServer query failed: {e}")))?
             .into_inner();
@@ -616,70 +613,42 @@ impl MetaServerClient {
 
 async fn registration_loop(
     mut rx: mpsc::Receiver<MetaServerCommand>,
-    metaserver_addr: String,
-    endpoint: Endpoint,
+    shutdown: Arc<Notify>,
+    discovery: MetaServerDiscovery,
+    leader: LeaderChannel,
     advertise_addr: String,
     node_id: String,
     backup: BackupReporter,
 ) {
-    let mut client: Option<MetaServerGrpcClient<Channel>> = None;
-    let mut heartbeat = HeartbeatState::new();
-    let read_cache = backup.read_cache.clone();
-    let refill_state = Arc::clone(&backup.state);
-
-    loop {
-        let heartbeat_sleep = tokio::time::sleep_until(heartbeat.next_at);
-        tokio::pin!(heartbeat_sleep);
-        let cmd = tokio::select! {
-            cmd = rx.recv() => match cmd {
-                Some(cmd) => cmd,
-                None => break,
-            },
-            _ = refill_state.refill.notified() => {
-                // Pull the next heartbeat forward, never closer than 1s to the
-                // previous one; a backoff after a failure is left alone.
-                if heartbeat.node_registered && heartbeat.backoff_ms == INITIAL_BACKOFF_MS {
-                    let earliest = (heartbeat.last_sent_at + BACKUP_REFILL_MIN_INTERVAL)
-                        .max(Instant::now());
-                    heartbeat.next_at = heartbeat.next_at.min(earliest);
-                }
-                continue;
-            }
-            _ = &mut heartbeat_sleep => {
-                match send_heartbeat(
-                    &mut client,
-                    &mut heartbeat,
-                    &metaserver_addr,
-                    &endpoint,
-                    &advertise_addr,
-                    &node_id,
-                    &backup,
-                ).await {
-                    Ok(next_period) => {
-                        heartbeat.period = next_period;
-                        heartbeat.next_at = Instant::now() + heartbeat.period;
-                    }
-                    Err(retry_after) => {
-                        heartbeat.next_at = Instant::now() + retry_after;
-                    }
-                }
-                continue;
-            }
+    let last_heartbeat = tokio::select! {
+        _ = send_batches(&mut rx, &leader, &advertise_addr, &node_id, &backup.read_cache) => return,
+        last = leader.run(&discovery, &advertise_addr, &node_id, &backup, &shutdown) => last,
+    };
+    if let Some(active) = last_heartbeat {
+        let request = UnregisterNodeRequest {
+            node: advertise_addr,
+            node_id,
         };
-
-        if let MetaServerCommand::Shutdown(done) = cmd {
-            unregister_current_session(
-                &mut client,
-                &metaserver_addr,
-                &endpoint,
-                &advertise_addr,
-                &node_id,
-            )
-            .await;
-            let _ = done.send(());
-            break;
+        if let Err(e) = discovery.unregister(&active, request).await {
+            warn!("MetaServer unregister failed: {e}");
+            core_metrics().metaserver_unregister_failures.add(1, &[]);
         }
+    }
+}
 
+async fn send_batches(
+    rx: &mut mpsc::Receiver<MetaServerCommand>,
+    leader: &LeaderChannel,
+    advertise_addr: &str,
+    node_id: &str,
+    read_cache: &Weak<ReadCache>,
+) {
+    // One sequence per session, shared by inserts and removes and reused on retry.
+    let mut sequence = 0;
+    // Both queues share one connection. Count every dropped chunk, but log
+    // only the first failure until a write succeeds again.
+    let mut report_failure = true;
+    while let Some(cmd) = rx.recv().await {
         let mut net: HashMap<(String, Vec<u8>), PendingOperation> = HashMap::new();
         let mut removes: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
         // Flush barriers drained in this batch; acked after the sends below, so
@@ -689,7 +658,10 @@ async fn registration_loop(
         // Drain all pending commands with per-hash last-write-wins semantics.
         // The final insert origin and resident generation must survive batching;
         // grouping by reclaim-hint policy before netting loses that ordering.
-        for cmd in std::iter::once(cmd).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+        let pending = rx.len();
+        for cmd in
+            std::iter::once(cmd).chain(std::iter::from_fn(|| rx.try_recv().ok()).take(pending))
+        {
             match cmd {
                 MetaServerCommand::Insert {
                     batch,
@@ -724,19 +696,6 @@ async fn registration_loop(
                 MetaServerCommand::Flush(done) => {
                     flush_acks.push(done);
                 }
-                MetaServerCommand::Shutdown(done) => {
-                    unregister_current_session(
-                        &mut client,
-                        &metaserver_addr,
-                        &endpoint,
-                        &advertise_addr,
-                        &node_id,
-                    )
-                    .await;
-                    let _ = done.send(());
-                    info!("MetaServer registration loop shutting down");
-                    return;
-                }
             }
         }
 
@@ -758,53 +717,27 @@ async fn registration_loop(
             }
         }
 
-        let insert_total: usize = inserts.values().map(|v| v.len()).sum();
-        let remove_total: usize = removes.values().map(|v| v.len()).sum();
-        if ensure_heartbeat_registered(
-            &mut client,
-            &metaserver_addr,
-            &endpoint,
-            &advertise_addr,
-            &node_id,
-            &mut heartbeat,
-            &backup,
-        )
-        .await
-        .is_err()
-        {
-            core_metrics()
-                .metaserver_registration_failures
-                .add(insert_total as u64, &[]);
-            core_metrics()
-                .metaserver_removal_failures
-                .add(remove_total as u64, &[]);
-            // The batched hashes are dropped, not retried: the barrier's
-            // "delivered or dropped" contract is met, so ack the flushes.
-            ack_flushes(flush_acks);
-            continue;
-        }
-
-        let c = client.as_mut().expect("client is Some after lazy-connect");
-
-        // Process inserts
-        let insert_namespaces: Vec<_> = inserts.into_iter().collect();
-        let mut insert_failed_at: Option<(usize, usize)> = None;
-
-        'insert: for (i, ((namespace, apply_reclaimable_hint), registrations)) in
-            insert_namespaces.iter().enumerate()
-        {
-            for (chunk_idx, chunk) in registrations.chunks(MAX_HASHES_PER_RPC).enumerate() {
+        // Keep a failover retry ahead of later operations on the same hash.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for ((namespace, apply_reclaimable_hint), registrations) in &inserts {
+            for chunk in registrations.chunks(MAX_HASHES_PER_RPC) {
                 let count = chunk.len();
-                let hashes: Vec<Vec<u8>> = chunk.iter().map(|(hash, _)| hash.clone()).collect();
-                let request = InsertBlockHashesRequest {
-                    namespace: namespace.clone(),
-                    block_hashes: hashes,
-                    node: advertise_addr.clone(),
-                    node_id: node_id.clone(),
-                };
-
-                match c.insert_block_hashes(request).await {
+                sequence += 1;
+                match leader
+                    .write(deadline, |mut c| async move {
+                        c.insert_block_hashes(InsertBlockHashesRequest {
+                            namespace: namespace.clone(),
+                            block_hashes: chunk.iter().map(|(hash, _)| hash.clone()).collect(),
+                            node: advertise_addr.to_owned(),
+                            node_id: node_id.to_owned(),
+                            sequence,
+                        })
+                        .await
+                    })
+                    .await
+                {
                     Ok(resp) => {
+                        report_failure = true;
                         let inner = resp.into_inner();
                         if *apply_reclaimable_hint && !inner.reclaimable_hashes.is_empty() {
                             let generations: HashMap<Vec<u8>, u64> = chunk
@@ -838,57 +771,40 @@ async fn registration_loop(
                         );
                     }
                     Err(e) => {
-                        error!(
-                            "MetaServer insert_block_hashes failed (namespace={}, count={}): {e}",
-                            namespace, count
-                        );
-                        if e.code() == Code::FailedPrecondition {
-                            warn!(
-                                "MetaServer insert rejected current session; resetting node registration: node={} node_id={}",
-                                advertise_addr, node_id
+                        if report_failure {
+                            report_failure = false;
+                            error!(
+                                "MetaServer insert_block_hashes failed (namespace={}, count={}): {e}",
+                                namespace, count
                             );
-                            core_metrics().metaserver_session_resets.add(1, &[]);
-                            heartbeat.node_registered = false;
                         }
-                        insert_failed_at = Some((i, chunk_idx * MAX_HASHES_PER_RPC));
-                        break 'insert;
+                        core_metrics()
+                            .metaserver_registration_failures
+                            .add(count as u64, &[]);
                     }
                 }
             }
         }
 
-        if let Some((idx, offset)) = insert_failed_at {
-            let dropped = unsent_after_failure(&insert_namespaces, idx, offset);
-            core_metrics()
-                .metaserver_registration_failures
-                .add(dropped as u64, &[]);
-            let remove_total: usize = removes.values().map(|v| v.len()).sum();
-            if remove_total > 0 {
-                core_metrics()
-                    .metaserver_removal_failures
-                    .add(remove_total as u64, &[]);
-            }
-            client = None;
-            ack_flushes(flush_acks);
-            continue;
-        }
-
-        // Process removes
-        let remove_namespaces: Vec<(String, Vec<Vec<u8>>)> = removes.into_iter().collect();
-        let mut remove_failed_at: Option<(usize, usize)> = None;
-
-        'remove: for (i, (namespace, hashes)) in remove_namespaces.iter().enumerate() {
-            for (chunk_idx, chunk) in hashes.chunks(MAX_HASHES_PER_RPC).enumerate() {
+        for (namespace, hashes) in &removes {
+            for chunk in hashes.chunks(MAX_HASHES_PER_RPC) {
                 let count = chunk.len();
-                let request = RemoveBlockHashesRequest {
-                    namespace: namespace.clone(),
-                    block_hashes: chunk.to_vec(),
-                    node: advertise_addr.clone(),
-                    node_id: node_id.clone(),
-                };
-
-                match c.remove_block_hashes(request).await {
+                sequence += 1;
+                match leader
+                    .write(deadline, |mut c| async move {
+                        c.remove_block_hashes(RemoveBlockHashesRequest {
+                            namespace: namespace.clone(),
+                            block_hashes: chunk.to_vec(),
+                            node: advertise_addr.to_owned(),
+                            node_id: node_id.to_owned(),
+                            sequence,
+                        })
+                        .await
+                    })
+                    .await
+                {
                     Ok(resp) => {
+                        report_failure = true;
                         let inner = resp.into_inner();
                         debug!(
                             "Removed {} block hashes from MetaServer (namespace={}, removed={})",
@@ -896,58 +812,24 @@ async fn registration_loop(
                         );
                     }
                     Err(e) => {
-                        error!(
-                            "MetaServer remove_block_hashes failed (namespace={}, count={}): {e}",
-                            namespace, count
-                        );
-                        if e.code() == Code::FailedPrecondition {
-                            warn!(
-                                "MetaServer remove rejected current session; resetting node registration: node={} node_id={}",
-                                advertise_addr, node_id
+                        if report_failure {
+                            report_failure = false;
+                            error!(
+                                "MetaServer remove_block_hashes failed (namespace={}, count={}): {e}",
+                                namespace, count
                             );
-                            core_metrics().metaserver_session_resets.add(1, &[]);
-                            heartbeat.node_registered = false;
                         }
-                        remove_failed_at = Some((i, chunk_idx * MAX_HASHES_PER_RPC));
-                        break 'remove;
+                        core_metrics()
+                            .metaserver_removal_failures
+                            .add(count as u64, &[]);
                     }
                 }
             }
         }
-
-        if let Some((idx, offset)) = remove_failed_at {
-            let dropped = unsent_after_failure(&remove_namespaces, idx, offset);
-            core_metrics()
-                .metaserver_removal_failures
-                .add(dropped as u64, &[]);
-            client = None;
+        for done in flush_acks {
+            let _ = done.send(());
         }
-        ack_flushes(flush_acks);
     }
-
-    info!("MetaServer registration loop shutting down");
-}
-
-fn ack_flushes(acks: Vec<oneshot::Sender<()>>) {
-    for done in acks {
-        let _ = done.send(());
-    }
-}
-
-/// Hashes that did not reach the MetaServer after a chunked send failed at
-/// `failed_offset` within namespace `failed_idx`: the unsent tail of that
-/// namespace (earlier chunks already landed) plus every later namespace.
-fn unsent_after_failure<K, V>(
-    namespaces: &[(K, Vec<V>)],
-    failed_idx: usize,
-    failed_offset: usize,
-) -> usize {
-    let unsent_in_ns = namespaces[failed_idx].1.len().saturating_sub(failed_offset);
-    let later: usize = namespaces[failed_idx + 1..]
-        .iter()
-        .map(|(_, h)| h.len())
-        .sum();
-    unsent_in_ns + later
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -959,189 +841,11 @@ enum PendingOperation {
     Remove,
 }
 
-async fn ensure_heartbeat_registered(
-    client: &mut Option<MetaServerGrpcClient<Channel>>,
-    metaserver_addr: &str,
-    endpoint: &Endpoint,
-    advertise_addr: &str,
-    node_id: &str,
-    heartbeat: &mut HeartbeatState,
-    backup: &BackupReporter,
-) -> Result<(), ()> {
-    if heartbeat.node_registered && client.is_some() {
-        return Ok(());
-    }
-
-    if Instant::now() < heartbeat.next_at {
-        return Err(());
-    }
-
-    match send_heartbeat(
-        client,
-        heartbeat,
-        metaserver_addr,
-        endpoint,
-        advertise_addr,
-        node_id,
-        backup,
-    )
-    .await
-    {
-        Ok(next_period) => {
-            heartbeat.period = next_period;
-            heartbeat.next_at = Instant::now() + next_period;
-            Ok(())
-        }
-        Err(retry_after) => {
-            heartbeat.next_at = Instant::now() + retry_after;
-            Err(())
-        }
-    }
-}
-
-async fn send_heartbeat(
-    client: &mut Option<MetaServerGrpcClient<Channel>>,
-    heartbeat: &mut HeartbeatState,
-    metaserver_addr: &str,
-    endpoint: &Endpoint,
-    advertise_addr: &str,
-    node_id: &str,
-    backup: &BackupReporter,
-) -> Result<Duration, Duration> {
-    if client.is_none() {
-        match connect_metaserver_client(endpoint).await {
-            Ok(c) => {
-                info!("Connected to MetaServer at {}", metaserver_addr);
-                *client = Some(c);
-                heartbeat.backoff_ms = INITIAL_BACKOFF_MS;
-            }
-            Err(e) => {
-                error!("Failed to connect to MetaServer: {e}");
-                core_metrics().metaserver_heartbeat_failures.add(1, &[]);
-                return Err(heartbeat.advance_backoff());
-            }
-        }
-    }
-
-    let c = client.as_mut().expect("client is connected");
-    heartbeat.last_sent_at = Instant::now();
-    let backup_candidates = backup.candidates();
-    // Demotions from here on count as progress on this report.
-    backup.state.start_report(
-        backup_candidates
-            .iter()
-            .map(|group| group.block_hashes.len())
-            .sum(),
-    );
-    match c
-        .heartbeat_node(HeartbeatNodeRequest {
-            node: advertise_addr.to_string(),
-            node_id: node_id.to_string(),
-            has_instance: backup.state.has_instance.load(Ordering::Relaxed),
-            backup_candidates,
-        })
-        .await
-    {
-        Ok(resp) => {
-            let resp = resp.into_inner();
-            backup.apply(&resp);
-            let heartbeat_period = heartbeat_period_from_stale_after(resp.stale_after_secs);
-            if !heartbeat.node_registered {
-                info!(
-                    "MetaServer heartbeat established: node={advertise_addr} node_id={node_id} next_in={:?}",
-                    heartbeat_period
-                );
-            } else {
-                debug!(
-                    "Heartbeat accepted by MetaServer: node={advertise_addr} node_id={node_id} next_in={:?}",
-                    heartbeat_period
-                );
-            }
-            heartbeat.node_registered = true;
-            heartbeat.backoff_ms = INITIAL_BACKOFF_MS;
-            Ok(heartbeat_period)
-        }
-        Err(e) => {
-            warn!("MetaServer heartbeat failed: {e}");
-            core_metrics().metaserver_heartbeat_failures.add(1, &[]);
-            if e.code() == Code::FailedPrecondition {
-                warn!(
-                    "MetaServer heartbeat rejected current session; resetting node registration: node={advertise_addr} node_id={node_id}"
-                );
-                core_metrics().metaserver_session_resets.add(1, &[]);
-                heartbeat.node_registered = false;
-            }
-            *client = None;
-            Err(heartbeat.advance_backoff())
-        }
-    }
-}
-
-fn heartbeat_period_from_stale_after(stale_after_secs: u64) -> Duration {
-    Duration::from_secs((stale_after_secs / 2).max(MIN_HEARTBEAT_INTERVAL_SECS))
-}
-
-impl HeartbeatState {
-    fn advance_backoff(&mut self) -> Duration {
-        let delay = Duration::from_millis(self.backoff_ms);
-        self.backoff_ms = (self.backoff_ms * 2).min(MAX_BACKOFF_MS);
-        delay
-    }
-}
-
-async fn unregister_current_session(
-    client: &mut Option<MetaServerGrpcClient<Channel>>,
-    metaserver_addr: &str,
-    endpoint: &Endpoint,
-    advertise_addr: &str,
-    node_id: &str,
-) {
-    if client.is_none() {
-        match connect_metaserver_client(endpoint).await {
-            Ok(c) => *client = Some(c),
-            Err(e) => {
-                warn!("Failed to connect to MetaServer for unregister at {metaserver_addr}: {e}");
-                core_metrics().metaserver_unregister_failures.add(1, &[]);
-                return;
-            }
-        }
-    }
-
-    let Some(c) = client.as_mut() else {
-        return;
-    };
-    let request = UnregisterNodeRequest {
-        node: advertise_addr.to_string(),
-        node_id: node_id.to_string(),
-    };
-    match tokio::time::timeout(
-        tokio::time::Duration::from_secs(UNREGISTER_TIMEOUT_SECS),
-        c.unregister_node(request),
-    )
-    .await
-    {
-        Ok(Ok(resp)) => {
-            debug!(
-                "Unregistered MetaServer node session: node={} removed_owners={}",
-                advertise_addr,
-                resp.into_inner().removed_owners
-            );
-        }
-        Ok(Err(e)) => {
-            warn!("MetaServer unregister_node failed: {e}");
-            core_metrics().metaserver_unregister_failures.add(1, &[]);
-        }
-        Err(_) => {
-            warn!("MetaServer unregister_node timed out");
-            core_metrics().metaserver_unregister_failures.add(1, &[]);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::{BlockKey, SealedBlock};
+    use crate::block::SealedBlock;
+    use pegaflow_proto::proto::engine::HeartbeatNodeRequest;
     use pegaflow_proto::proto::engine::meta_server_server::{MetaServer, MetaServerServer};
     use pegaflow_proto::proto::engine::{
         HeartbeatNodeResponse, InsertBlockHashesResponse, PullBackupPlanRequest,
@@ -1165,6 +869,12 @@ mod tests {
     #[derive(Default)]
     struct FakeMetaServerState {
         heartbeat_count: AtomicUsize,
+        heartbeat_reports: Mutex<Vec<bool>>,
+        unavailable: AtomicBool,
+        stall_next_query: AtomicBool,
+        stall_next_heartbeat: AtomicBool,
+        resume_heartbeat: Notify,
+        session: Mutex<String>,
         insert_count: AtomicUsize,
         remove_count: AtomicUsize,
         unregister_count: AtomicUsize,
@@ -1178,7 +888,6 @@ mod tests {
         insert_notify: Notify,
         release_insert_response: Notify,
         remove_notify: Notify,
-        unregister_notify: Notify,
     }
 
     #[derive(Clone)]
@@ -1190,12 +899,29 @@ mod tests {
     impl MetaServer for FakeMetaServer {
         async fn heartbeat_node(
             &self,
-            _request: Request<HeartbeatNodeRequest>,
+            request: Request<HeartbeatNodeRequest>,
         ) -> Result<Response<HeartbeatNodeResponse>, Status> {
+            if self.state.unavailable.load(Ordering::SeqCst) {
+                return Err(Status::unavailable("standby"));
+            }
+            let request = request.into_inner();
+            self.state
+                .heartbeat_reports
+                .lock()
+                .unwrap()
+                .push(!request.backup_candidates.is_empty());
+            *self.state.session.lock().unwrap() = request.node_id;
             self.state.heartbeat_count.fetch_add(1, Ordering::SeqCst);
             self.state.heartbeat_notify.notify_waiters();
+            if self
+                .state
+                .stall_next_heartbeat
+                .swap(false, Ordering::SeqCst)
+            {
+                self.state.resume_heartbeat.notified().await;
+            }
             Ok(Response::new(HeartbeatNodeResponse {
-                stale_after_secs: 2,
+                stale_after_secs: 30,
                 ..Default::default()
             }))
         }
@@ -1205,7 +931,6 @@ mod tests {
             _request: Request<UnregisterNodeRequest>,
         ) -> Result<Response<UnregisterNodeResponse>, Status> {
             self.state.unregister_count.fetch_add(1, Ordering::SeqCst);
-            self.state.unregister_notify.notify_waiters();
             Ok(Response::new(UnregisterNodeResponse { removed_owners: 0 }))
         }
 
@@ -1280,6 +1005,12 @@ mod tests {
             &self,
             request: Request<QueryPrefixBlocksRequest>,
         ) -> Result<Response<QueryPrefixBlocksResponse>, Status> {
+            if self.state.unavailable.load(Ordering::SeqCst) {
+                return Err(Status::unavailable("standby"));
+            }
+            if self.state.stall_next_query.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             self.state
                 .query_requests
                 .lock()
@@ -1358,19 +1089,209 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rdma")]
     #[tokio::test]
-    async fn heartbeat_loop_sends_initial_heartbeat_and_unregisters_on_shutdown() {
+    async fn discovery_recovers_without_repeating_a_stalled_backup_report() {
+        let (addr, service, _stop) = start_fake_metaserver().await;
+        let cache = Arc::new(ReadCache::new(1 << 20, false, None));
+        for i in 0..2 {
+            cache.insert_retained_for_test(
+                BlockKey::new("ns".into(), vec![i]),
+                Arc::new(SealedBlock::from_slots(Vec::new())),
+            );
+        }
+        cache.remove_lru_batch_for_test(1);
+        let client = MetaServerClient::new(
+            MetaServerClientConfig::new(addr, "node-a".into()),
+            Arc::downgrade(&cache),
+        );
+        client.leader.wait().await;
+        client.set_has_instance(true);
+        client.backup.enabled.store(true, Ordering::Relaxed);
+        service.stall_next_heartbeat.store(true, Ordering::SeqCst);
+        client.request_backup_report();
+        wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 3).await;
+        assert_eq!(
+            *service.heartbeat_reports.lock().unwrap(),
+            [false, true, false]
+        );
+        client.leader.wait().await;
+        client
+            .query_plan("ns", &[vec![1]], "node-a", false)
+            .await
+            .unwrap();
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_backup_report_still_delivers_the_heartbeat() {
+        let (addr, service, _stop) = start_fake_metaserver().await;
+        let node = "node-a:50055".to_owned();
+        let node_id = Uuid::new_v4().to_string();
+        let candidates =
+            (0..65_536).map(|i| (BlockKey::new(format!("ns-{}", i % 2), vec![1; 64]), 1024));
+        let groups = BackupReporter::group_candidates(candidates, &node, &node_id);
+        let count: usize = groups.iter().map(|g| g.block_hashes.len()).sum();
+        assert!((60_000..65_536).contains(&count));
+        assert!(groups.iter().all(|g| g.block_bytes == 1024));
+        pegaflow_proto::proto::engine::meta_server_client::MetaServerClient::connect(addr)
+            .await
+            .unwrap()
+            .heartbeat_node(HeartbeatNodeRequest {
+                node,
+                node_id,
+                has_instance: true,
+                backup_candidates: groups,
+            })
+            .await
+            .unwrap();
+        assert_eq!(service.heartbeat_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_unregisters_after_the_last_heartbeat_even_if_the_reply_is_lost() {
+        for lost_reply in [false, true] {
+            let (addr, service, shutdown_tx) = start_fake_metaserver().await;
+            let client = MetaServerClient::new(
+                MetaServerClientConfig::new(addr, "node-a:50055".to_string()),
+                Weak::new(),
+            );
+
+            wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 1).await;
+            service.stall_next_heartbeat.store(true, Ordering::SeqCst);
+            client.backup.refill.notify_one();
+            wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 2).await;
+
+            let shutdown = client.shutdown();
+            tokio::pin!(shutdown);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(service.unregister_count.load(Ordering::SeqCst), 0);
+            if !lost_reply {
+                service.resume_heartbeat.notify_one();
+            }
+            shutdown.await;
+            assert_eq!(service.unregister_count.load(Ordering::SeqCst), 1);
+
+            let _ = shutdown_tx.send(());
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn standalone_flush_does_not_wait_for_an_election_during_an_outage() {
         let (addr, service, shutdown_tx) = start_fake_metaserver().await;
+        service.unavailable.store(true, Ordering::SeqCst);
         let client = MetaServerClient::new(
             MetaServerClientConfig::new(addr, "node-a:50055".to_string()),
             Weak::new(),
         );
-
-        wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 1).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for i in 0..2 {
+                client.try_register_namespace("ns".into(), vec![vec![i]]);
+                client.flush().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.insert_count.load(Ordering::SeqCst), 0);
+        service.unavailable.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), client.leader.wait())
+            .await
+            .unwrap();
+        client.try_register_namespace("ns".into(), vec![vec![3]]);
+        client.flush().await;
+        assert_eq!(service.insert_count.load(Ordering::SeqCst), 1);
         client.shutdown().await;
-        wait_for_count(&service.unregister_notify, &service.unregister_count, 1).await;
-
         let _ = shutdown_tx.send(());
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
+    async fn redis_discovery_caches_channels_and_preserves_session() {
+        let (addr_a, a, _stop_a) = start_fake_metaserver().await;
+        let (addr_b, b, _stop_b) = start_fake_metaserver().await;
+        let url = std::env::var("PEGAFLOW_TEST_REDIS_URL").unwrap();
+        let cluster = Uuid::new_v4().to_string();
+        let discovery = MetaServerDiscovery::redis(&url, &cluster).unwrap();
+        let key = pegaflow_common::grpc::metaserver_leader_key(&cluster).unwrap();
+        let conn = redis::Client::open(url)
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let publish = |addr: String| {
+            let mut conn = conn.clone();
+            let key = key.clone();
+            async move {
+                redis::cmd("SET")
+                    .arg(key)
+                    .arg(addr)
+                    .arg("EX")
+                    .arg(15)
+                    .query_async::<()>(&mut conn)
+                    .await
+                    .unwrap();
+            }
+        };
+        publish(addr_a.clone()).await;
+        let client = MetaServerClient::new(
+            MetaServerClientConfig::new(discovery, "node-a:50055".into()),
+            Weak::new(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), client.leader.wait())
+            .await
+            .unwrap();
+        publish(addr_b).await;
+        client
+            .query_plan("ns", &[vec![1]], "node-a", false)
+            .await
+            .unwrap();
+        assert_eq!(a.query_requests.lock().unwrap().len(), 1);
+        assert_eq!(b.heartbeat_count.load(Ordering::SeqCst), 0);
+        let old = client.leader.current().unwrap();
+        let session = a.session.lock().unwrap().clone();
+        a.unavailable.store(true, Ordering::SeqCst);
+        // The query alone must wake discovery, even before the next heartbeat.
+        let _ = client.query_plan("ns", &[vec![1]], "node-a", false).await;
+        let new = tokio::time::timeout(Duration::from_millis(900), async {
+            loop {
+                let active = client.leader.wait().await;
+                if !Arc::ptr_eq(&active, &old) {
+                    break active;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = client.query_plan("ns", &[vec![1]], "node-a", false).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(session, *b.session.lock().unwrap());
+        let _ = client
+            .leader
+            .call::<()>(&old, Rpc::Read(QUERY_TIMEOUT), async {
+                Err(Status::unavailable("late error"))
+            })
+            .await;
+        assert!(Arc::ptr_eq(&new, &client.leader.current().unwrap()));
+        client.try_register_namespace("ns".into(), vec![vec![1]]);
+        client.flush().await;
+        client
+            .query_plan("ns", &[vec![1]], "node-a", false)
+            .await
+            .unwrap();
+        assert_eq!(b.insert_count.load(Ordering::SeqCst), 1);
+        assert!(!b.query_requests.lock().unwrap().is_empty());
+        // An idle client has not seen another heartbeat since the last failover.
+        a.unavailable.store(false, Ordering::SeqCst);
+        publish(addr_a).await;
+        client.shutdown().await;
+        assert_eq!(a.unregister_count.load(Ordering::SeqCst), 1);
+        assert_eq!(b.unregister_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1387,6 +1308,8 @@ mod tests {
         wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 1).await;
         client.try_register_namespace("ns".to_string(), vec![vec![1]]);
         wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 2).await;
+        client.flush().await;
+        assert_eq!(service.insert_count.load(Ordering::SeqCst), 1);
 
         client.shutdown().await;
         let _ = shutdown_tx.send(());
@@ -1530,8 +1453,7 @@ mod tests {
     #[tokio::test]
     async fn flush_barrier_acks_even_when_insert_fails() {
         let (addr, service, shutdown_tx) = start_fake_metaserver().await;
-        // Fail both the insert attempt and the session-reset retry heartbeat
-        // path's next insert, so the batch is dropped rather than delivered.
+        // A stale session resets discovery without retrying the write.
         service
             .fail_insert_with_stale_session
             .store(usize::MAX, Ordering::SeqCst);
@@ -1551,6 +1473,46 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[tokio::test]
+    async fn query_without_a_leader_never_waits_for_discovery() {
+        use futures::FutureExt;
+        let client = MetaServerClient::new(
+            MetaServerClientConfig::new("http://127.0.0.1:0".to_owned(), "node-a".to_owned()),
+            Weak::new(),
+        );
+        for members in [false, true] {
+            let query = client.query_plan("ns", &[], "node-a", members);
+            assert!(matches!(
+                query.now_or_never(),
+                Some(Err(ClientError::NoLeader))
+            ));
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn query_timeout_preserves_the_validated_channel() {
+        let (addr, service, _stop) = start_fake_metaserver().await;
+        let client = MetaServerClient::new(
+            MetaServerClientConfig::new(addr, "reader".into()),
+            Weak::new(),
+        );
+        let active = client.leader.wait().await;
+        service.stall_next_query.store(true, Ordering::SeqCst);
+        let result = client.query_plan("ns", &[vec![1]], "reader", true).await;
+        assert!(matches!(result, Err(ClientError::RpcFailed(_))));
+
+        client
+            .query_plan("ns", &[vec![1]], "reader", false)
+            .await
+            .unwrap();
+        // The next regular heartbeat is 15 s away. The probe must arrive earlier.
+        wait_for_count(&service.heartbeat_notify, &service.heartbeat_count, 2).await;
+        assert!(Arc::ptr_eq(&active, &client.leader.current().unwrap()));
+        client.shutdown().await;
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
     async fn query_plan_sends_requester_as_excluded_node() {
         let (addr, service, shutdown_tx) = start_fake_metaserver().await;
         let client = MetaServerClient::new(
@@ -1559,6 +1521,7 @@ mod tests {
         );
         let hashes = vec![vec![1], vec![2]];
 
+        client.leader.wait().await;
         let resp = client
             .query_plan("ns", &hashes, "node-a:50055", false)
             .await
@@ -1616,21 +1579,6 @@ mod tests {
         state.start_report(10);
         state.record_demotions(10);
         assert!(!refilled(&state).await, "targets do not refill");
-    }
-
-    #[test]
-    fn unsent_after_failure_counts_only_unsent_tail() {
-        let ns = |name: &str, n: usize| (name.to_string(), vec![vec![0u8]; n]);
-        let namespaces = vec![ns("a", 100), ns("b", 50), ns("c", 30)];
-
-        // First chunk of "b" failed (nothing of b sent yet): all of b + c.
-        assert_eq!(unsent_after_failure(&namespaces, 1, 0), 50 + 30);
-        // 40 hashes of "b" already landed before the failing chunk: b's tail + c.
-        assert_eq!(unsent_after_failure(&namespaces, 1, 40), 10 + 30);
-        // Failure in the last namespace: only its unsent tail, no later namespaces.
-        assert_eq!(unsent_after_failure(&namespaces, 2, 20), 10);
-        // Offset past the namespace length saturates to zero unsent.
-        assert_eq!(unsent_after_failure(&namespaces, 2, 999), 0);
     }
 
     #[tokio::test]
@@ -1739,11 +1687,11 @@ mod tests {
         })
         .unwrap();
 
-        let endpoint = metaserver_endpoint(addr.clone());
         let loop_task = tokio::spawn(registration_loop(
             rx,
-            addr,
-            endpoint,
+            Arc::default(),
+            addr.into(),
+            LeaderChannel::new(),
             "node-a:50055".to_string(),
             Uuid::new_v4().to_string(),
             BackupReporter {
@@ -1768,9 +1716,7 @@ mod tests {
             expected_requests(&[("ns-first", insert_then_remove), ("ns-remove", remove_only)])
         );
 
-        let (done_tx, done_rx) = oneshot::channel();
-        tx.send(MetaServerCommand::Shutdown(done_tx)).await.unwrap();
-        done_rx.await.unwrap();
+        drop(tx);
         loop_task.await.unwrap();
         let _ = shutdown_tx.send(());
     }

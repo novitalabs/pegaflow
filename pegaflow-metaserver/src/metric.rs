@@ -1,10 +1,11 @@
 use opentelemetry::metrics::{Counter, Histogram, ObservableGauge};
 use opentelemetry::{KeyValue, global};
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tonic::Status;
 
-use crate::backup::{BackupPlanner, pairing};
+use crate::backup::pairing;
+use crate::ha::Metadata;
 use crate::store::{BlockHashStore, SweepStats};
 
 // ---------------------------------------------------------------------------
@@ -108,15 +109,15 @@ static BACKUP_GAUGES: OnceLock<BackupGaugeHandles> = OnceLock::new();
 /// Register gauges describing backup roles, the current source→target
 /// pairing, and queued candidates. Labels are node addresses, bounded by
 /// cluster size.
-pub fn register_backup_gauges(store: &Arc<BlockHashStore>, planner: &Arc<BackupPlanner>) {
+pub(crate) fn register_backup_gauges(meta: &Arc<Metadata>, delay: Duration) {
     BACKUP_GAUGES.get_or_init(|| {
         let meter = global::meter("pegaflow_metaserver");
-        let (nodes_store, nodes_planner) = (Arc::clone(store), Arc::clone(planner));
+        let nodes_store = Arc::clone(&meta.store);
         let nodes = meter
             .u64_observable_gauge("pegaflow_metaserver_backup_nodes")
             .with_description("Live nodes by backup role (role=source|target)")
             .with_callback(move |observer| {
-                let roles = nodes_planner.roles(&nodes_store);
+                let roles = nodes_store.node_roles(delay);
                 observer.observe(
                     roles.sources.len() as u64,
                     &[KeyValue::new("role", "source")],
@@ -127,12 +128,12 @@ pub fn register_backup_gauges(store: &Arc<BlockHashStore>, planner: &Arc<BackupP
                 );
             })
             .build();
-        let (pairs_store, pairs_planner) = (Arc::clone(store), Arc::clone(planner));
+        let pairs_store = Arc::clone(&meta.store);
         let pairs = meter
             .u64_observable_gauge("pegaflow_metaserver_backup_pair")
             .with_description("Current backup pairing; one series per source/target pair")
             .with_callback(move |observer| {
-                let roles = pairs_planner.roles(&pairs_store);
+                let roles = pairs_store.node_roles(delay);
                 for (source, target) in pairing(&roles.sources, &roles.targets) {
                     observer.observe(
                         1,
@@ -144,12 +145,19 @@ pub fn register_backup_gauges(store: &Arc<BlockHashStore>, planner: &Arc<BackupP
                 }
             })
             .build();
-        let candidates_planner = Arc::clone(planner);
+        let meta = Arc::downgrade(meta);
         let candidates = meter
             .u64_observable_gauge("pegaflow_metaserver_backup_candidates")
             .with_description("Queued backup candidate blocks across all sources")
             .with_callback(move |observer| {
-                observer.observe(candidates_planner.queued_candidates(), &[]);
+                let count = meta
+                    .upgrade()
+                    .and_then(|meta| {
+                        meta.read(|planner| Ok(planner.map_or(0, |p| p.queued_candidates())))
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                observer.observe(count, &[]);
             })
             .build();
         BackupGaugeHandles {
@@ -253,3 +261,59 @@ pub fn record_rpc_result<T>(method: &'static str, result: &Result<T, Status>, st
     let duration = start.elapsed().as_secs_f64();
     RPC_METRICS.record(method, &status, duration);
 }
+
+pub(crate) fn record_batch_size(method: &'static str, count: usize) {
+    static HASHES: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+        global::meter("pegaflow_metaserver_rpc")
+            .u64_histogram("pegaflow_metaserver_rpc_batch_hashes")
+            .with_description(
+                "Block hashes received per insert or remove RPC after client coalescing",
+            )
+            .with_boundaries(vec![
+                1., 3., 7., 15., 31., 63., 127., 255., 511., 1023., 2047., 4095., 8191., 16384.,
+            ])
+            .build()
+    });
+    HASHES.record(count as u64, &[KeyValue::new("method", method)]);
+}
+
+pub(crate) struct ReplicationMetrics {
+    pub(crate) batch_size: Histogram<u64>,
+    pub(crate) append_time: Histogram<f64>,
+    pub(crate) tail: opentelemetry::metrics::Gauge<u64>,
+    pub(crate) retained: opentelemetry::metrics::Gauge<u64>,
+    pub(crate) snapshot: opentelemetry::metrics::Gauge<u64>,
+    pub(crate) applied: opentelemetry::metrics::Gauge<u64>,
+}
+
+pub(crate) static REPLICATION: LazyLock<ReplicationMetrics> = LazyLock::new(|| {
+    let meter = global::meter("pegaflow_metaserver_ha");
+    ReplicationMetrics {
+        batch_size: meter
+            .u64_histogram("pegaflow_metaserver_oplog_batch_commands")
+            .with_description("Commands per committed Redis entry")
+            .with_boundaries(vec![1., 2., 4., 8., 16., 32., 64., 128.])
+            .build(),
+        append_time: meter
+            .f64_histogram("pegaflow_metaserver_oplog_append_duration")
+            .with_description("Time to encode and confirm a Redis append")
+            .with_unit("s")
+            .with_boundaries(vec![
+                0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.5, 1.0, 2.0,
+            ])
+            .build(),
+        tail: meter
+            .u64_gauge("pegaflow_metaserver_oplog_tail_sequence")
+            .build(),
+        retained: meter
+            .u64_gauge("pegaflow_metaserver_oplog_estimated_bytes")
+            .build(),
+        snapshot: meter
+            .u64_gauge("pegaflow_metaserver_snapshot_sequence")
+            .build(),
+        applied: meter
+            .u64_gauge("pegaflow_metaserver_oplog_applied_sequence")
+            .with_description("Sequence of the last fully applied Redis entry")
+            .build(),
+    }
+});

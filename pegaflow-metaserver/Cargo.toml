@@ -22,14 +22,22 @@ tonic.workspace = true
 tokio.workspace = true
 clap.workspace = true
 log.workspace = true
-dashmap.workspace = true
-uuid.workspace = true
+dashmap = { workspace = true, features = ["raw-api", "rayon"] }
+rayon = "1.11"
+smallvec.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-prometheus.workspace = true
 prometheus.workspace = true
 axum.workspace = true
 serde.workspace = true
+anyhow.workspace = true
+bincode = { version = "2.0.1", features = ["serde"] }
+redis = { workspace = true, features = ["script", "streams"] }
+crc32fast = "1"
+rustls.workspace = true
+rustix = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 criterion.workspace = true

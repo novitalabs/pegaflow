@@ -20,7 +20,7 @@ internode/
   try_unregister
       |                                |
       v                                v
-  background MetaServer loop       lazy MetaServer gRPC client
+  background MetaServer loop       shared leader connection
       |                                |
       +--------------+-----------------+
                      |
@@ -57,6 +57,12 @@ missing session, the task sends heartbeat again and continues with future queued
 updates. It does not backfill resident cache keys that were registered before
 the MetaServer lost state.
 
+For HA, set `PEGAFLOW_METASERVER_REDIS_URL`. Set `--metaserver-cluster` only
+when overriding the default Redis namespace.
+One heartbeat loop reads the leader address from Redis on startup or failure
+and shares the verified channel with queries and the background sender.
+See the [HA setup](../../../pegaflow-metaserver/README.md#experimental-redis-ha).
+
 ## Configuration
 
 MetaServer registration is enabled via CLI flags on `pegaflow-server`:
@@ -68,5 +74,5 @@ pegaflow-server \
   --metaserver-addr http://127.0.0.1:50056
 ```
 
-When `--metaserver-addr` is not set, registration is disabled (`None`) and the write path
+Without a standalone address or HA discovery, registration is disabled (`None`) and the write path
 skips the registration step with zero overhead.

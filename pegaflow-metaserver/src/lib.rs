@@ -1,4 +1,5 @@
 pub mod backup;
+mod ha;
 pub mod http_server;
 pub mod metric;
 pub mod proto;
@@ -21,9 +22,11 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::signal;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 
 const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 600;
 
@@ -41,6 +44,14 @@ pub struct Cli {
     /// HTTP server address for health check and Prometheus metrics.
     #[arg(long, default_value = "0.0.0.0:9092")]
     pub http_addr: SocketAddr,
+
+    /// Redis primary endpoint for HA. Omit for standalone mode.
+    #[arg(long, env = "PEGAFLOW_METASERVER_REDIS_URL", hide_env_values = true)]
+    pub redis_url: Option<String>,
+
+    /// Override the namespace when multiple clusters share a Redis database.
+    #[arg(long, requires = "redis_url", default_value = pegaflow_common::grpc::DEFAULT_METASERVER_CLUSTER)]
+    pub ha_cluster: String,
 
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, default_value = "info")]
@@ -89,7 +100,7 @@ fn init_metrics() -> Result<(SdkMeterProvider, Registry), Box<dyn Error>> {
 }
 
 /// Wait for OS termination signal (Ctrl+C or SIGTERM), then notify dependents.
-async fn shutdown_signal(notify: Arc<Notify>) {
+async fn shutdown_signal(shutdown: watch::Sender<bool>) {
     let ctrl_c = async {
         signal::ctrl_c()
             .await
@@ -116,7 +127,7 @@ async fn shutdown_signal(notify: Arc<Notify>) {
         }
     }
 
-    notify.notify_waiters();
+    shutdown.send_replace(true);
 }
 
 /// Run the MetaServer gRPC service
@@ -128,8 +139,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         env!("CARGO_PKG_VERSION")
     );
 
-    info!("Starting PegaFlow MetaServer");
-    info!("Binding to address: {}", cli.addr);
     let ttl_secs = cli
         .ttl_minutes
         .checked_mul(60)
@@ -159,7 +168,15 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         cli.min_reclaimable_owner_count
     );
 
-    // Initialize metrics
+    // Only a replica with both listeners bound may create a history or acquire the lease.
+    let grpc = TcpIncoming::bind(cli.addr)?.with_nodelay(Some(true));
+    let http = TcpListener::bind(cli.http_addr).await?;
+    info!(
+        "Listening for gRPC on {} and HTTP on {}",
+        grpc.local_addr()?,
+        http.local_addr()?
+    );
+
     let (meter_provider, prometheus_registry) = init_metrics()?;
 
     let store = Arc::new(BlockHashStore::with_config(store::StoreConfig {
@@ -168,90 +185,76 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         min_reclaimable_owner_count: cli.min_reclaimable_owner_count,
     }));
 
+    let backup_delay = cli
+        .enable_decode_backup
+        .then(|| Duration::from_secs(cli.backup_target_delay_secs));
+    let (meta, replica) = if let Some(url) = &cli.redis_url {
+        let (meta, task) =
+            ha::Metadata::open(store.clone(), url, &cli.ha_cluster, cli.addr, backup_delay).await?;
+        (meta, Some(task))
+    } else {
+        (ha::Metadata::standalone(store.clone(), backup_delay), None)
+    };
+
     // Register store observable gauges
     metric::register_store_gauges(&store);
 
-    let backup = cli.enable_decode_backup.then(|| {
-        info!(
-            "Decode backup enabled: target_delay={}s",
-            cli.backup_target_delay_secs
-        );
-        let planner = Arc::new(backup::BackupPlanner::new(Duration::from_secs(
-            cli.backup_target_delay_secs,
-        )));
-        metric::register_backup_gauges(&store, &planner);
-        planner
-    });
-
-    // Spawn background node lifecycle sweep task.
-    {
-        let store = Arc::clone(&store);
-        let sweep_interval = Duration::from_secs(cli.sweep_interval_secs);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(sweep_interval);
-            loop {
-                interval.tick().await;
-                let sweep_store = Arc::clone(&store);
-                let stats =
-                    match tokio::task::spawn_blocking(move || sweep_store.sweep_expired()).await {
-                        Ok(stats) => stats,
-                        Err(err) => {
-                            error!("Node sweep worker failed: {err}");
-                            continue;
-                        }
-                    };
-                if !stats.is_empty() {
-                    metric::record_sweep(stats);
-                    info!(
-                        "Node sweep: removed keys={} owners={} nodes={}, {} keys remaining",
-                        stats.removed_keys,
-                        stats.removed_owners,
-                        stats.removed_nodes,
-                        store.entry_count()
-                    );
-                }
-            }
-        });
+    let meta = Arc::new(meta);
+    if let Some(delay) = backup_delay {
+        info!("Decode backup enabled: target_delay={delay:?}");
+        metric::register_backup_gauges(&meta, delay);
     }
 
-    // Create shutdown notifier
-    let shutdown = Arc::new(Notify::new());
-
-    // Start HTTP server for health check and metrics
-    let _http_handle = http_server::start_http_server(
-        cli.http_addr,
-        prometheus_registry,
-        Arc::clone(&store),
-        Arc::clone(&shutdown),
-    )
-    .await?;
-
-    // Create the gRPC service
-    let service = match backup {
-        Some(planner) => GrpcMetaService::with_backup(store.clone(), planner),
-        None => GrpcMetaService::new(store.clone()),
-    };
-
-    info!("MetaServer initialized successfully");
-    info!("Listening on {}", cli.addr);
-
-    // Start the gRPC server
-    let server_future = Server::builder()
+    let shutdown = meta.shutdown.clone();
+    let http = http_server::serve(http, prometheus_registry, (*meta).clone());
+    let sweep = spawn_sweeper(meta.clone(), Duration::from_secs(cli.sweep_interval_secs));
+    let service = GrpcMetaService::from_metadata(meta);
+    let result = Server::builder()
         .http2_keepalive_interval(Some(GRPC_SERVER_HTTP2_KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(GRPC_SERVER_HTTP2_KEEPALIVE_TIMEOUT))
         .add_service(MetaServerServer::new(service))
-        .serve_with_shutdown(cli.addr, shutdown_signal(shutdown.clone()));
+        .serve_with_incoming_shutdown(grpc, shutdown_signal(shutdown.clone()))
+        .await;
 
-    if let Err(e) = server_future.await {
-        error!("Server error: {}", e);
-        return Err(Box::new(e));
+    sweep.abort();
+    shutdown.send_replace(true);
+    http.await?;
+    if let Some(task) = replica {
+        task.await?;
     }
-
-    // Flush metrics before exit
     if let Err(err) = meter_provider.shutdown() {
         error!("Failed to shutdown metrics provider: {err}");
     }
-
+    result?;
     info!("MetaServer shut down gracefully");
     Ok(())
+}
+
+fn spawn_sweeper(meta: Arc<ha::Metadata>, sweep_interval: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(sweep_interval);
+        loop {
+            interval.tick().await;
+            if !meta.ready() {
+                continue;
+            }
+            let stats = match meta.submit(store::Change::Sweep).await {
+                Ok(reply) => reply.stats,
+                Err(err) => {
+                    error!("Node sweep failed: {err}");
+                    continue;
+                }
+            };
+            if !stats.is_empty() {
+                metric::record_sweep(stats);
+                info!(
+                    "Node sweep: removed keys={} owners={} nodes={}, {} keys remaining",
+                    stats.removed_keys,
+                    stats.removed_owners,
+                    stats.removed_nodes,
+                    meta.store.entry_count()
+                );
+            }
+        }
+    })
 }
