@@ -137,8 +137,9 @@ A successful heartbeat publishes the connection for both reads and writes.
 Prefix and membership queries use one 50 ms RPC. If a read times out, the
 caller returns immediately and the channel stays available. The background
 task checks it with an early heartbeat, coalescing requests to at most one
-probe per second. A failed heartbeat or an explicit `UNAVAILABLE` response
-triggers discovery. Without a validated channel, queries skip remote lookup
+probe per second. A failed heartbeat, an explicit `UNAVAILABLE` response or
+an HTTP/2 transport error reported as `INTERNAL` triggers discovery.
+Without a validated channel, queries skip remote lookup
 immediately and increment
 `pegaflow_metaserver_queries_without_leader`. Explicit full-prefix waits keep
 their caller-level timeout.
@@ -415,8 +416,8 @@ The MetaServer provides the following gRPC endpoints:
 ### 1. HeartbeatNode
 
 Register or refresh node liveness for the current session. A different
-`node_id` may take over the same node URL only after the current session is
-stale.
+`node_id` may take over the same node URL after the current session goes
+stale or unregisters.
 
 ```protobuf
 message HeartbeatNodeRequest {
@@ -436,7 +437,10 @@ message HeartbeatNodeResponse {
 
 ### 2. UnregisterNode
 
-Gracefully remove a node and its matching ownership records.
+Gracefully remove a node and its matching ownership records. The store
+remembers the closed session until the node TTL sweep so late heartbeats
+cannot register it again. This also covers an unregister that arrives
+before the first heartbeat. Replay and v1 snapshots preserve these records.
 
 ```protobuf
 message UnregisterNodeRequest {

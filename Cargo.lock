@@ -1948,6 +1948,7 @@ dependencies = [
  "dashmap",
  "fastrace",
  "futures",
+ "h2",
  "hashlink",
  "io-uring",
  "libc",

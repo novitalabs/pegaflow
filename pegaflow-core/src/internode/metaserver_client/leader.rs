@@ -1,4 +1,5 @@
 //! A single heartbeat task discovers and validates the active channel.
+use std::error::Error;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
@@ -33,11 +34,15 @@ pub(super) struct Active {
     pub(super) client: MetaServerClient<Channel>,
 }
 
-fn transport_failure(code: Code) -> bool {
-    matches!(
-        code,
-        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
-    )
+fn transport_failure(status: &Status) -> bool {
+    match status.code() {
+        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown => true,
+        // Tonic also maps HTTP/2 stream resets to INTERNAL. A server-sent
+        // application status has no local HTTP/2 error in its source chain.
+        Code::Internal => std::iter::successors(status.source(), |&cause| cause.source())
+            .any(|cause| cause.is::<h2::Error>()),
+        _ => false,
+    }
 }
 
 impl Active {
@@ -214,9 +219,9 @@ impl LeaderChannel {
                     core_metrics().metaserver_session_resets.add(1, &[]);
                     self.reset(active);
                 }
-                code if transport_failure(code) => {
+                code if transport_failure(e) => {
                     // Slow reads leave the channel usable until a heartbeat confirms failure.
-                    if read && code != Code::Unavailable {
+                    if read && !matches!(code, Code::Unavailable | Code::Internal) {
                         active.probe.notify_one();
                     } else {
                         self.reset(active);
@@ -267,7 +272,7 @@ impl LeaderChannel {
         };
         let result = send(&active).await;
         if let Err(error) = &result
-            && transport_failure(error.code())
+            && transport_failure(error)
             && Instant::now() < deadline
             && let Some(next) = self.writable(deadline).await
             && next.addr != active.addr
@@ -446,12 +451,14 @@ mod tests {
 
     #[tokio::test]
     async fn retry_only_once_after_a_change_of_primary() {
-        for (addr, code, expected) in [
-            ("a", Code::Unavailable, 1),
-            ("b", Code::Unavailable, 2),
-            ("b", Code::DeadlineExceeded, 2),
-            ("b", Code::ResourceExhausted, 1),
-            ("b", Code::FailedPrecondition, 1),
+        for (addr, error, expected) in [
+            ("a", Status::unavailable("lost reply"), 1),
+            ("b", Status::unavailable("lost reply"), 2),
+            ("b", Status::deadline_exceeded("timeout"), 2),
+            ("b", h2::Error::from(h2::Reason::INTERNAL_ERROR).into(), 2),
+            ("b", Status::internal("application failed"), 1),
+            ("b", Status::resource_exhausted("busy"), 1),
+            ("b", Status::failed_precondition("stale"), 1),
         ] {
             let channel = LeaderChannel::new();
             let publish = |host| {
@@ -464,11 +471,11 @@ mod tests {
                 .write::<(), _>(Instant::now() + WRITE_TIMEOUT, |_| async {
                     attempts.set(attempts.get() + 1);
                     publish(addr);
-                    Err(Status::new(code, "lost reply"))
+                    Err(error.clone())
                 })
                 .await;
             assert!(result.is_err());
-            assert_eq!(attempts.get(), expected, "{addr} {code:?}");
+            assert_eq!(attempts.get(), expected, "{addr} {error:?}");
         }
     }
 }

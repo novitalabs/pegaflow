@@ -212,6 +212,9 @@ impl RedundancyCounters {
 pub struct BlockHashStore {
     blocks: DashMap<BlockKey, Owners>,
     nodes: DashMap<Arc<str>, NodeRecord>,
+    // A timed-out heartbeat can arrive after unregister, even for the first
+    // heartbeat of a session. Serialize both operations on the node entry.
+    closed: DashMap<(Arc<str>, Uuid), Duration>,
     config: StoreConfig,
     reconcile_needed: AtomicBool,
     /// Incremental stored-owner redundancy counters read by metric callbacks.
@@ -227,6 +230,7 @@ impl BlockHashStore {
         Self {
             blocks: DashMap::new(),
             nodes: DashMap::new(),
+            closed: DashMap::new(),
             config,
             reconcile_needed: AtomicBool::new(false),
             redundancy: RedundancyCounters::default(),
@@ -255,7 +259,11 @@ impl BlockHashStore {
         has_instance: Option<bool>,
         now: Duration,
     ) -> Result<(), StoreError> {
-        let mut record = match self.nodes.entry(Arc::from(node)) {
+        let entry = self.nodes.entry(Arc::from(node));
+        if self.closed.contains_key(&(entry.key().clone(), node_id)) {
+            return Err(StoreError::StaleSession);
+        }
+        let mut record = match entry {
             Entry::Vacant(entry) => {
                 info!("MetaServer node registered: node={node} node_id={node_id}");
                 entry.insert(NodeRecord {
@@ -346,7 +354,18 @@ impl BlockHashStore {
     }
 
     pub fn unregister_node(&self, node: &str, node_id: Uuid) -> Result<usize, StoreError> {
-        match self.nodes.entry(Arc::from(node)) {
+        self.unregister_node_at(node, node_id, timestamp())
+    }
+
+    fn unregister_node_at(
+        &self,
+        node: &str,
+        node_id: Uuid,
+        at: Duration,
+    ) -> Result<usize, StoreError> {
+        let entry = self.nodes.entry(Arc::from(node));
+        self.closed.insert((entry.key().clone(), node_id), at);
+        match entry {
             Entry::Vacant(_) => return Err(StoreError::UnknownNode),
             Entry::Occupied(entry) => {
                 if entry.get().node_id != node_id {
@@ -528,6 +547,8 @@ impl BlockHashStore {
     }
 
     fn sweep_expired_at(&self, now: Duration) -> SweepStats {
+        self.closed
+            .retain(|_, at| now.saturating_sub(*at) <= self.config.ttl);
         // Consume before scanning so a concurrent takeover remains pending.
         let reconcile = self.reconcile_needed.swap(false, Ordering::AcqRel);
         let mut removed_nodes = 0;
@@ -805,6 +826,16 @@ pub(crate) mod tests {
     #[test]
     fn unregister_preserves_concurrent_registration() {
         let store = BlockHashStore::new();
+        // Unregister may overtake even the first heartbeat.
+        let delayed = Uuid::new_v4();
+        assert_eq!(
+            store.unregister_node("a", delayed),
+            Err(StoreError::UnknownNode)
+        );
+        assert_eq!(
+            store.heartbeat_node("a", delayed),
+            Err(StoreError::StaleSession)
+        );
         let old = heartbeat_node(&store, "a");
         store.insert_hashes("ns", &[vec![1]], "a", old).unwrap();
         std::thread::scope(|scope| {
@@ -814,6 +845,10 @@ pub(crate) mod tests {
                 .unwrap();
             let unregister = scope.spawn(|| store.unregister_node("a", old));
             wait_until(|| !store.nodes.contains_key("a"));
+            assert_eq!(
+                store.heartbeat_node("a", old),
+                Err(StoreError::StaleSession)
+            );
             let current = heartbeat_node(&store, "a");
             owners[0].node_id = current;
             drop(owners);

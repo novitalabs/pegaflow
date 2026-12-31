@@ -106,7 +106,7 @@ impl BlockHashStore {
                     self.remove_hashes_at(&namespace, &hashes, &node, node_id, sequence)?;
             }
             Change::Unregister { node, node_id } => {
-                reply.stats.removed_owners = self.unregister_node(&node, node_id)?;
+                reply.stats.removed_owners = self.unregister_node_at(&node, node_id, at)?;
             }
             Change::Sweep => reply.stats = self.sweep_expired_at(at),
             Change::Cleanup => {
@@ -133,6 +133,10 @@ mod tests {
             replay.reconcile_needed.load(Ordering::Acquire)
         );
         assert_eq!(live.nodes.len(), replay.nodes.len());
+        assert_eq!(live.closed.len(), replay.closed.len());
+        for entry in &live.closed {
+            assert_eq!(*entry, *replay.closed.get(entry.key()).unwrap());
+        }
         for entry in &live.nodes {
             assert_eq!(
                 entry.value(),
@@ -202,13 +206,17 @@ mod tests {
             Err(StoreError::StaleSession)
         );
 
-        let chunks = live.freeze(|| false).unwrap();
-        let image = replay.begin_restore(&chunks[0]).unwrap();
-        for chunk in chunks[1..].iter().rev() {
-            image.decode(chunk).unwrap();
-        }
-        replay.install(image).unwrap();
-        assert_same_state(&live, &replay);
+        let restore = || {
+            let chunks = live.freeze(|| false).unwrap();
+            replay.discard_stale_index().unwrap();
+            let image = replay.begin_restore(&chunks[0]).unwrap();
+            for chunk in chunks[1..].iter().rev() {
+                image.decode(chunk).unwrap();
+            }
+            replay.install(image).unwrap();
+            assert_same_state(&live, &replay);
+        };
+        restore();
         for store in [&live, &replay] {
             assert!(store.reconcile_needed.load(Ordering::Acquire));
             let keys = [vec![1], vec![2], vec![3]];
@@ -251,6 +259,11 @@ mod tests {
         };
         assert_eq!(apply(34, unregister).unwrap().stats.removed_owners, 1);
         assert_eq!(live.owner_count(), 1);
+        restore();
+        assert_eq!(
+            apply(35, heartbeat("b", b, true)),
+            Err(StoreError::StaleSession)
+        );
 
         apply(210, heartbeat("a", next, false)).unwrap();
         let delay = Duration::from_secs(180);
@@ -267,5 +280,6 @@ mod tests {
         let expiry = cutoff + 2 + config.ttl.as_secs();
         assert!(stats(expiry, Change::Sweep).is_empty());
         assert_eq!(stats(expiry + 1, Change::Sweep).removed_nodes, 1);
+        assert!(live.closed.is_empty());
     }
 }

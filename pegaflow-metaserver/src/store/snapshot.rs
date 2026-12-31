@@ -2,6 +2,7 @@
 //! complete block records and can be installed in any order on a standby.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use bincode::{borrow_decode_from_slice, config::standard, encode_into_std_write};
@@ -43,6 +44,15 @@ impl BlockHashStore {
             );
             encode_into_std_write(record, &mut header, standard())?;
         }
+        let closed: Vec<_> = self
+            .closed
+            .iter()
+            .map(|session| {
+                let (node, id) = session.key();
+                (node.clone(), *id.as_bytes(), *session)
+            })
+            .collect();
+        encode_into_std_write(closed, &mut header, standard())?;
 
         let parts: Vec<Vec<Vec<u8>>> = worker_pool()?.install(|| {
             self.blocks
@@ -87,6 +97,7 @@ impl BlockHashStore {
             });
         });
         self.nodes.clear();
+        self.closed.clear();
         self.reconcile_needed.store(false, Ordering::Release);
         self.replace_counts([0; 5]);
         Ok(())
@@ -111,7 +122,8 @@ impl BlockHashStore {
                 },
             ));
         }
-        ensure!(data.is_empty(), "trailing snapshot header");
+        let (closed, used) = borrow_decode_from_slice(data, standard())?;
+        ensure!(used == data.len(), "trailing snapshot header");
         // Matching the destination's hasher and shard count lets us move the
         // completed tables into place without rehashing every key.
         let blocks = DashMap::with_capacity_and_hasher_and_shard_amount(
@@ -122,6 +134,7 @@ impl BlockHashStore {
         Ok(Restoring {
             reconcile,
             nodes,
+            closed,
             blocks,
             expected,
             counts: Default::default(),
@@ -145,6 +158,10 @@ impl BlockHashStore {
         self.nodes.clear();
         for (node, record) in image.nodes {
             self.nodes.insert(node, record);
+        }
+        self.closed.clear();
+        for (node, id, at) in image.closed {
+            self.closed.insert((node, Uuid::from_bytes(id)), at);
         }
         self.reconcile_needed
             .store(image.reconcile, Ordering::Release);
@@ -172,6 +189,7 @@ impl BlockHashStore {
 pub(crate) struct Restoring {
     reconcile: bool,
     nodes: Vec<(Arc<str>, NodeRecord)>,
+    closed: Vec<(Arc<str>, [u8; 16], Duration)>,
     blocks: DashMap<BlockKey, Owners>,
     expected: usize,
     counts: [AtomicU64; 5],
