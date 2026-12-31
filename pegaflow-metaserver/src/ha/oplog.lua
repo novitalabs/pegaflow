@@ -1,20 +1,27 @@
 -- Every operation refers to the same cluster and log incarnation.
 local stream, lease, meta, pending, _, _, leader = unpack(KEYS)
 local op, history, token = ARGV[1], ARGV[2], ARGV[3]
-if op == 'init' then
-    if redis.call('EXISTS', unpack(KEYS)) ~= 0 then
-        return redis.error_reply('cluster already exists')
-    end
+-- Only the first replica may bootstrap a completely empty namespace.
+if op == 'open' and redis.call('EXISTS', unpack(KEYS)) == 0 then
     redis.call('XADD', stream, '1-0', 'batch', history, 'bytes', 0)
-    return redis.call('HSET', meta, 'history', history, 'format', ARGV[4],
+    redis.call('HSET', meta, 'history', history, 'format', ARGV[4],
         'tail', 1, 'batch', history, 'floor', 1, 'bytes', 0, 'trimmed', 0,
         'interval', ARGV[5], 'time', redis.call('TIME')[1])
+    return history
 end
 local h = redis.call('HMGET', meta, 'history', 'tail', 'batch', 'floor', 'bytes', 'trimmed')
-if h[1] ~= history then return redis.error_reply('missing or replaced history') end
+if not h[1] or (op ~= 'open' and h[1] ~= history) then
+    return redis.error_reply('missing or replaced history')
+end
 local tail, floor = tonumber(h[2]), tonumber(h[4])
 if redis.call('XLEN', stream) ~= tail - floor + 1 then
     return redis.error_reply('incomplete history')
+end
+if op == 'open' then
+    if redis.call('HGET', meta, 'format') ~= ARGV[4] then
+        return redis.error_reply('HA format or store configuration differs')
+    end
+    return h[1]
 end
 local owner = redis.call('GET', lease)
 if op == 'acquire' then
@@ -33,10 +40,8 @@ end
 if owner ~= token then return redis.error_reply('lease lost') end
 if op == 'release' then return redis.call('DEL', lease, leader) end
 if op == 'renew' or tail % 128 == 0 then
-    -- Give up the extra generation at 75% of the write budget. The older
-    -- published image must always keep its own anchor and full suffix.
-    local pressure = h[5] - h[6] >= 12 * redis.call('HGET', meta, 'interval')
-    local target = tonumber(redis.call('HGET', meta, pressure and 'previous_snapshot' or 'trim_to') or 1)
+    -- Keep the older published image's anchor and its complete replay suffix.
+    local target = tonumber(redis.call('HGET', meta, 'previous_snapshot') or 1)
     if target > floor then
         local next = math.min(target, floor + 1024)
         -- MINID keeps the anchor. Only its predecessor has been fully trimmed.

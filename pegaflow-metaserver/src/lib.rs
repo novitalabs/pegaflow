@@ -19,12 +19,14 @@ use pegaflow_common::grpc::{
 use pegaflow_proto::proto::engine::meta_server_server::MetaServerServer;
 use prometheus::Registry;
 use std::error::Error;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::signal;
 use tokio::sync::watch;
 use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 
 const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 600;
 
@@ -44,29 +46,12 @@ pub struct Cli {
     pub http_addr: SocketAddr,
 
     /// Redis primary endpoint for HA. Omit for standalone mode.
-    #[arg(
-        long,
-        env = "PEGAFLOW_METASERVER_REDIS_URL",
-        hide_env_values = true,
-        requires = "ha_cluster"
-    )]
+    #[arg(long, env = "PEGAFLOW_METASERVER_REDIS_URL", hide_env_values = true)]
     pub redis_url: Option<String>,
 
-    /// Redis namespace shared by all replicas.
-    #[arg(long, requires = "redis_url")]
-    pub ha_cluster: Option<String>,
-
-    /// gRPC URL reachable from PegaFlow servers. Defaults to http://<addr>.
-    #[arg(long, requires = "ha_cluster")]
-    pub ha_advertise_addr: Option<String>,
-
-    /// Create an empty HA history once and exit.
-    #[arg(long, requires = "ha_cluster")]
-    pub ha_init: bool,
-
-    /// Target MiB of new log data per snapshot, recorded once at initialization.
-    #[arg(long, requires = "ha_init", value_parser = clap::value_parser!(u32).range(1..))]
-    pub ha_snapshot_mib: Option<u32>,
+    /// Override the namespace when multiple clusters share a Redis database.
+    #[arg(long, requires = "redis_url", default_value = pegaflow_common::grpc::DEFAULT_METASERVER_CLUSTER)]
+    pub ha_cluster: String,
 
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, default_value = "info")]
@@ -145,22 +130,6 @@ async fn shutdown_signal(shutdown: watch::Sender<bool>) {
     shutdown.send_replace(true);
 }
 
-fn validate_advertisement(addr: &str) -> Result<(), Box<dyn Error>> {
-    let uri: tonic::codegen::http::Uri = addr.parse()?;
-    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-    if uri.scheme_str() != Some("http")
-        || host.is_empty()
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified())
-        || uri.port_u16().is_none_or(|port| port == 0)
-    {
-        return Err(
-            "expected --ha-advertise-addr http://host:port with a concrete host and nonzero port"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// Run the MetaServer gRPC service
 pub async fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
@@ -170,8 +139,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         env!("CARGO_PKG_VERSION")
     );
 
-    info!("Starting PegaFlow MetaServer");
-    info!("Binding to address: {}", cli.addr);
     let ttl_secs = cli
         .ttl_minutes
         .checked_mul(60)
@@ -201,7 +168,15 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         cli.min_reclaimable_owner_count
     );
 
-    // Initialize metrics
+    // Only a replica with both listeners bound may create a history or acquire the lease.
+    let grpc = TcpIncoming::bind(cli.addr)?.with_nodelay(Some(true));
+    let http = TcpListener::bind(cli.http_addr).await?;
+    info!(
+        "Listening for gRPC on {} and HTTP on {}",
+        grpc.local_addr()?,
+        http.local_addr()?
+    );
+
     let (meter_provider, prometheus_registry) = init_metrics()?;
 
     let store = Arc::new(BlockHashStore::with_config(store::StoreConfig {
@@ -213,34 +188,12 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let backup_delay = cli
         .enable_decode_backup
         .then(|| Duration::from_secs(cli.backup_target_delay_secs));
-    let (meta, replica) = match (&cli.redis_url, &cli.ha_cluster) {
-        (Some(url), Some(cluster)) => {
-            let advertise = cli
-                .ha_advertise_addr
-                .clone()
-                .unwrap_or_else(|| format!("http://{}", cli.addr));
-            if !cli.ha_init {
-                if cli.addr.ip().is_unspecified() && cli.ha_advertise_addr.is_none() {
-                    return Err("set --ha-advertise-addr when binding a wildcard address".into());
-                }
-                validate_advertisement(&advertise)?;
-            }
-            let Some((meta, task)) = ha::Metadata::open(
-                store.clone(),
-                url,
-                cluster,
-                cli.ha_init
-                    .then(|| u64::from(cli.ha_snapshot_mib.unwrap_or(256)) << 20),
-                advertise,
-                backup_delay,
-            )
-            .await?
-            else {
-                return Ok(());
-            };
-            (meta, Some(task))
-        }
-        _ => (ha::Metadata::standalone(store.clone(), backup_delay), None),
+    let (meta, replica) = if let Some(url) = &cli.redis_url {
+        let (meta, task) =
+            ha::Metadata::open(store.clone(), url, &cli.ha_cluster, cli.addr, backup_delay).await?;
+        (meta, Some(task))
+    } else {
+        (ha::Metadata::standalone(store.clone(), backup_delay), None)
     };
 
     // Register store observable gauges
@@ -252,7 +205,20 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         metric::register_backup_gauges(&meta, delay);
     }
 
-    let result = serve(cli, prometheus_registry, meta).await;
+    let shutdown = meta.shutdown.clone();
+    let http = http_server::serve(http, prometheus_registry, (*meta).clone());
+    let sweep = spawn_sweeper(meta.clone(), Duration::from_secs(cli.sweep_interval_secs));
+    let service = GrpcMetaService::from_metadata(meta);
+    let result = Server::builder()
+        .http2_keepalive_interval(Some(GRPC_SERVER_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(GRPC_SERVER_HTTP2_KEEPALIVE_TIMEOUT))
+        .add_service(MetaServerServer::new(service))
+        .serve_with_incoming_shutdown(grpc, shutdown_signal(shutdown.clone()))
+        .await;
+
+    sweep.abort();
+    shutdown.send_replace(true);
+    http.await?;
     if let Some(task) = replica {
         task.await?;
     }
@@ -264,86 +230,31 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn serve(
-    cli: Cli,
-    prometheus_registry: Registry,
-    meta: Arc<ha::Metadata>,
-) -> Result<(), Box<dyn Error>> {
-    let shutdown = meta.shutdown.clone();
-    let http = http_server::serve(cli.http_addr, prometheus_registry, (*meta).clone()).await?;
-
-    let sweep = {
-        let meta = meta.clone();
-        let sweep_interval = Duration::from_secs(cli.sweep_interval_secs);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(sweep_interval);
-            loop {
-                interval.tick().await;
-                if !meta.ready() {
+fn spawn_sweeper(meta: Arc<ha::Metadata>, sweep_interval: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(sweep_interval);
+        loop {
+            interval.tick().await;
+            if !meta.ready() {
+                continue;
+            }
+            let stats = match meta.submit(store::Change::Sweep).await {
+                Ok(reply) => reply.stats,
+                Err(err) => {
+                    error!("Node sweep failed: {err}");
                     continue;
                 }
-                let stats = match meta.submit(store::Change::Sweep).await {
-                    Ok(reply) => reply.stats,
-                    Err(err) => {
-                        error!("Node sweep failed: {err}");
-                        continue;
-                    }
-                };
-                if !stats.is_empty() {
-                    metric::record_sweep(stats);
-                    info!(
-                        "Node sweep: removed keys={} owners={} nodes={}, {} keys remaining",
-                        stats.removed_keys,
-                        stats.removed_owners,
-                        stats.removed_nodes,
-                        meta.store.entry_count()
-                    );
-                }
+            };
+            if !stats.is_empty() {
+                metric::record_sweep(stats);
+                info!(
+                    "Node sweep: removed keys={} owners={} nodes={}, {} keys remaining",
+                    stats.removed_keys,
+                    stats.removed_owners,
+                    stats.removed_nodes,
+                    meta.store.entry_count()
+                );
             }
-        })
-    };
-
-    // Create the gRPC service
-    let service = GrpcMetaService::from_metadata(meta);
-
-    info!("MetaServer initialized successfully");
-    info!("Listening on {}", cli.addr);
-
-    // Start the gRPC server
-    let server_future = Server::builder()
-        .http2_keepalive_interval(Some(GRPC_SERVER_HTTP2_KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(GRPC_SERVER_HTTP2_KEEPALIVE_TIMEOUT))
-        .add_service(MetaServerServer::new(service))
-        .serve_with_shutdown(cli.addr, shutdown_signal(shutdown.clone()));
-
-    let result = server_future.await;
-    sweep.abort();
-    // Also wake the HTTP server if gRPC fails to bind.
-    shutdown.send_replace(true);
-    http.await?;
-    result?;
-    Ok(())
-}
-
-#[test]
-fn ha_advertisement_requires_a_host_and_a_nonzero_port() {
-    for addr in [
-        "http://meta:50056",
-        "http://127.0.0.1:50056",
-        "http://[::1]:50056",
-    ] {
-        assert!(validate_advertisement(addr).is_ok(), "{addr}");
-    }
-    for addr in [
-        "http://:50056",
-        "http://0.0.0.0:50056",
-        "http://[::]:50056",
-        "http://meta",
-        "http://127.0.0.1:0",
-        "http://meta:65536",
-        "http://meta:bad",
-        "https://meta:50056",
-    ] {
-        assert!(validate_advertisement(addr).is_err(), "{addr}");
-    }
+        }
+    })
 }

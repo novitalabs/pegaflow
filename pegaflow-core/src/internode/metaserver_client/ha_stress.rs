@@ -41,15 +41,18 @@ impl Server {
         }
     }
 
-    fn signal(&self, signal: &str) {
-        assert!(
-            Command::new("kill")
-                .arg(signal)
-                .arg(self.process.id().to_string())
-                .status()
-                .unwrap()
-                .success()
-        );
+    fn signal(&self, signal: libc::c_int) {
+        let pid = self.process.id() as libc::pid_t;
+        // SAFETY: The test owns this child and has not reaped it.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        if signal == libc::SIGSTOP {
+            // The first probe must start after all threads have stopped.
+            let mut status = 0;
+            // SAFETY: status is writable and pid identifies our child.
+            let stopped = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+            assert_eq!(stopped, pid);
+            assert!(libc::WIFSTOPPED(status));
+        }
     }
 }
 
@@ -186,23 +189,6 @@ async fn metaserver_ha_stress() {
     let cluster = Uuid::new_v4().to_string();
     let ha = rounds > 0;
     let name = ha.then_some(cluster.as_str());
-    if ha {
-        let status = Command::new(env::var("PEGAFLOW_TEST_METASERVER").unwrap())
-            .env(
-                "PEGAFLOW_METASERVER_REDIS_URL",
-                env::var("PEGAFLOW_TEST_REDIS_URL").unwrap(),
-            )
-            .args([
-                "--ha-init",
-                "--ha-cluster",
-                &cluster,
-                "--ha-snapshot-mib",
-                &param("HA_MIB", 16).to_string(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
     let mut servers: Vec<_> = (0..if ha { 3 } else { 1 })
         .map(|_| Server::start(name))
         .collect();
@@ -228,6 +214,24 @@ async fn metaserver_ha_stress() {
     timeout(Duration::from_secs(5), reader.leader.wait())
         .await
         .unwrap();
+    // Use a short snapshot interval only in this run's private namespace.
+    let redis = if ha {
+        let mut conn = redis::Client::open(env::var("PEGAFLOW_TEST_REDIS_URL").unwrap())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        redis::cmd("HSET")
+            .arg(format!("pf:{{{cluster}}}:meta"))
+            .arg("interval")
+            .arg(param("HA_MIB", 16).max(1) << 20)
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        Some(conn)
+    } else {
+        None
+    };
     let begin = Instant::now();
     for i in (0..=keys).step_by(16384) {
         writer.try_register_namespace("ha".into(), hashes(i, (keys + 1 - i).min(16384)));
@@ -243,14 +247,7 @@ async fn metaserver_ha_stress() {
         .unwrap();
     println!("steady_start cluster={cluster}");
     load(&writer, &reader, &observer, keys, seconds).await;
-    if !ha {
-        return;
-    }
-    let mut redis = redis::Client::open(env::var("PEGAFLOW_TEST_REDIS_URL").unwrap())
-        .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
+    let Some(mut redis) = redis else { return };
     timeout(Duration::from_secs(300), async {
         loop {
             let floor = redis::cmd("HGET")
@@ -280,8 +277,9 @@ async fn metaserver_ha_stress() {
         let kill = round + 1 == rounds;
         if kill {
             old.process.kill().unwrap();
+            old.process.wait().unwrap();
         } else {
-            old.signal("-STOP");
+            old.signal(libc::SIGSTOP);
         }
         // Keep the real asynchronous uploader busy throughout the outage.
         let first = keys + 2048 + attempted;
@@ -313,7 +311,7 @@ async fn metaserver_ha_stress() {
         recovery.push(start.elapsed().as_millis());
         println!("round {round} recovery_ms={}", recovery.last().unwrap());
         if !kill {
-            old.signal("-CONT");
+            old.signal(libc::SIGCONT);
             let request = QueryPrefixBlocksRequest {
                 namespace: "ha".into(),
                 block_hashes: probe.clone(),

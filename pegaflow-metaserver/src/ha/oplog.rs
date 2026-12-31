@@ -69,7 +69,7 @@ impl RedisLog {
         url: &str,
         cluster: &str,
         config: StoreConfig,
-        init: Option<u64>,
+        snapshot_bytes: u64,
     ) -> Result<Self> {
         let leader =
             pegaflow_common::grpc::metaserver_leader_key(cluster).map_err(anyhow::Error::msg)?;
@@ -99,25 +99,16 @@ impl RedisLog {
             config.ttl.as_secs(),
             config.min_reclaimable_owner_count
         );
-        if let Some(interval) = init {
-            log.script(&OPLOG, "init", "")
-                .arg(&format)
-                .arg(interval)
-                .invoke_async::<()>(&mut conn)
-                .await?;
-        }
-        let (history, stored): (Option<String>, Option<String>) = cmd("HMGET")
-            .arg(&log.meta)
-            .arg("history")
-            .arg("format")
-            .query_async(&mut conn)
+        let history: String = log
+            .script(&OPLOG, "open", "")
+            .arg(format)
+            .arg(snapshot_bytes)
+            .invoke_async(&mut conn)
             .await?;
-        log.history =
-            history.context("missing HA history (use --ha-init for a new cluster only)")?;
-        ensure!(
-            stored.as_ref() == Some(&format),
-            "HA format or store configuration differs"
-        );
+        if history == log.history {
+            log::info!("Created empty HA history {history} for cluster {cluster}");
+        }
+        log.history = history;
         Ok(log)
     }
 

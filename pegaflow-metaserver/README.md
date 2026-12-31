@@ -96,27 +96,33 @@ cargo build -p pegaflow-metaserver
 export PEGAFLOW_METASERVER_REDIS_URL=redis://127.0.0.1:6379/
 meta=target/debug/pegaflow-metaserver
 
-# Run once for a new, empty cluster. This command exits after initialization.
-"$meta" --ha-cluster lab --ha-init
-
-# Run these in separate terminals with the same environment.
-"$meta" --ha-cluster lab --addr 127.0.0.1:50056 --http-addr 127.0.0.1:9092
-"$meta" --ha-cluster lab --addr 127.0.0.1:50057 --http-addr 127.0.0.1:9093
+# Start one replica per terminal. Replicas may start concurrently.
+"$meta" --addr 127.0.0.1:50056 --http-addr 127.0.0.1:9092
+"$meta" --addr 127.0.0.1:50057 --http-addr 127.0.0.1:9093
 ```
 
-Use the same node timeout, TTL and reclaim threshold on all replicas. Startup
-requires an existing, compatible log. Never reinitialize a lost history. Each
-replica loads a baseline and replays its own log suffix and may acquire the
-three-second lease only at the log tail. The leader renews every second and
-stops serving before its local deadline. On Linux, lease and metadata clocks include
-time spent in system suspend. Route traffic to the replica with a
-successful `GET /ready`. When binding a wildcard address or port zero, set a reachable
-`--ha-advertise-addr http://meta-a:50056` per replica with a nonzero port. Standbys return
-`UNAVAILABLE` on business RPCs. The Redis script sets, renews and deletes
-`pf:{lab}:leader` together with the private `pf:{lab}:lease` token.
+Each replica publishes `http://<addr>` when it becomes leader. Use a unique
+client-reachable IP and a nonzero port, for example `--addr "${POD_IP}:50056"`
+on IPv4 Kubernetes pods. HA rejects wildcard addresses. Standbys return
+`UNAVAILABLE` on business RPCs.
 
-On PegaFlow Server, set `--metaserver-cluster lab` and provide the Redis
-endpoint through `PEGAFLOW_METASERVER_REDIS_URL` or `--metaserver-redis-url`.
+The first replica atomically creates a history if all keys in the namespace
+are absent. A completely erased namespace also starts empty on restart.
+Check the Redis endpoint and namespace before deployment. Replicas reject
+incompatible store settings and incomplete logs. Use the same node timeout,
+TTL and reclaim threshold on all replicas.
+
+Each replica replays the log from its snapshot and may acquire the three-second
+lease only at the log tail. The leader renews every second and stops serving
+before its local deadline. On Linux, lease and metadata clocks include time
+spent in system suspend. The lease and leader address change atomically.
+
+On PegaFlow Server, set `PEGAFLOW_METASERVER_REDIS_URL` or
+`--metaserver-redis-url`. Both services default to the `default` namespace,
+with discovery key `pf:{default}:leader`. For multiple clusters in the same
+Redis database, match MetaServer's `--ha-cluster` with PegaFlow Server's
+`--metaserver-cluster`.
+
 Use a **separate read-only credential** allowing `GET` on the exact leader
 key and the necessary connection handshake. The client never needs access
 to the lease, log, snapshots or any other cluster. Use trusted endpoints and
@@ -158,9 +164,10 @@ Queue overflow and failed attempts can still drop updates. A flush
 waits for attempts to finish and does not guarantee delivery.
 Only the leader runs sweeps and accepts administrative writes.
 
-The leader groups up to 32 queued commands without a batching timer, targeting
-at most 2 MiB of command data in memory. A larger RPC gets its own entry. When
-the queue of 128 requests is full, new writes receive `RESOURCE_EXHAUSTED`.
+The leader groups ready commands in order without a batching timer. It targets
+2 MiB of command data in memory and holds at most one overflow request for the
+next batch. A larger RPC gets its own entry. When the shared queue of 128
+requests is full, new writes receive `RESOURCE_EXHAUSTED`.
 One Redis append can overlap local application of the preceding batch. Each
 write RPC succeeds only after Redis confirms the append and the leader applies
 the command. Queries read the local index. A failed or interrupted RPC may already
@@ -183,8 +190,7 @@ the log is full. The builder renews the staging key during encoding and on
 each chunk upload. The key expires after 60 seconds of inactivity.
 
 Publication checks the lease and upload ID and atomically rotates two images.
-Normally the log retains one additional generation before the older image.
-At 75% of the write budget, trimming can advance to that older image's anchor.
+Trimming retains the older image's anchor and all subsequent log entries.
 Recovery reads each chunk and its upload ID together, follows the same ID
 across rotation and overlaps downloads with up to eight parallel decode jobs. The
 standby validates the manifest, anchor, checksums and key count before replacing
@@ -196,8 +202,8 @@ A damaged or rotated-out image can fall back to the previous generation or
 the complete stream when available. If trimming overtakes replay, the replica
 loads a newer image. Promotion requires a continuous history up to the log tail.
 
-Initialize with `--ha-snapshot-mib 256` (default) to snapshot after 256 MiB of
-new log data or five minutes of changes. Budget for three images, the stream,
+New clusters take snapshots after 256 MiB of new log data or five minutes
+of changes. Budget for three images, the stream,
 allocator overhead and operational headroom. Alert on sustained replay lag,
 missing standbys and rising `pegaflow_metaserver_oplog_estimated_bytes`.
 Compare `pegaflow_metaserver_oplog_applied_sequence` on each replica against
@@ -261,9 +267,10 @@ report combined streaming download and installation time. The driver also
 times the first correct owner lookup after restart.
 
 Set `HA_DISCOVERY_URL` to exercise a separate read-only Redis account.
-The harness uses random cluster names. For 5 million keys, set
+The harness uses a random namespace and sets its snapshot interval directly
+in the test database. For 5 million keys, set
 `HA_KEYS=5000000 HA_MIB=64`. Keep the snapshot interval small enough for
-at least three snapshots during the run. The test requires a trimmed log.
+at least two snapshots during the run. The test requires a trimmed log.
 
 ### Decode backup
 

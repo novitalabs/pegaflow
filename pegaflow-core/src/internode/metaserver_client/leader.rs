@@ -33,6 +33,13 @@ pub(super) struct Active {
     pub(super) client: MetaServerClient<Channel>,
 }
 
+fn transport_failure(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
+    )
+}
+
 impl Active {
     fn new(addr: &str, can_fail_over: bool) -> Result<Self, Status> {
         let endpoint = Endpoint::from_shared(addr.to_owned())
@@ -207,10 +214,9 @@ impl LeaderChannel {
                     core_metrics().metaserver_session_resets.add(1, &[]);
                     self.reset(active);
                 }
-                Code::Unavailable => self.reset(active),
-                Code::DeadlineExceeded | Code::Cancelled | Code::Unknown => {
-                    // A slow read alone cannot distinguish a busy server from a stalled primary.
-                    if read {
+                code if transport_failure(code) => {
+                    // Slow reads leave the channel usable until a heartbeat confirms failure.
+                    if read && code != Code::Unavailable {
                         active.probe.notify_one();
                     } else {
                         self.reset(active);
@@ -245,39 +251,30 @@ impl LeaderChannel {
                 )
                 .await;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Status::deadline_exceeded("MetaServer drain timed out"));
-        }
-        let first = self
-            .call(
-                &active,
+        // Both attempts share the drain deadline. Limit the first attempt
+        // separately so a stuck primary leaves time to discover its successor.
+        let send = async |active: &Arc<Active>| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Status::deadline_exceeded("MetaServer drain timed out"));
+            }
+            self.call(
+                active,
                 Rpc::Write(remaining.min(WRITE_TIMEOUT)),
                 request(active.client.clone()),
             )
-            .await;
-        let Err(ref error) = first else { return first };
-        if !matches!(
-            error.code(),
-            Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
-        ) {
-            return first;
-        }
-        // Retry only across failover. The new primary deduplicates a committed
-        // attempt by session and sequence if the first reply was lost.
-        let Some(next) = self.writable(deadline).await else {
-            return first;
+            .await
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if next.addr == active.addr || remaining.is_zero() {
-            return first;
+        let result = send(&active).await;
+        if let Err(error) = &result
+            && transport_failure(error.code())
+            && Instant::now() < deadline
+            && let Some(next) = self.writable(deadline).await
+            && next.addr != active.addr
+        {
+            return send(&next).await;
         }
-        self.call(
-            &next,
-            Rpc::Write(remaining.min(WRITE_TIMEOUT)),
-            request(next.client.clone()),
-        )
-        .await
+        result
     }
 
     pub(super) async fn run(
@@ -355,15 +352,15 @@ impl LeaderChannel {
                         + Duration::from_secs((response.stale_after_secs / 2).max(1));
                     tokio::select! {
                         _ = shutdown.notified() => return last_heartbeat,
-                        _ = changed.changed() => continue,
-                        _ = sleep_until(due) => continue,
-                        _ = active.probe.notified() => {},
-                        _ = backup.state.refill.notified() => {},
-                    }
-                    tokio::select! {
-                        _ = shutdown.notified() => return last_heartbeat,
                         _ = changed.changed() => {},
-                        _ = sleep_until(sent + MIN_HEARTBEAT_INTERVAL) => {},
+                        _ = sleep_until(due) => {},
+                        _ = async {
+                            sleep_until(sent + MIN_HEARTBEAT_INTERVAL).await;
+                            tokio::select! {
+                                _ = active.probe.notified() => {},
+                                _ = backup.state.refill.notified() => {},
+                            }
+                        } => {},
                     }
                 }
                 Err(err) => {

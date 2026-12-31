@@ -36,12 +36,9 @@ elseif op == 'publish' then
     local seq, bytes = unpack(redis.call('HMGET', pending, 'seq', 'bytes'))
     redis.call('HSET', pending, 'manifest', ARGV[6])
     if redis.call('EXISTS', current) == 1 then
-        local old = redis.call('HGET', meta, 'snapshot')
         redis.call('UNLINK', previous)
         redis.call('RENAME', current, previous)
-        -- Keep one more generation of the log, without retaining a third image.
-        local extra = redis.call('HGET', meta, 'previous_snapshot') or 1
-        redis.call('HSET', meta, 'trim_to', extra, 'previous_snapshot', old)
+        redis.call('HSET', meta, 'previous_snapshot', redis.call('HGET', meta, 'snapshot'))
     end
     redis.call('RENAME', pending, current)
     redis.call('PERSIST', current)

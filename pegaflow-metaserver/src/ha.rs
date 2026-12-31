@@ -2,6 +2,7 @@
 mod oplog;
 mod snapshot;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,6 @@ use crate::metric::REPLICATION;
 use crate::store::command::{Command, Reply};
 use crate::store::{BlockHashStore, Change, StoreError, monotonic_now};
 
-const MAX_COMMANDS: usize = 32;
 const BATCH_BYTES: usize = 2 * 1024 * 1024;
 const LEASE_MARGIN: Duration = Duration::from_millis(300);
 type Response = oneshot::Sender<Result<Reply, Status>>;
@@ -105,15 +105,15 @@ impl Metadata {
         store: Arc<BlockHashStore>,
         url: &str,
         cluster: &str,
-        init: Option<u64>,
-        advertise: String,
+        addr: SocketAddr,
         backup_delay: Option<Duration>,
-    ) -> Result<Option<(Self, tokio::task::JoinHandle<()>)>> {
-        let log = RedisLog::open(url, cluster, store.config(), init).await?;
-        if init.is_some() {
-            info!("Initialized HA history for {cluster}");
-            return Ok(None);
-        }
+    ) -> Result<(Self, tokio::task::JoinHandle<()>)> {
+        ensure!(
+            !addr.ip().is_unspecified() && addr.port() != 0,
+            "HA requires a reachable --addr with a concrete IP and nonzero port"
+        );
+        let advertise = format!("http://{addr}");
+        let log = RedisLog::open(url, cluster, store.config(), 256 << 20).await?;
         let (tx, rx) = watch::channel(Role::Standby);
         let (shutdown, stop) = watch::channel(false);
         let replica = store.clone();
@@ -132,7 +132,7 @@ impl Metadata {
             mode: Mode::Replicated(rx),
             shutdown,
         };
-        Ok(Some((meta, task)))
+        Ok((meta, task))
     }
 
     // Capture the submission queue and the backup planner from the same term.
@@ -402,38 +402,56 @@ async fn lead(
     result
 }
 
-// Bound grouped requests by their in-memory size. A single large RPC still
-// occupies one entry and is never split across commits.
-fn batch_len(pending: &[Submission]) -> usize {
-    let mut bytes = 0;
-    for (i, (change, _)) in pending.iter().enumerate() {
-        bytes += size_of::<Command>()
-            + match change {
-                Change::Insert {
-                    namespace,
-                    node,
-                    hashes,
-                    ..
-                }
-                | Change::Remove {
-                    namespace,
-                    node,
-                    hashes,
-                    ..
-                } => {
-                    namespace.len()
-                        + node.len()
-                        + size_of_val(hashes.as_slice())
-                        + hashes.iter().map(Vec::len).sum::<usize>()
-                }
-                Change::Heartbeat { node, .. } | Change::Unregister { node, .. } => node.len(),
-                Change::Sweep | Change::Cleanup | Change::Clear => 0,
-            };
-        if i > 0 && bytes > BATCH_BYTES {
-            return i;
+fn command_bytes(change: &Change) -> usize {
+    size_of::<Command>()
+        + match change {
+            Change::Insert {
+                namespace,
+                node,
+                hashes,
+                ..
+            }
+            | Change::Remove {
+                namespace,
+                node,
+                hashes,
+                ..
+            } => {
+                namespace.len()
+                    + node.len()
+                    + size_of_val(hashes.as_slice())
+                    + hashes.iter().map(Vec::len).sum::<usize>()
+            }
+            Change::Heartbeat { node, .. } | Change::Unregister { node, .. } => node.len(),
+            Change::Sweep | Change::Cleanup | Change::Clear => 0,
         }
+}
+
+// Take only the ready prefix that fits. Keep at most one request outside the
+// queue for the next batch, and never split a single oversized RPC.
+async fn next_batch(
+    requests: &mut mpsc::Receiver<Submission>,
+    pending: &mut Option<Submission>,
+) -> Option<(Vec<Command>, Vec<Response>)> {
+    let first = match pending.take() {
+        Some(item) => item,
+        None => requests.recv().await?,
+    };
+    let ready = requests.len().min(requests.max_capacity() - 1);
+    let mut commands = Vec::with_capacity(ready + 1);
+    let mut replies = Vec::with_capacity(ready + 1);
+    let mut bytes = 0;
+    let rest = std::iter::from_fn(|| requests.try_recv().ok()).take(ready);
+    for (change, reply) in std::iter::once(first).chain(rest) {
+        bytes += command_bytes(&change);
+        if bytes > BATCH_BYTES && !commands.is_empty() {
+            *pending = Some((change, reply));
+            break;
+        }
+        commands.push(Command::new(change));
+        replies.push(reply);
     }
-    pending.len()
+    Some((commands, replies))
 }
 
 async fn commit_loop(
@@ -444,18 +462,13 @@ async fn commit_loop(
     mut requests: mpsc::Receiver<Submission>,
     committed: mpsc::Sender<Committed>,
 ) -> Result<()> {
-    let mut pending = Vec::with_capacity(MAX_COMMANDS);
+    let mut pending = None;
     loop {
         // Reserve before appending so Redis can be at most one batch ahead of apply.
         let slot = committed.reserve().await.context("apply worker stopped")?;
-        if pending.is_empty() && requests.recv_many(&mut pending, MAX_COMMANDS).await == 0 {
+        let Some((commands, replies)) = next_batch(&mut requests, &mut pending).await else {
             return Ok(());
-        }
-        let count = batch_len(&pending);
-        let (commands, replies): (Vec<_>, Vec<_>) = pending
-            .drain(..count)
-            .map(|(change, tx)| (Command::new(change), tx))
-            .unzip();
+        };
         let next = cursor.next();
         let start = Instant::now();
         if !log

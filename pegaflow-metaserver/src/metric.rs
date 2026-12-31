@@ -292,7 +292,7 @@ pub(crate) static REPLICATION: LazyLock<ReplicationMetrics> = LazyLock::new(|| {
         batch_size: meter
             .u64_histogram("pegaflow_metaserver_oplog_batch_commands")
             .with_description("Commands per committed Redis entry")
-            .with_boundaries(vec![1., 2., 4., 8., 16., 32.])
+            .with_boundaries(vec![1., 2., 4., 8., 16., 32., 64., 128.])
             .build(),
         append_time: meter
             .f64_histogram("pegaflow_metaserver_oplog_append_duration")

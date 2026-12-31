@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
     routing::{get, post},
 };
-use log::{info, warn};
+use log::warn;
 use prometheus::{Registry, TextEncoder};
 use serde::Serialize;
 use tokio::net::TcpListener;
@@ -103,25 +103,18 @@ fn public_app(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub(crate) async fn serve(
-    addr: std::net::SocketAddr,
+pub(crate) fn serve(
+    listener: TcpListener,
     prometheus_registry: Registry,
     meta: Metadata,
-) -> Result<tokio::task::JoinHandle<()>, std::io::Error> {
-    let listener = TcpListener::bind(addr).await?;
-
+) -> tokio::task::JoinHandle<()> {
     let mut shutdown = meta.shutdown.subscribe();
     let state = AppState {
         prometheus_registry,
         meta,
     };
 
-    info!(
-        "Starting HTTP server on {} (/health, /metrics, /admin/cleanup-expired-blocks, /admin/clear-all-blocks)",
-        addr
-    );
-
-    let handle = tokio::spawn(async move {
+    tokio::spawn(async move {
         let result = axum::serve(listener, public_app(state))
             .with_graceful_shutdown(async move {
                 let _ = shutdown.changed().await;
@@ -130,9 +123,7 @@ pub(crate) async fn serve(
         if let Err(err) = result {
             warn!("HTTP server stopped with error: {err}");
         }
-    });
-
-    Ok(handle)
+    })
 }
 
 #[cfg(test)]

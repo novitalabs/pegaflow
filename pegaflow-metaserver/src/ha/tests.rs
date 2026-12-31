@@ -22,6 +22,24 @@ fn insert(id: Uuid) -> Change {
 }
 
 #[tokio::test]
+async fn ha_rejects_unusable_leader_addresses_before_opening_redis() {
+    for addr in ["0.0.0.0:50056", "[::]:50056", "127.0.0.1:0"] {
+        let result = Metadata::open(
+            Arc::new(BlockHashStore::new()),
+            "",
+            "default",
+            addr.parse().unwrap(),
+            None,
+        )
+        .await;
+        assert!(
+            result.is_err_and(|e| e.to_string().contains("--addr")),
+            "{addr}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unpublished_expired_and_replaced_terms_cannot_serve() {
     let (state, leader) = watch::channel(Role::Standby);
     let meta = Metadata {
@@ -106,18 +124,14 @@ async fn wait_for(condition: impl Fn() -> bool) {
 async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
     let (url, name) = endpoint();
     let cfg = StoreConfig::default();
-    assert!(RedisLog::open(&url, &name, cfg, None).await.is_err());
-    let log = RedisLog::open(&url, &name, cfg, Some(1 << 20)).await?;
-    assert!(
-        RedisLog::open(&url, &name, cfg, Some(1 << 20))
-            .await
-            .is_err()
-    );
+    let open = || RedisLog::open(&url, &name, cfg, 1 << 20);
+    let (log, other_replica) = tokio::try_join!(open(), open())?;
+    assert_eq!(log.start(), other_replica.start());
     let other = StoreConfig {
         ttl: cfg.ttl * 2,
         ..cfg
     };
-    assert!(RedisLog::open(&url, &name, other, None).await.is_err());
+    assert!(RedisLog::open(&url, &name, other, 1 << 20).await.is_err());
 
     let mut conn = log.connect().await?;
     let start = log.start();
@@ -212,6 +226,7 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
         .query_async::<()>(&mut conn)
         .await?;
     assert!(log.read(&conn, &first).await.is_err());
+    assert!(open().await.is_err());
     assert!(
         log.acquire(&mut conn, "gap", &third, "http://test:50056")
             .await
@@ -221,6 +236,7 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
         .arg(stream)
         .query_async::<()>(&mut conn)
         .await?;
+    assert!(open().await.is_err());
     assert!(
         log.acquire(&mut conn, "empty", &start, "http://test:50056")
             .await
@@ -233,7 +249,7 @@ async fn redis_fences_old_terms_and_rejects_incomplete_replay() -> Result<()> {
 #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
 async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
     let (url, name) = endpoint();
-    let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(1 << 20)).await?;
+    let log = RedisLog::open(&url, &name, StoreConfig::default(), 1 << 20).await?;
     let mut conn = log.connect().await?;
     let start = log.start();
     assert_eq!(
@@ -252,7 +268,12 @@ async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
         node_id: id,
         hashes: vec![vec![1]],
     };
-    let (queue, requests) = mpsc::channel(3);
+    let (queue, requests) = mpsc::channel(64);
+    for _ in 0..61 {
+        queue
+            .try_send((Change::Clear, oneshot::channel().0))
+            .unwrap();
+    }
     let [registered, inserted, cleared] = [heartbeat(id), large, Change::Clear].map(|change| {
         let (tx, rx) = oneshot::channel();
         queue.try_send((change, tx)).unwrap();
@@ -271,6 +292,7 @@ async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
     let consumer = async {
         // Hold the first batch. Only the next one may reach Redis while we wait.
         let first = batches.recv().await.unwrap();
+        assert_eq!(first.commands.len(), 62);
         wait_for(|| !batches.is_empty()).await;
         assert_eq!(log.read(&conn, &start).await?.len(), 2);
         assert!(registered.is_empty() && inserted.is_empty() && cleared.is_empty());
@@ -295,22 +317,13 @@ async fn redis_commit_overlaps_apply_without_replying_early() -> Result<()> {
 #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
 async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Result<()> {
     let (url, name) = endpoint();
-    let open = |init: bool| {
-        Metadata::open(
-            Arc::new(BlockHashStore::new()),
-            &url,
-            &name,
-            init.then_some(1 << 20),
-            "http://meta:50056".into(),
-            None,
-        )
-    };
-    assert!(open(true).await?.is_none());
-    let (a, task_a) = open(false).await?.unwrap();
+    let addr = "127.0.0.1:50056".parse()?;
+    let open = || Metadata::open(Arc::new(BlockHashStore::new()), &url, &name, addr, None);
+    let (a, task_a) = open().await?;
     wait_for(|| a.ready()).await;
     let id = Uuid::new_v4();
-    let (b, task_b) = open(false).await?.unwrap();
-    let (c, task_c) = open(false).await?.unwrap();
+    let (b, task_b) = open().await?;
+    let (c, task_c) = open().await?;
     let (h, rejected, valid) = tokio::join!(biased;
         a.submit(heartbeat(id)), a.submit(insert(Uuid::new_v4())), a.submit(insert(id))
     );
@@ -330,7 +343,7 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
         .await?;
     let key = pegaflow_common::grpc::metaserver_leader_key(&name).unwrap();
     let uri: String = redis::cmd("GET").arg(&key).query_async(&mut conn).await?;
-    assert_eq!(uri, "http://meta:50056");
+    assert_eq!(uri, "http://127.0.0.1:50056");
     let reply = a
         .submit(Change::Remove {
             sequence: 2,
@@ -371,7 +384,7 @@ async fn redis_pipeline_replays_to_two_replicas_and_transfers_the_lease() -> Res
 #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
 async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> {
     let (url, name) = endpoint();
-    let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(256)).await?;
+    let log = RedisLog::open(&url, &name, StoreConfig::default(), 256).await?;
     let mut conn = log.connect().await?;
     let start = log.start();
     let predecessor = start.next();
@@ -449,16 +462,23 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
             .await
             .is_err()
     );
+    // A damaged image field must not advance the trim cursor.
+    redis::cmd("HSET")
+        .arg(&log.previous)
+        .arg("seq")
+        .arg(second.seq)
+        .query_async::<()>(&mut conn)
+        .await?;
     log.renew(&mut conn, owner).await?;
     let floor = log
         .acquire(&mut conn, "observer", &start, "http://test:50056")
         .await?
         .floor;
-    assert_eq!(floor, initial.seq);
-    assert!(predecessor.can_replay(floor));
-    assert_eq!(log.read(&conn, &predecessor).await?[0].0, initial);
-    assert!(!start.can_replay(floor));
-    assert!(log.read(&conn, &start).await.is_err());
+    assert_eq!(floor, first.seq);
+    assert!(initial.can_replay(floor));
+    assert_eq!(log.read(&conn, &initial).await?[0].0, first);
+    assert!(!predecessor.can_replay(floor));
+    assert!(log.read(&conn, &predecessor).await.is_err());
     let empty = Arc::new(BlockHashStore::new());
     assert_eq!(
         snapshot::restore(&log, &mut conn, &empty, floor).await?,
@@ -518,12 +538,10 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
         Arc::new(BlockHashStore::new()),
         &url,
         &name,
-        None,
-        "http://cold:50056".into(),
+        "127.0.0.1:50056".parse()?,
         None,
     )
-    .await?
-    .unwrap();
+    .await?;
     wait_for(|| cold.ready()).await;
     let members = cold.store.query_members("ns", &[vec![1], vec![2]]);
     assert_eq!(members.len(), 1);
@@ -546,18 +564,10 @@ async fn snapshots_recover_after_trim_and_fall_back_to_previous() -> Result<()> 
 #[ignore = "requires a disposable PEGAFLOW_TEST_REDIS_URL"]
 async fn log_budget_recovers_when_standby_joins() -> Result<()> {
     let (url, name) = endpoint();
-    let log = RedisLog::open(&url, &name, StoreConfig::default(), Some(32)).await?;
-    let open = || {
-        Metadata::open(
-            Arc::new(BlockHashStore::new()),
-            &url,
-            &name,
-            None,
-            "http://meta:50056".into(),
-            None,
-        )
-    };
-    let (leader, task) = open().await?.unwrap();
+    let log = RedisLog::open(&url, &name, StoreConfig::default(), 32).await?;
+    let addr = "127.0.0.1:50056".parse()?;
+    let open = || Metadata::open(Arc::new(BlockHashStore::new()), &url, &name, addr, None);
+    let (leader, task) = open().await?;
     wait_for(|| leader.ready()).await;
     let id = Uuid::new_v4();
     // Two entries fill the budget, but a single retained anchor fits.
@@ -575,7 +585,7 @@ async fn log_budget_recovers_when_standby_joins() -> Result<()> {
         Code::ResourceExhausted
     );
     assert!(leader.ready());
-    let (standby, follow) = open().await?.unwrap();
+    let (standby, follow) = open().await?;
     timeout(Duration::from_secs(6), async {
         while log
             .acquire(&mut conn, "observer", &log.start(), "http://test:50056")

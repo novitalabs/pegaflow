@@ -179,17 +179,12 @@ pub struct Cli {
     pub metaserver_addr: Option<String>,
 
     /// Redis primary endpoint for read-only MetaServer leader discovery.
-    #[arg(
-        long,
-        env = "PEGAFLOW_METASERVER_REDIS_URL",
-        hide_env_values = true,
-        requires = "metaserver_cluster"
-    )]
+    #[arg(long, env = "PEGAFLOW_METASERVER_REDIS_URL", hide_env_values = true)]
     pub metaserver_redis_url: Option<String>,
 
-    /// HA cluster used by the MetaServer replicas.
-    #[arg(long, requires = "metaserver_redis_url")]
-    pub metaserver_cluster: Option<String>,
+    /// Match --ha-cluster when multiple clusters share a Redis database.
+    #[arg(long, requires = "metaserver_redis_url", default_value = pegaflow_common::grpc::DEFAULT_METASERVER_CLUSTER)]
+    pub metaserver_cluster: String,
 
     /// MetaServer command queue depth (pending insert/remove commands, shared channel).
     #[arg(long, default_value_t = pegaflow_core::DEFAULT_METASERVER_QUEUE_DEPTH)]
@@ -596,11 +591,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
     };
 
-    let metaserver = match (&cli.metaserver_redis_url, &cli.metaserver_cluster) {
-        (Some(url), Some(cluster)) => {
-            Some(pegaflow_core::MetaServerDiscovery::redis(url, cluster)?)
-        }
-        _ => cli
+    let metaserver = match &cli.metaserver_redis_url {
+        Some(url) => Some(pegaflow_core::MetaServerDiscovery::redis(
+            url,
+            &cli.metaserver_cluster,
+        )?),
+        None => cli
             .metaserver_addr
             .clone()
             .map(pegaflow_core::MetaServerDiscovery::Static),
@@ -816,6 +812,22 @@ mod tests {
             .mut_arg("metaserver_redis_url", |arg| arg.env(None))
             .try_get_matches_from(args)?;
         Cli::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn metaserver_redis_url_alone_selects_default_cluster() {
+        let redis = "--metaserver-redis-url=redis://localhost";
+        let cli = parse_cli(["pegaflow-server", redis]).unwrap();
+        assert_eq!(cli.metaserver_cluster, "default");
+        assert!(parse_cli(["pegaflow-server", "--metaserver-cluster=lab"]).is_err());
+        assert!(
+            parse_cli([
+                "pegaflow-server",
+                redis,
+                "--metaserver-addr=http://localhost:50056"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
