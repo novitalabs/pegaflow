@@ -129,8 +129,10 @@ to the lease, log, snapshots or any other cluster. Use trusted endpoints and
 `rediss://` for TLS. For standalone mode use `--metaserver-addr http://meta:50056`
 instead and leave the Redis settings unset.
 
-A single background task looks up the leader at startup and when a channel
-fails. It retries with jittered backoff during elections. Normal reads, writes
+A single background task looks up the leader at startup, when a channel
+fails and once more before unregistering at shutdown. The final lookup
+shares the three-second unregister timeout. The task retries with jittered
+backoff during elections. Normal reads, writes
 and heartbeats reuse the cached gRPC channel without polling Redis.
 Discovery omits backup candidates so a slow report cannot prevent reconnection.
 A successful heartbeat publishes the connection for both reads and writes.
@@ -438,9 +440,10 @@ message HeartbeatNodeResponse {
 ### 2. UnregisterNode
 
 Gracefully remove a node and its matching ownership records. The store
-remembers the closed session until the node TTL sweep so late heartbeats
-cannot register it again. This also covers an unregister that arrives
-before the first heartbeat. Replay and v1 snapshots preserve these records.
+remembers closed and superseded sessions until the node TTL sweep so late
+heartbeats cannot register them again. This also covers an unregister that
+arrives before the first heartbeat. Replay and v1 snapshots preserve these
+records.
 
 ```protobuf
 message UnregisterNodeRequest {

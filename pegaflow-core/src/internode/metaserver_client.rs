@@ -6,8 +6,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use self::leader::LeaderChannel;
 pub use self::leader::MetaServerDiscovery;
-use self::leader::{LeaderChannel, Rpc};
+#[cfg(feature = "rdma")]
+use self::leader::Rpc;
 use log::{debug, error, info, warn};
 use pegaflow_proto::proto::engine::{
     BackupCandidates, HeartbeatNodeResponse, InsertBlockHashesRequest, RemoveBlockHashesRequest,
@@ -620,21 +622,14 @@ async fn registration_loop(
 ) {
     let last_heartbeat = tokio::select! {
         _ = send_batches(&mut rx, &leader, &advertise_addr, &node_id, &backup.read_cache) => return,
-        last = leader.run(discovery, &advertise_addr, &node_id, &backup, &shutdown) => last,
+        last = leader.run(&discovery, &advertise_addr, &node_id, &backup, &shutdown) => last,
     };
     if let Some(active) = last_heartbeat {
         let request = UnregisterNodeRequest {
             node: advertise_addr,
             node_id,
         };
-        if let Err(e) = leader
-            .call(
-                &active,
-                Rpc::Write(Duration::from_secs(UNREGISTER_TIMEOUT_SECS)),
-                active.client.clone().unregister_node(request),
-            )
-            .await
-        {
+        if let Err(e) = discovery.unregister(&active, request).await {
             warn!("MetaServer unregister failed: {e}");
             core_metrics().metaserver_unregister_failures.add(1, &[]);
         }
@@ -1243,7 +1238,7 @@ mod tests {
                     .unwrap();
             }
         };
-        publish(addr_a).await;
+        publish(addr_a.clone()).await;
         let client = MetaServerClient::new(
             MetaServerClientConfig::new(discovery, "node-a:50055".into()),
             Weak::new(),
@@ -1291,7 +1286,12 @@ mod tests {
             .unwrap();
         assert_eq!(b.insert_count.load(Ordering::SeqCst), 1);
         assert!(!b.query_requests.lock().unwrap().is_empty());
+        // An idle client has not seen another heartbeat since the last failover.
+        a.unavailable.store(false, Ordering::SeqCst);
+        publish(addr_a).await;
         client.shutdown().await;
+        assert_eq!(a.unregister_count.load(Ordering::SeqCst), 1);
+        assert_eq!(b.unregister_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

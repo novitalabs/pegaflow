@@ -288,6 +288,8 @@ impl BlockHashStore {
                         "MetaServer node session takeover: node={} old_node_id={} new_node_id={}",
                         node, record.node_id, node_id
                     );
+                    self.closed
+                        .insert((record.key().clone(), record.node_id), now);
                     record.node_id = node_id;
                     record.last_sequence = 0;
                     record.idle_since = Some(now);

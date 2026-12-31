@@ -264,6 +264,11 @@ mod tests {
             apply(35, heartbeat("b", b, true)),
             Err(StoreError::StaleSession)
         );
+        // Even after the replacement goes stale, the superseded session is closed.
+        assert_eq!(
+            apply(63, heartbeat("a", a, true)),
+            Err(StoreError::StaleSession)
+        );
 
         apply(210, heartbeat("a", next, false)).unwrap();
         let delay = Duration::from_secs(180);

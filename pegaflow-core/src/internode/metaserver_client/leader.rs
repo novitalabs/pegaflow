@@ -13,7 +13,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 
-use super::BackupReporter;
+use super::{BackupReporter, UNREGISTER_TIMEOUT_SECS, UnregisterNodeRequest};
 use crate::metrics::core_metrics;
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -122,6 +122,28 @@ impl MetaServerDiscovery {
                     .ok_or_else(|| Status::unavailable("no MetaServer leader"))
             }
         }
+    }
+
+    pub(super) async fn unregister(
+        &self,
+        last: &Active,
+        request: UnregisterNodeRequest,
+    ) -> Result<(), Status> {
+        // A quiet client can miss a promotion between heartbeats. Fall back
+        // to the last channel when Redis is unavailable during shutdown.
+        timeout(Duration::from_secs(UNREGISTER_TIMEOUT_SECS), async {
+            let mut client = last.client.clone();
+            if last.can_fail_over
+                && let Ok(addr) = self.resolve().await
+                && addr != last.addr
+            {
+                client = Active::new(&addr, true)?.client;
+            }
+            client.unregister_node(request).await
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("MetaServer unregister timed out"))??;
+        Ok(())
     }
 }
 
@@ -284,7 +306,7 @@ impl LeaderChannel {
 
     pub(super) async fn run(
         &self,
-        discovery: MetaServerDiscovery,
+        discovery: &MetaServerDiscovery,
         node: &str,
         node_id: &str,
         backup: &BackupReporter,

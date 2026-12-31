@@ -20,7 +20,7 @@ use crate::store::command::{Command, Reply};
 use crate::store::{BlockHashStore, Change, StoreError, monotonic_now};
 
 const BATCH_BYTES: usize = 2 * 1024 * 1024;
-const LEASE_MARGIN: Duration = Duration::from_millis(300);
+const LOCAL_LEASE: Duration = TTL.saturating_sub(Duration::from_millis(300));
 type Response = oneshot::Sender<Result<Reply, Status>>;
 type Submission = (Change, Response);
 
@@ -293,8 +293,7 @@ async fn follow(
             snapshot,
         } = log.acquire(&mut conn, &token, applied, advertise).await?;
         if owner == token {
-            let deadline = sent + TTL - LEASE_MARGIN;
-            let result = lead(log, store, state, applied, &token, deadline).await;
+            let result = lead(log, &mut conn, store, state, applied, &token, sent).await;
             // Stop serving before releasing. A delayed release cannot delete another term.
             if let Err(e) = log.release(&mut conn, &token).await {
                 warn!("HA lease release failed: {e}");
@@ -354,13 +353,14 @@ async fn follow(
 
 async fn lead(
     log: &RedisLog,
+    control: &mut MultiplexedConnection,
     store: &Arc<BlockHashStore>,
     state: &mut Replica,
     applied: &mut Cursor,
     token: &str,
-    deadline: Duration,
+    acquired: Duration,
 ) -> Result<()> {
-    let mut control = log.connect().await?;
+    let deadline = acquired + LOCAL_LEASE;
     let writer = log.connect().await?;
     ensure!(
         !state.stopping() && monotonic_now() < deadline,
@@ -381,16 +381,19 @@ async fn lead(
         _ = state.stop.changed() => Ok(()),
         result = commit_loop(log, writer, token, applied.clone(), requests, committed) => result,
         result = async {
-            let mut until = deadline;
+            let mut last_sent = acquired;
             loop {
-                tokio::time::sleep(TTL / 3).await;
+                // Connection setup and Redis latency consume the current lease.
+                let due = last_sent + TTL / 3;
+                tokio::time::sleep(due.saturating_sub(monotonic_now())).await;
+                let until = last_sent + LOCAL_LEASE;
                 let sent = monotonic_now();
                 ensure!(sent < until, "local lease expired");
-                log.renew(&mut control, token).await?;
+                log.renew(control, token).await?;
                 ensure!(monotonic_now() < until, "late lease renewal");
-                until = sent + TTL - LEASE_MARGIN;
+                last_sent = sent;
                 state.role.send_modify(|l| {
-                    if let Role::Primary(leader) = l { leader.deadline = until; }
+                    if let Role::Primary(leader) = l { leader.deadline = sent + LOCAL_LEASE; }
                 });
             }
         } => result,
