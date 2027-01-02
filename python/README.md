@@ -1,13 +1,15 @@
 # PegaFlow Python Package
 
-High-performance key-value storage engine with Python bindings, built with Rust and PyO3.
-
-## Features
-
-- **PegaEngine**: Fast Rust-based key-value storage with Python bindings
-- **PegaKVConnector**: vLLM KV connector for distributed inference with KV cache transfer
+Use PegaFlow with vLLM to offload KV cache blocks from GPU memory to host memory or SSD.
 
 ## Installation
+
+Choose the package for your CUDA version.
+
+```bash
+uv pip install pegaflow-llm        # CUDA 12
+uv pip install pegaflow-llm-cu13   # CUDA 13
+```
 
 ### From Source
 
@@ -23,52 +25,21 @@ maturin develop
 maturin build --release
 ```
 
-### From PyPI (coming soon)
-
-```bash
-pip install pegaflow
-```
-
 ## Usage
-
-### Basic KV Storage
-
-```python
-from pegaflow import PegaEngine
-
-# Create a new engine
-engine = PegaEngine()
-
-# Store key-value pairs
-engine.put("name", "PegaFlow")
-engine.put("version", "0.1.0")
-
-# Retrieve values
-name = engine.get("name")  # Returns "PegaFlow"
-missing = engine.get("nonexistent")  # Returns None
-
-# Remove keys
-removed = engine.remove("name")  # Returns "PegaFlow"
-```
 
 ### vLLM KV Connector
 
-```python
-from vllm import LLM
-from vllm.distributed.kv_transfer.kv_transfer_agent import KVTransferConfig
+Start the PegaFlow server in one terminal.
 
-# Configure vLLM to use PegaKVConnector
-kv_transfer_config = KVTransferConfig(
-    kv_connector="PegaKVConnector",
-    kv_role="kv_both",
-    kv_connector_module_path="pegaflow.connector",
-)
+```bash
+pegaflow-server
+```
 
-# Create LLM with KV transfer enabled
-llm = LLM(
-    model="gpt2",
-    kv_transfer_config=kv_transfer_config,
-)
+In another terminal, start vLLM with the connector enabled.
+
+```bash
+vllm serve Qwen/Qwen3-0.6B \
+  --kv-transfer-config '{"kv_connector": "PegaKVConnector", "kv_role": "kv_both", "kv_connector_module_path": "pegaflow.connector"}'
 ```
 
 #### Connector Modes
